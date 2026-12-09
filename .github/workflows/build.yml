@@ -1,0 +1,105 @@
+# Tests every pull request and every push to main. A push to main that passes also rebuilds the
+# binaries and moves the `latest` tag and its release to that commit.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  # A newer push replaces a pull request's run, but a release already under way on main finishes.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.name }})
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # Both Mac targets share one job: macOS minutes cost more than Linux ones.
+          - name: macOS
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            smoke: aarch64-apple-darwin
+          - name: Linux
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl
+            smoke: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the static C toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Add Rust targets
+        run: rustup target add ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Build
+        run: |
+          mkdir dist
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+            tar -czf "dist/tally-$target.tar.gz" -C "target/$target/release" tally
+          done
+      - name: Check the binary starts
+        run: ./target/${{ matrix.smoke }}/release/tally --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tally-${{ matrix.name }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish latest
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - name: Move the latest tag and release to this commit
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          short=${GITHUB_SHA::7}
+          title="tally $version ($short)"
+          notes="Built from $GITHUB_SHA on $(date -u '+%-d %B %Y'). This release is rebuilt on every merge to main."
+
+          # Point the tag at this commit, creating it the first time.
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true >/dev/null 2>&1 \
+            || gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/latest -f sha="$GITHUB_SHA" >/dev/null
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "$title" --notes "$notes"
+          else
+            gh release create latest --verify-tag --title "$title" --notes "$notes"
+          fi
+          gh release upload latest dist/* --clobber

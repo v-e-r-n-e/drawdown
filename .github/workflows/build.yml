@@ -23,7 +23,7 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
 
@@ -35,17 +35,19 @@ jobs:
     strategy:
       matrix:
         include:
-          # Both Mac targets share one job: macOS minutes cost more than Linux ones.
+          # Both Mac targets share one job: macOS minutes cost more than Linux ones. It runs on an
+          # Intel runner because GitHub's Apple-silicon runners were not picking jobs up
+          # (December 2026); the Apple-silicon binary is cross-compiled there.
           - name: macOS
-            os: macos-latest
+            os: macos-15-intel
             targets: aarch64-apple-darwin x86_64-apple-darwin
-            smoke: aarch64-apple-darwin
+            smoke: x86_64-apple-darwin
           - name: Linux
             os: ubuntu-latest
             targets: x86_64-unknown-linux-musl
             smoke: x86_64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the static C toolchain
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -59,11 +61,12 @@ jobs:
           mkdir dist
           for target in ${{ matrix.targets }}; do
             cargo build --release --locked --target "$target"
+            file "target/$target/release/tally"
             tar -czf "dist/tally-$target.tar.gz" -C "target/$target/release" tally
           done
       - name: Check the binary starts
         run: ./target/${{ matrix.smoke }}/release/tally --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tally-${{ matrix.name }}
           path: dist/*.tar.gz
@@ -79,8 +82,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

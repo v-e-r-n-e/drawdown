@@ -1,6 +1,8 @@
 mod config;
 mod display;
 mod insight;
+mod line;
+mod menubar;
 mod model;
 mod pricing;
 mod providers;
@@ -78,6 +80,11 @@ enum Commands {
         #[arg(long)]
         open: bool,
     },
+    /// One short line for tmux, shell prompts and status bars, from the last saved reading
+    /// (exit 0 fine, 10 low or running out, 11 spent, 12 stale, 1 no reading yet)
+    Line(line::LineArgs),
+    /// The macOS menu bar item: limits at a glance, and a poller like `serve`
+    Menubar(menubar::MenubarArgs),
     /// Initialize ~/.config/drawdown/config.json with default accounts
     Init {
         /// Overwrite existing config.json
@@ -252,11 +259,24 @@ enum IngestSource {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
-
+    // `line` answers from the saved reading in milliseconds, and `menubar` needs the main thread
+    // for its event loop (it starts its own runtime on another), so both skip the async runtime.
     match cli.command {
+        Some(Commands::Line(args)) => {
+            let code = line::run(&args, cli.json)?;
+            std::process::exit(code)
+        }
+        Some(Commands::Menubar(args)) => menubar::run(cli.config, args, cli.json),
+        command => async_main(Cli { command, ..cli }),
+    }
+}
+
+#[tokio::main]
+async fn async_main(cli: Cli) -> Result<()> {
+    match cli.command {
+        Some(Commands::Line(_) | Commands::Menubar(_)) => unreachable!("handled before the runtime starts"),
         None => run_status(cli.config.as_deref(), cli.json, false).await,
         Some(Commands::Status { no_history }) => {
             run_status(cli.config.as_deref(), cli.json, no_history).await

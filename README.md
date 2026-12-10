@@ -108,6 +108,8 @@ drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --l
 | `drawdown --json` | Machine-readable JSON report (great for SwiftBar / Waybar / scripts) |
 | `drawdown watch --interval 60` | Live auto-refreshing terminal dashboard |
 | `drawdown serve --port 7742 --open` | Launch embedded local web dashboard & background poller |
+| `drawdown line [--format plain\|ansi\|tmux\|json] [--compact]` | One short line for tmux or a shell prompt, from the last saved reading, in a few milliseconds (see [At a glance](#at-a-glance-a-status-line-and-the-menu-bar)) |
+| `drawdown menubar [--dump\|--install\|--uninstall]` | macOS menu bar item with every limit in its menu; it reads on the same interval as `serve` |
 | `drawdown auth login <account_id>` | Run official OAuth login inside that account's isolated profile |
 | `drawdown run <account_id> [args...]` | Launch that account's CLI with its isolated `CLAUDE_CONFIG_DIR` / `CODEX_HOME` |
 | `drawdown setup [all\|agy\|codex\|claude]` | Check OAuth status and optionally wire Claude `statusLine` (`--apply`) |
@@ -158,6 +160,64 @@ Alerts are on by default. To change them, add an `alerts` section to `config.jso
 
 Alerts raised in quiet hours (local time) are logged but not shown. On macOS, notifications sent through `osascript` are listed under Script Editor in System Settings > Notifications; run `drawdown alerts test` to check they appear.
 
+## At a glance: a status line and the menu bar
+
+Every reading that `drawdown serve`, `menubar`, `watch` or `tui` takes is saved whole to `last_report.json`. `drawdown line` prints from that file and nothing else. It starts no CLI and reads no session log, so it returns in about 4 ms and is safe to run every few seconds. One of those four has to be running for the line to stay current.
+
+```console
+$ drawdown line
+Claude 62% (3h10m) · Codex 12%! (2d3h) · Antigravity 100%
+$ drawdown line --compact
+Cl 62% · Cx 12%! · Ag 100%
+```
+
+Each provider shows its tightest limit: the percent left and the time until that limit resets. `!` marks a limit that is low or on course to run out before it resets. `spent` replaces the percent when a limit is used up. `--provider claude` shows one provider. When the saved reading is older than `--stale-after` minutes (15 by default), the line says how old it is (`drawdown: last read 42m ago`) instead of showing old numbers. `--format json` prints the same answer with every field. The exit code lets a script react without parsing:
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Fine, or no limits reported |
+| 10 | A limit is low or on course to run out |
+| 11 | A limit is spent |
+| 12 | The saved reading is stale |
+| 1 | Nothing has been saved yet |
+
+**tmux.** `--format tmux` colours a spent or nearly spent limit red and a low one yellow with `#[fg=…]` styles, which tmux draws in the status bar:
+
+```tmux
+set -g status-interval 30
+set -g status-right '#(drawdown line --format tmux) %H:%M '
+```
+
+**zsh / bash prompt.** Plain text is the safest choice inside a prompt:
+
+```zsh
+# zsh
+setopt prompt_subst
+RPROMPT='$(drawdown line --compact 2>/dev/null)'
+```
+
+```bash
+# bash
+PS1='$(drawdown line --compact 2>/dev/null) \w \$ '
+```
+
+`--format ansi` adds terminal colours. In zsh, wrap its output in `%{ %}` so the prompt keeps its width.
+
+### The menu bar (macOS)
+
+```console
+$ drawdown menubar               # runs until you choose Quit drawdown in its menu
+$ drawdown menubar --dump        # print what it would show now, from the saved reading
+$ drawdown menubar --install     # start it at login
+$ drawdown menubar --uninstall   # stop starting it at login
+```
+
+The bar shows a small falling line over a baseline. The line drops further as your tightest limit runs down, and it turns faint when the reading is more than 15 minutes old. Beside it is `OK` while every limit is fine, the tightest limit's percent left once one needs attention (`12% low`), or `Spent`. The menu has the dashboard's headline, a row for each limit (account, limit, percent left, reset time) with `!` on the ones that are low or on course to run out, then **Read now**, **Open dashboard** and **Quit drawdown**. Choosing a limit opens the dashboard's Limits view. Open dashboard uses `http://127.0.0.1:7742` (change it with `--port`). If nothing is listening there, it starts `drawdown serve` first and stops it again when you quit.
+
+The item reads your accounts every `poll_interval_seconds`, as `serve` does. When another drawdown process is already saving readings, the item shows those and reads again only if they stop arriving. If a reading fails, it keeps the last good one and says when that was taken. Each reading runs in a short-lived helper process, which exits when it is done, so the item itself uses about 10 MB. Between readings it wakes at most once a minute. Only one copy runs at a time; a second one exits straight away.
+
+`--install` writes `~/Library/LaunchAgents/sh.drawdown.menubar.plist` and loads it. The agent runs this binary at its current path, with your `--config` and your `PATH` and `DRAWDOWN_*` variables, once at login. It is not restarted after you quit it. Its output goes to `menubar.log` in the data folder. If you move the binary, run `--install` again.
+
 ## Data Locations
 
 drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.local/share/tally` exists and the `drawdown` folder beside it does not, drawdown keeps using the old folder, and the old `TALLY_CONFIG_DIR` / `TALLY_DATA_DIR` variables still work. To move over, rename the folders yourself. Claude profiles wired to the old binary keep reporting until you run `drawdown setup claude --apply`, which points them at the new one.
@@ -167,6 +227,7 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 - **Claude live hook cache**: `~/.local/share/drawdown/claude_live/<account_id>.json`
 - **Window record**: `~/.local/share/drawdown/windows.jsonl` (one line per limit window that has reset; `windows_state.json` holds the windows still running)
 - **Alerts**: `~/.local/share/drawdown/alerts.jsonl` (every alert raised) and `alerts_state.json` (what has already fired)
+- **Last reading**: `~/.local/share/drawdown/last_report.json` (the latest report, replaced whole after each reading; `drawdown line` and the menu bar read it)
 
 ## Roadmap
 

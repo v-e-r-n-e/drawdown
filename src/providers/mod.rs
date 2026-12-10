@@ -80,6 +80,8 @@ pub async fn collect_and_record(accounts: &[AccountConfig], config_path: &Path) 
     let _ = crate::config::append_history(&report);
     // Window record, alerts and their feed. Never fails a reading.
     crate::signals::record(&mut report, config_path);
+    // The snapshot `drawdown line` and the menu bar read instead of collecting.
+    let _ = crate::config::save_last_report(&report);
     report
 }
 

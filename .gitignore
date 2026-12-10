@@ -2,3 +2,4 @@
 .claude/
 *.jsonl
 .DS_Store
+.wrangler/

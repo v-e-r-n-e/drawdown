@@ -1242,6 +1242,7 @@ fn shared_segments(claude: &[ProfileOwner]) -> Vec<Segment> {
                 account_id: owner.map_or_else(|| UNASSIGNED_ACCOUNT_ID.to_string(), |o| o.id.clone()),
                 account_label: owner
                     .map_or_else(|| "Unassigned Claude usage".to_string(), |o| o.label.clone()),
+                price: None,
             }
         })
         .collect()

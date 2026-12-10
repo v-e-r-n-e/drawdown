@@ -8,6 +8,7 @@ A single-binary, local-first Rust tool that tracks your AI subscriptions, live O
   - **AGY / Antigravity**: Runs `agy usage --json` using your existing Google OAuth session to read 5-hour and weekly quotas across Gemini and 3rd-party model buckets. Token usage is read from the CLI's own conversation records in `~/.gemini/antigravity-cli/conversations/` (SQLite): only the per-response token counts, time and model name, never message text or the sign-in token. The format is unpublished, so an `agy` update may stop this until drawdown is adjusted.
   - **OpenAI Codex**: Queries `codex app-server` JSON-RPC (`account/rateLimits/read` & `account/read`) using your existing `codex login` OAuth session, and parses local `~/.codex/sessions/*.jsonl` for exact token accounting & API-equivalent value.
   - **Claude**: Wires into Claude Code's official `statusLine` JSON hook (`drawdown setup claude --apply`) to capture live 5-hour and 7-day rate limits with zero 429 throttling; for profiles that are idle it asks that profile's own Claude Code for its `/usage` report (`claude -p "/usage"`: a local command, no model turn, nothing billed, at most once every 10 minutes per account); and parses `~/.claude/projects/*.jsonl` (deduplicated by message ID) for exact token & API-equivalent value.
+- **API and local models, from their logs**: Point drawdown at the logs of any harness or proxy that records token counts (OpenRouter, Fireworks, Venice, a model server at home) and it reads them by their shape, counts each billed turn once, and puts API usage charges into the month's spend. See [API and local models](#api-and-local-models).
 - **Multi-account & card tracking**: Track multiple personal/work subscriptions per provider (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, custom `HOME`), monthly subscription prices, renewal days, payment cards, and manual credit/gift-card balances.
 - **CLI + Local Web Dashboard + JSON/CSV**: One portable binary with ANSI terminal output, `--json` for menu bars/scripts, `watch` mode, and an embedded offline web dashboard (`drawdown serve`).
 
@@ -121,6 +122,8 @@ drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --l
 | `drawdown sessions [--days 7] [--project NAME] [--limit 50] [--json]` | The most expensive sessions: tool, account, project, first and last turn, turns, tokens, estimated cost at API rates, main model |
 | `drawdown records [--json]` | Your personal records over the whole ledger, with today's figure and where it ranks (see [Personal records](#personal-records)) |
 | `drawdown share [--handle NAME] [--event ID]... [--board URL] [--dry-run] [--yes] [--delete]` | Send your records to a public record board you name, after printing exactly what is sent and asking; `--delete` takes them off again (see [docs/sharing.md](docs/sharing.md)) |
+| `drawdown ingest scan <path>... [--json]` | Read token usage logs without recording anything: which fields were read and why, where the turns went, what was not counted, and the config to add (see [docs/sources.md](docs/sources.md)) |
+| `drawdown ingest usage [--source NAME] [--json]` | Append token usage lines in the drop-in format from standard input to the inbox, which every reading reads; nothing is written if any line is unusable |
 
 ## The dashboard is local, and stays that way
 
@@ -158,9 +161,25 @@ Today so far  1,204,551 tokens output, your 9th biggest day; $96.10 at API rates
 
 Output tokens include reasoning. A session is one session id, however many days it spans and under however many accounts it appears. Ties go to the record set first. A record the data cannot support yet, such as the best return on a plan (it needs a finished month with every plan's price known) or the most of a weekly limit used (four weekly windows in a row), is listed as "none yet" with what it needs, never as zero. Models run on your own hardware get a record of their own and never count toward the others. Every rule is in [docs/records.md](docs/records.md); the same figures are in each reading's `records` field. The turns older than two days are summed once and kept in a small cache, so records add about 10 to 15 ms to a reading.
 
+## API and local models
+
+drawdown can count usage it has no built-in reader for: a coding harness's session logs, a proxy's request log, anything that writes token counts to a file. Add the files as `sources`, and add an `api` account for each service that charges per token and a `local` account for each model you run yourself:
+
+```json
+{
+  "sources": [{ "path": "~/.pi/agent/sessions" }],
+  "accounts": [
+    { "id": "rig", "provider": "local", "label": "Rig at home", "match": { "provider": "home-server" } },
+    { "id": "openrouter", "provider": "api", "label": "OpenRouter", "service": "openrouter", "billing_cycle": "pay_as_you_go" }
+  ]
+}
+```
+
+`drawdown ingest scan <path>` shows what drawdown makes of a log before you add it, and suggests the accounts. Each turn is stored once in the usage ledger, however many files or sources hold it, and never when a built-in reader already counts it. An `api` turn's dollars come from the cost the log gives, then the account's own price, then drawdown's price table, and the report says how many came from each. Those dollars go into the month's actual and projected spend as usage charges. A `local` turn adds tokens and nothing else. Turns no account claims are shown as Unassigned usage. Programs can also report usage directly with `drawdown ingest usage`. [docs/sources.md](docs/sources.md) has the details: match rules, prices, the drop-in format, and how each kind of log is read.
+
 ## Dollar figures are estimates
 
-"At API rates" figures multiply your token counts by a price table built into drawdown (`src/pricing.rs`), last checked against the providers' published prices on 9 December 2026; the dashboard shows that date. A model released after it is priced by the nearest rule for its family until the table is updated, and the higher rate some providers charge for very long prompts is not applied. Token counts come straight from each CLI's own logs.
+"At API rates" figures multiply your token counts by a price table built into drawdown (`src/pricing.rs`), last checked against the providers' published prices on 9 December 2026; the dashboard shows that date. A model released after it is priced by the nearest rule for its family until the table is updated, and the higher rate some providers charge for very long prompts is not applied. Token counts come straight from each CLI's own logs. For `api` accounts, a cost the log gives is used before the price table (see [API and local models](#api-and-local-models)).
 
 ## Alerts, unused quota, and which account next
 
@@ -259,8 +278,9 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 - **Claude live hook cache**: `~/.local/share/drawdown/claude_live/<account_id>.json`
 - **Window record**: `~/.local/share/drawdown/windows.jsonl` (one line per limit window that has reset; `windows_state.json` holds the windows still running)
 - **Alerts**: `~/.local/share/drawdown/alerts.jsonl` (every alert raised) and `alerts_state.json` (what has already fired)
+- **Usage inbox**: `~/.local/share/drawdown/inbox/`, token usage lines in the drop-in format, read at every reading (`drawdown ingest usage` appends to it)
 - **Last reading**: `~/.local/share/drawdown/last_report.json` (the latest report, replaced whole after each reading; `drawdown line` and the menu bar read it)
-- **Usage ledger**: `~/.local/share/drawdown/ledger.db`, a SQLite file with one row per billed turn: the log folder it came from, a key for the turn, its time, model, token counts, session id and working directory. It never holds message text, prompts or tool output, and it holds no dollar amounts; those are worked out from the price table when the ledger is read. It is also the scan cache: each reading parses only what was added to the logs since the last one. Turns stay in it after Claude Code deletes old session logs, so its history goes back further than the logs do. A ledger that cannot be read is renamed `ledger.db.unreadable-<time>` and a new one is built from the logs still on disk. Set `DRAWDOWN_NO_LEDGER=1` to read the logs directly instead; `drawdown projects`, `drawdown sessions` and the report's `projects`, `sessions` and `ledger` fields need the ledger and are empty without it.
+- **Usage ledger**: `~/.local/share/drawdown/ledger.db`, a SQLite file with one row per billed turn: the log folder it came from, a key for the turn, its time, model, token counts, session id and working directory, and for a turn from a raw log source, where it was sent (provider and base URL host) and the cost that log gave, if it gave one. It never holds message text, prompts or tool output. Other dollar amounts are worked out from the price table when the ledger is read. It is also the scan cache: each reading parses only what was added to the logs since the last one. Turns stay in it after Claude Code deletes old session logs, so its history goes back further than the logs do. A ledger that cannot be read is renamed `ledger.db.unreadable-<time>` and a new one is built from the logs still on disk. Set `DRAWDOWN_NO_LEDGER=1` to read the logs directly instead; `drawdown projects`, `drawdown sessions` and the report's `projects`, `sessions` and `ledger` fields need the ledger and are empty without it, and raw log sources are not read.
 
 `drawdown projects` groups usage by git repository, worked out from folder paths and a few file checks, never by running git. A folder under `<repo>/.claude/worktrees/` counts under `<repo>`. Otherwise the nearest folder above the session's working directory (and below your home folder) that holds `.git` is the project; a linked worktree, whose `.git` file points into `<repo>/.git/worktrees/`, counts under `<repo>`. A folder in no repository, or one that no longer exists, is a project of its own. The answer for each folder is kept in the ledger, so a worktree deleted later stays with its repository. A folder reached through a symlink counts under the folder it points to. Project names are the folder's own name, with parent folders added only to tell two apart, and never your home folder's name.
 

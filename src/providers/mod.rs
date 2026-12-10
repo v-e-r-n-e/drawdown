@@ -89,7 +89,8 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
     let mut set: JoinSet<(usize, AccountSnapshot)> = JoinSet::new();
 
     for (idx, account) in accounts.iter().enumerate() {
-        if !account.enabled {
+        // Api and local accounts are read from the raw log sources below, all at once.
+        if !account.enabled || account.provider.is_metered() {
             continue;
         }
         let acc = account.clone();
@@ -98,6 +99,7 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
                 Provider::Agy => agy::collect(&acc).await,
                 Provider::Codex => codex::collect(&acc).await,
                 Provider::Claude => claude::collect(&acc).await,
+                Provider::Api | Provider::Local => unreachable!("read from the raw log sources"),
             };
             (idx, snap)
         });
@@ -109,6 +111,16 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
             ordered.push(pair);
         }
     }
+    // The raw log sources, after the built-in readers: a turn one of them has counted is then
+    // never counted again from a source in the same reading.
+    let (metered, sources) = {
+        let accs = accounts.to_vec();
+        let path = config_path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::sources::collect(&accs, &path))
+            .await
+            .unwrap_or_default()
+    };
+    ordered.extend(metered);
     ordered.sort_by_key(|(idx, _)| *idx);
     let mut snapshots: Vec<AccountSnapshot> = ordered.into_iter().map(|(_, s)| s).collect();
 
@@ -134,6 +146,7 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
         alerts: Vec::new(),
         breakdown,
         records,
+        sources,
     };
     // Routing, the waste summary and recent alerts (read-only).
     crate::signals::annotate(&mut report);
@@ -151,6 +164,7 @@ fn merge_token_metrics(dst: &mut TokenMetrics, src: &TokenMetrics) {
     dst.total_tokens = dst.total_tokens.saturating_add(src.total_tokens);
     dst.turns = dst.turns.saturating_add(src.turns);
     dst.estimated_api_value_usd += src.estimated_api_value_usd;
+    crate::model::CostBasis::merge(&mut dst.cost, &src.cost);
 }
 
 fn per_mtok(usd: f64, tokens: u64) -> Option<f64> {
@@ -184,6 +198,9 @@ pub fn compute_totals_on_date(snapshots: &mut [AccountSnapshot], today: NaiveDat
     let mut spend_by_card: BTreeMap<String, f64> = BTreeMap::new();
     let mut spend_by_provider: BTreeMap<String, f64> = BTreeMap::new();
     let mut upcoming_renewals: Vec<RenewalItem> = Vec::new();
+    let mut usage_charges_mtd = 0.0;
+    let mut usage_charges_projected = 0.0;
+    let mut usage_charges_basis: Option<crate::model::CostBasis> = None;
 
     let mut global_today = TokenMetrics::default();
     let mut global_7d = TokenMetrics::default();
@@ -263,14 +280,27 @@ pub fn compute_totals_on_date(snapshots: &mut [AccountSnapshot], today: NaiveDat
             }
         }
 
+        // An `api` account's usage charges: what its turns cost (its usage figures hold exactly
+        // that). They are spent money on any billing cycle but Free, on top of a fixed cost.
+        // A `local` account's turns add nothing (its usage figures hold no dollars).
+        let usage_charged =
+            snap.account.provider == Provider::Api && snap.account.billing_cycle != BillingCycle::Free;
+
         // Variable / PAYG projected spend for current calendar month
         let mut acc_var_projected = live_overage_projected;
-        if snap.account.billing_cycle == BillingCycle::PayAsYouGo {
-            if snap.usage.month_to_date.estimated_api_value_usd > 0.0 {
-                acc_var_projected += snap.usage.month_to_date.estimated_api_value_usd * month_scale;
+        if snap.account.billing_cycle == BillingCycle::PayAsYouGo || usage_charged {
+            let projected = if snap.usage.month_to_date.estimated_api_value_usd > 0.0 {
+                snap.usage.month_to_date.estimated_api_value_usd * month_scale
             } else if snap.usage.last_7d.estimated_api_value_usd > 0.0 {
-                acc_var_projected +=
-                    (snap.usage.last_7d.estimated_api_value_usd / 7.0) * (days_in_month as f64);
+                (snap.usage.last_7d.estimated_api_value_usd / 7.0) * (days_in_month as f64)
+            } else {
+                0.0
+            };
+            acc_var_projected += projected;
+            if usage_charged {
+                usage_charges_mtd += snap.usage.month_to_date.estimated_api_value_usd;
+                usage_charges_projected += projected;
+                crate::model::CostBasis::merge(&mut usage_charges_basis, &snap.usage.month_to_date.cost);
             }
         }
         projected_variable_overage_usd += acc_var_projected;
@@ -281,17 +311,18 @@ pub fn compute_totals_on_date(snapshots: &mut [AccountSnapshot], today: NaiveDat
         let api_7d = snap.usage.last_7d.estimated_api_value_usd;
         let api_mtd = snap.usage.month_to_date.estimated_api_value_usd;
         let api_30d = snap.usage.last_30d.estimated_api_value_usd;
+        let (usage_30d, usage_mtd) = if usage_charged { (api_30d, api_mtd) } else { (0.0, 0.0) };
 
         let actual_30d = match snap.account.billing_cycle {
             BillingCycle::PayAsYouGo => api_30d,
             BillingCycle::Free => 0.0,
-            BillingCycle::Monthly | BillingCycle::Annual => fixed_cost + live_overage_used,
+            BillingCycle::Monthly | BillingCycle::Annual => fixed_cost + live_overage_used + usage_30d,
         };
         let actual_mtd = match snap.account.billing_cycle {
             BillingCycle::PayAsYouGo => api_mtd,
             BillingCycle::Free => 0.0,
             BillingCycle::Monthly | BillingCycle::Annual => {
-                fixed_cost * month_fraction + live_overage_used
+                fixed_cost * month_fraction + live_overage_used + usage_mtd
             }
         };
 
@@ -345,6 +376,13 @@ pub fn compute_totals_on_date(snapshots: &mut [AccountSnapshot], today: NaiveDat
                     Provider::Agy => {
                         dp.agy_tokens = dp.agy_tokens.saturating_add(tm.total_tokens);
                         dp.agy_api_usd += tm.estimated_api_value_usd;
+                    }
+                    Provider::Api => {
+                        dp.api_tokens = dp.api_tokens.saturating_add(tm.total_tokens);
+                        dp.api_usd += tm.estimated_api_value_usd;
+                    }
+                    Provider::Local => {
+                        dp.local_tokens = dp.local_tokens.saturating_add(tm.total_tokens);
                     }
                 }
             }
@@ -615,6 +653,9 @@ pub fn compute_totals_on_date(snapshots: &mut [AccountSnapshot], today: NaiveDat
             day_of_month,
             days_in_month,
             upcoming_renewals,
+            usage_charges_mtd_usd: usage_charges_mtd,
+            usage_charges_projected_usd: usage_charges_projected,
+            usage_charges_basis,
         },
         token_spend: global_token_spend,
         by_provider,
@@ -688,6 +729,7 @@ mod tests {
                 env: BTreeMap::new(),
                 enabled: true,
                 notes: None,
+                rules: Default::default(),
             },
             collected_at: "2026-12-09T15:00:00Z".into(),
             auth_status: AuthStatus::LocalAndHook,
@@ -771,5 +813,47 @@ mod tests {
             totals.by_provider[0].best_headroom_account_id.as_deref(),
             Some("claude-2")
         );
+    }
+
+    #[test]
+    fn api_usage_is_spent_money_and_local_usage_adds_nothing() {
+        let metered = |id: &str, provider: Provider, cycle: BillingCycle, cost: f64, mtd: f64, d30: f64| {
+            let mut s = dummy_claude(id, id, cost, 100.0, 100.0);
+            s.account.provider = provider;
+            s.account.billing_cycle = cycle;
+            s.account.renewal_day = None;
+            s.buckets.clear();
+            s.usage.by_model_30d.clear();
+            s.usage.last_7d.estimated_api_value_usd = mtd / 2.0;
+            s.usage.month_to_date.estimated_api_value_usd = mtd;
+            s.usage.last_30d.estimated_api_value_usd = d30;
+            s
+        };
+        let mut snaps = vec![
+            // Metered only: what its turns cost is all it costs.
+            metered("payg", Provider::Api, BillingCycle::PayAsYouGo, 0.0, 9.0, 25.0),
+            // A plan with a monthly fee, and usage charged on top.
+            metered("plan", Provider::Api, BillingCycle::Monthly, 10.0, 3.0, 4.0),
+            // Free credits: the usage is shown, never counted as spent.
+            metered("free", Provider::Api, BillingCycle::Free, 0.0, 5.0, 6.0),
+            // A rig at home: its monthly cost, and nothing per turn.
+            metered("rig", Provider::Local, BillingCycle::Monthly, 30.0, 0.0, 0.0),
+        ];
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let t = compute_totals_on_date(&mut snaps, today);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(t.total_monthly_cost_usd, 40.0));
+        assert!(near(t.token_spend.actual_spend_30d_usd, 25.0 + 10.0 + 4.0 + 30.0));
+        let p = &t.projection;
+        assert!(near(p.usage_charges_mtd_usd, 12.0), "the free account's usage is not a charge");
+        assert!(p.usage_charges_projected_usd > 12.0);
+        assert!(near(p.usage_charges_projected_usd, p.projected_variable_overage_usd));
+        assert!(near(p.projected_monthly_spend_usd, 40.0 + p.usage_charges_projected_usd));
+        let by = |id: &str| snaps.iter().find(|s| s.account.id == id).unwrap().token_spend.clone();
+        assert!(near(by("payg").actual_spend_30d_usd, 25.0));
+        assert!(near(by("plan").actual_spend_30d_usd, 14.0));
+        assert!(near(by("free").actual_spend_30d_usd, 0.0));
+        assert!(near(by("rig").actual_spend_30d_usd, 30.0));
+        assert!(near(by("rig").api_rate_30d_usd, 0.0));
     }
 }

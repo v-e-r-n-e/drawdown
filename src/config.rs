@@ -22,6 +22,9 @@ pub struct DrawdownConfig {
     /// `drawdown share`: the handle and board last used. Left out of the file until it is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<crate::share::ShareSettings>,
+    /// Raw logs to read token usage from, for `api` and `local` accounts (docs/sources.md).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::sources::SourceConfig>,
 }
 
 fn default_version() -> u32 {
@@ -45,6 +48,7 @@ impl Default for DrawdownConfig {
             accounts: default_accounts(),
             alerts: Default::default(),
             share: None,
+            sources: Vec::new(),
         }
     }
 }
@@ -67,6 +71,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
             env: BTreeMap::new(),
             enabled: true,
             notes: Some("Uses `agy usage --json` via your existing Google OAuth login".to_string()),
+            rules: Default::default(),
         },
         AccountConfig {
             id: "codex-default".to_string(),
@@ -86,6 +91,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
             notes: Some(
                 "Uses `codex app-server` OAuth RPC and ~/.codex/sessions logs".to_string(),
             ),
+            rules: Default::default(),
         },
         AccountConfig {
             id: "claude-default".to_string(),
@@ -106,6 +112,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
                 "Uses Claude Code statusLine live quota hook and ~/.claude/projects logs"
                     .to_string(),
             ),
+            rules: Default::default(),
         },
     ]
 }

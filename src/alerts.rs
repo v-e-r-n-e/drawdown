@@ -333,6 +333,9 @@ fn cli_name(p: Provider) -> &'static str {
         Provider::Claude => "Claude Code",
         Provider::Codex => "Codex",
         Provider::Agy => "Antigravity",
+        // No limits, so no alert names them.
+        Provider::Api => "API",
+        Provider::Local => "Local",
     }
 }
 

@@ -13,6 +13,7 @@ mod alerts;
 mod notify;
 mod route;
 mod signals;
+mod sources;
 mod windows;
 mod records;
 mod share;
@@ -151,7 +152,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Internal/hook ingestion commands
+    /// Token usage from raw logs (scan, usage), and the Claude Code statusLine hook
     Ingest {
         #[command(subcommand)]
         source: IngestSource,
@@ -288,6 +289,21 @@ enum IngestSource {
         #[arg(long)]
         chain: Option<String>,
     },
+    /// Read raw logs and say what they hold, writing nothing: the shapes found and where each
+    /// field came from, the turns by destination and account, what was skipped and why, and a
+    /// config block to paste
+    Scan {
+        /// Files, folders or globs
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Append token usage lines (one JSON object per line, the drop-in format) from standard
+    /// input to the inbox, which every reading reads
+    Usage {
+        /// The inbox file to append to, and the source name match rules see (default: usage)
+        #[arg(long)]
+        source: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -363,6 +379,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             IngestSource::ClaudeStatusline { account, chain } => {
                 run_ingest_claude_statusline(&account, chain.as_deref())
             }
+            IngestSource::Scan { paths } => sources::run_scan(cli.config.as_deref(), &paths, cli.json),
+            IngestSource::Usage { source } => sources::run_usage(source.as_deref(), cli.json),
         },
         Some(Commands::Waste { days }) => signals::run_waste(cli.config.as_deref(), days, cli.json),
         Some(Commands::Next { provider }) => {
@@ -424,6 +442,7 @@ fn run_init(
                 notes: Some(format!(
                     "Isolated Claude profile (~/.claude-{i}). Authenticate with `drawdown auth login claude-{i}`."
                 )),
+                rules: Default::default(),
             });
         }
     }
@@ -451,6 +470,7 @@ fn run_init(
                 notes: Some(format!(
                     "Isolated Codex profile (~/.codex-{i}). Authenticate with `drawdown auth login codex-{i}`."
                 )),
+                rules: Default::default(),
             });
         }
     }
@@ -552,7 +572,7 @@ fn run_accounts(
             credits_unit,
         } => {
             let Some(prov) = Provider::from_str_loose(&provider) else {
-                bail!("Unknown provider `{provider}`. Use one of: agy, codex, claude.");
+                bail!("Unknown provider `{provider}`. Use one of: agy, codex, claude, api, local.");
             };
             let Some(cycle) = BillingCycle::from_str_loose(&billing_cycle) else {
                 bail!("Unknown billing cycle `{billing_cycle}`. Use: monthly, annual, payg, free.");
@@ -576,7 +596,8 @@ fn run_accounts(
                     let prefix = match prov {
                         Provider::Claude => "~/.claude",
                         Provider::Codex => "~/.codex",
-                        Provider::Agy => "~/.agy",
+                        // Not reached: only Claude and Codex profiles get a folder.
+                        Provider::Agy | Provider::Api | Provider::Local => "~/.agy",
                     };
                     let auto_dir = format!("{prefix}-{slug}");
                     println!(
@@ -613,17 +634,25 @@ fn run_accounts(
                 env: BTreeMap::new(),
                 enabled: true,
                 notes: None,
+                rules: Default::default(),
             };
 
             if let Some(pos) = cfg.accounts.iter().position(|a| a.id == slug) {
-                cfg.accounts[pos] = acc;
+                // The match rules and prices are set in the config file: keep them.
+                let rules = cfg.accounts[pos].rules.clone();
+                cfg.accounts[pos] = AccountConfig { rules, ..acc };
                 save_config(&cfg, &path)?;
                 println!("Updated account `{slug}` in {}", path.display());
             } else {
+                let metered = acc.provider.is_metered();
                 cfg.accounts.push(acc);
                 save_config(&cfg, &path)?;
                 println!("Added account `{slug}` to {}", path.display());
-                println!("To sign into this profile via OAuth, run:  drawdown auth login {slug}");
+                if metered {
+                    println!("Give it a \"match\" rule or a \"service\" in the config file so it claims turns from your raw log sources (see docs/sources.md).");
+                } else {
+                    println!("To sign into this profile via OAuth, run:  drawdown auth login {slug}");
+                }
             }
         }
         AccountAction::Remove { id } => {
@@ -672,6 +701,9 @@ fn run_connect(
     let Some(prov) = Provider::from_str_loose(provider_str) else {
         bail!("Unknown provider `{provider_str}`. Use: claude, codex, or agy.");
     };
+    if prov.is_metered() {
+        bail!("api and local accounts have no sign-in. Add one with `drawdown accounts add --provider {}` and a match rule in the config (see docs/sources.md).", prov.as_str());
+    }
     let (mut cfg, path, _) = load_config(custom_cfg)?;
     let count = cfg.accounts.iter().filter(|a| a.provider == prov).count();
     let mut n = count + 1;
@@ -689,6 +721,8 @@ fn run_connect(
             Provider::Claude => "~/.claude",
             Provider::Codex => "~/.codex",
             Provider::Agy => "~/.agy",
+            // Turned away above.
+            Provider::Api | Provider::Local => "",
         };
         Some(format!("{prefix}-{n}"))
     } else {
@@ -705,6 +739,7 @@ fn run_connect(
             Provider::Claude => "Claude Subscription".to_string(),
             Provider::Codex => "ChatGPT Subscription".to_string(),
             Provider::Agy => "Google AI".to_string(),
+            Provider::Api | Provider::Local => String::new(),
         },
         monthly_cost_usd: monthly_cost,
         billing_cycle: BillingCycle::Monthly,
@@ -716,6 +751,7 @@ fn run_connect(
         env: BTreeMap::new(),
         enabled: true,
         notes: None,
+        rules: Default::default(),
     });
     save_config(&cfg, &path)?;
     println!("Added `{display_label}` (id: {id}) -> launching browser OAuth...");
@@ -815,6 +851,9 @@ fn run_auth_login(custom_cfg: Option<&std::path::Path>, account_id: &str) -> Res
                 bail!("`agy` exited with status {status}");
             }
         }
+        Provider::Api | Provider::Local => {
+            bail!("`{account_id}` is an {} account: it has no sign-in, its usage comes from raw log sources.", acc.provider.as_str());
+        }
     }
     Ok(())
 }
@@ -834,6 +873,9 @@ fn run_profile_cli(
         Provider::Claude => ("claude", resolve_binary("claude", acc.cli_path.as_deref())),
         Provider::Codex => ("codex", resolve_binary("codex", acc.cli_path.as_deref())),
         Provider::Agy => ("agy", resolve_binary("agy", acc.cli_path.as_deref())),
+        Provider::Api | Provider::Local => {
+            bail!("`{account_id}` is an {} account: it has no CLI to run.", acc.provider.as_str())
+        }
     };
     let Some(bin_path) = bin else {
         bail!("`{bin_name}` binary not found.");
@@ -866,6 +908,8 @@ fn run_profile_cli(
                 cmd.env("HOME", p);
             }
         }
+        // Turned away above.
+        Provider::Api | Provider::Local => {}
     }
     for (k, v) in &acc.env {
         cmd.env(k, v);

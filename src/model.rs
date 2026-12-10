@@ -7,6 +7,12 @@ pub enum Provider {
     Agy,
     Codex,
     Claude,
+    /// Anything billed per token (OpenRouter, Fireworks, Venice, ...), read from raw log sources.
+    /// Its dollars are what the usage cost, not an API-rate comparison. No plan limits.
+    Api,
+    /// Models served from your own hardware, read from raw log sources. Its turns cost nothing;
+    /// the account may carry a monthly cost. No plan limits.
+    Local,
 }
 
 impl Provider {
@@ -15,6 +21,8 @@ impl Provider {
             Provider::Agy => "agy",
             Provider::Codex => "codex",
             Provider::Claude => "claude",
+            Provider::Api => "api",
+            Provider::Local => "local",
         }
     }
 
@@ -23,6 +31,8 @@ impl Provider {
             Provider::Agy => "AGY / Antigravity",
             Provider::Codex => "OpenAI Codex",
             Provider::Claude => "Claude",
+            Provider::Api => "API",
+            Provider::Local => "Local",
         }
     }
 
@@ -31,8 +41,15 @@ impl Provider {
             "agy" | "antigravity" | "google" | "gemini" => Some(Provider::Agy),
             "codex" | "openai" | "chatgpt" => Some(Provider::Codex),
             "claude" | "anthropic" | "claude-code" => Some(Provider::Claude),
+            "api" | "metered" | "payg" => Some(Provider::Api),
+            "local" | "self-hosted" => Some(Provider::Local),
             _ => None,
         }
+    }
+
+    /// Api and local accounts: usage from raw log sources, no plan limits and no CLI.
+    pub fn is_metered(&self) -> bool {
+        matches!(self, Provider::Api | Provider::Local)
     }
 }
 
@@ -112,6 +129,10 @@ pub struct AccountConfig {
     /// Optional notes
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// Api and local accounts: which turns from the raw log sources this account claims, and
+    /// how to price them (`service`, `match`, `price_per_mtok`, `price_like`; see docs/sources.md).
+    #[serde(flatten)]
+    pub rules: crate::sources::AccountRules,
 }
 
 fn default_true() -> bool {
@@ -194,8 +215,52 @@ pub struct TokenMetrics {
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
     pub turns: u64,
-    /// Estimated pay-as-you-go API dollar value for these tokens
+    /// Estimated pay-as-you-go API dollar value for these tokens. On an `api` account, what the
+    /// usage cost, priced as `cost` says; on a `local` account, nothing.
     pub estimated_api_value_usd: f64,
+    /// `api` accounts only: which figure each turn's dollars came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostBasis>,
+}
+
+/// Where the dollars of metered usage came from, turn by turn, in this order: the cost the log
+/// recorded, else the account's own price, else drawdown's price table by model, else none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostBasis {
+    /// Dollars recorded in the logs (what the provider charged, or the harness's own estimate)
+    pub logged_usd: f64,
+    pub logged_turns: u64,
+    /// Dollars at the account's `price_per_mtok` or `price_like`
+    pub configured_usd: f64,
+    pub configured_turns: u64,
+    /// Dollars at drawdown's price table (list prices)
+    pub list_usd: f64,
+    pub list_turns: u64,
+    /// Turns with no figure: nothing logged, no account price, model not in the table
+    pub unpriced_turns: u64,
+}
+
+impl CostBasis {
+    pub fn add(&mut self, o: &CostBasis) {
+        self.logged_usd += o.logged_usd;
+        self.logged_turns = self.logged_turns.saturating_add(o.logged_turns);
+        self.configured_usd += o.configured_usd;
+        self.configured_turns = self.configured_turns.saturating_add(o.configured_turns);
+        self.list_usd += o.list_usd;
+        self.list_turns = self.list_turns.saturating_add(o.list_turns);
+        self.unpriced_turns = self.unpriced_turns.saturating_add(o.unpriced_turns);
+    }
+
+    pub fn total_usd(&self) -> f64 {
+        self.logged_usd + self.configured_usd + self.list_usd
+    }
+
+    /// Adds `src` into `dst`, keeping `None` when neither has a basis.
+    pub fn merge(dst: &mut Option<CostBasis>, src: &Option<CostBasis>) {
+        if let Some(s) = src {
+            dst.get_or_insert_with(CostBasis::default).add(s);
+        }
+    }
 }
 
 impl TokenMetrics {
@@ -291,6 +356,14 @@ pub struct DailyUsagePoint {
     pub claude_api_usd: f64,
     pub codex_api_usd: f64,
     pub agy_api_usd: f64,
+    /// Api accounts: tokens, and what they cost
+    #[serde(default)]
+    pub api_tokens: u64,
+    #[serde(default)]
+    pub api_usd: f64,
+    /// Local accounts: tokens (they cost nothing per turn)
+    #[serde(default)]
+    pub local_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -397,6 +470,16 @@ pub struct SpendProjection {
     /// Upcoming subscription renewals sorted soonest-first
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upcoming_renewals: Vec<RenewalItem>,
+    /// Usage charges of `api` accounts (billed per token) this calendar month so far. Already part
+    /// of `projected_variable_overage_usd` and the projected spend.
+    #[serde(default)]
+    pub usage_charges_mtd_usd: f64,
+    /// The same, projected to the end of the month at this month's pace
+    #[serde(default)]
+    pub usage_charges_projected_usd: f64,
+    /// How this month's usage charges were priced; absent when there are none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_charges_basis: Option<CostBasis>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +581,9 @@ pub struct DrawdownReport {
     /// Absent when the ledger is off or cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub records: Option<crate::records::Records>,
+    /// The raw log sources read for `api` and `local` accounts, and what each held.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::sources::SourceStatus>,
 }
 
 /// Usage the totals do not break down, read from the usage ledger (`src/ledger.rs`).
@@ -586,8 +672,13 @@ pub struct MonthUsage {
     pub month: String,
     pub total_tokens: u64,
     pub turns: u64,
+    /// Subscription turns at API rates, plus what `api` turns cost (see `usage_charges`).
+    /// `local` turns add nothing.
     pub api_rate_usd: f64,
     pub by_provider: Vec<UsageSlice>,
+    /// The `api` part of `api_rate_usd` and how it was priced; absent when the month has none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_charges: Option<CostBasis>,
 }
 
 /// Claude Code's default profile, when no tracked account owns it outright. People who log in and

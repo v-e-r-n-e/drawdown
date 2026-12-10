@@ -3380,7 +3380,7 @@ fn sources_block(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
 
 /// How alerts are set, in the Accounts view's label-and-value lines: whether they are on, what
 /// raises one, and where to change that. Read-only: the settings live in the config file.
-fn alert_lines(s: &AlertSettings, config_path: &str) -> Vec<(&'static str, String)> {
+fn alert_lines(s: &AlertSettings, config_path: &str, low_balance_set: bool) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if !s.enabled {
         out.push(("Status", "Off. None are raised or logged.".to_string()));
@@ -3412,6 +3412,8 @@ fn alert_lines(s: &AlertSettings, config_path: &str) -> Vec<(&'static str, Strin
             (s.expiring_unused, "a weekly limit about to reset mostly unused".to_string()),
             (s.extra_usage, "possible extra usage".to_string()),
             (s.renewal, format!("renewals {} ahead", plural(s.renewal_days.max(0) as usize, "day", "days"))),
+            // Only an account given a `low_balance_usd` can raise this one.
+            (s.low_balance && low_balance_set, "a provider's balance below the level you set".to_string()),
         ];
         let on: Vec<String> = kinds.iter().filter(|(on, _)| *on).map(|(_, t)| t.clone()).collect();
         let raised = if on.is_empty() { "Nothing: every kind is switched off.".to_string() } else { capitalised(&on.join(", ")) + "." };
@@ -3427,7 +3429,8 @@ fn alerts_block(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     let pal = &app.pal;
     let lw = 14;
     let mut out = section("Alerts", "Notices about your limits and renewals. Set in the config file.", w, pal);
-    for (name, value) in alert_lines(&app.alert_settings, &report.config_path) {
+    let low_balance_set = report.accounts.iter().any(|s| s.account.connector.low_balance_usd.is_some());
+    for (name, value) in alert_lines(&app.alert_settings, &report.config_path, low_balance_set) {
         for (i, l) in wrap(&value, w.saturating_sub(lw)).into_iter().enumerate() {
             let colour = if name == "See them" || name == "Status" { pal.ink } else { pal.ink2 };
             out.push(
@@ -4033,7 +4036,7 @@ mod tests {
 
     #[test]
     fn alert_settings_read_back_in_plain_words() {
-        let on = alert_lines(&AlertSettings::default(), "/home/u/.config/drawdown/config.json");
+        let on = alert_lines(&AlertSettings::default(), "/home/u/.config/drawdown/config.json", false);
         assert_eq!(on[0], ("Status", "On. Each is shown as a desktop notification and logged.".to_string()));
         assert!(on[1].1.starts_with("Running out early, low at 25% and 10%, spent,"));
         assert!(on[1].1.ends_with("renewals 3 days ahead."));
@@ -4045,15 +4048,15 @@ mod tests {
             renewal: false,
             ..AlertSettings::default()
         };
-        let l = alert_lines(&quiet, "c");
+        let l = alert_lines(&quiet, "c", false);
         assert!(l[0].1.ends_with("From 22:00 to 08:00 they are logged, not shown."));
         assert!(!l[1].1.contains("refilled") && !l[1].1.contains("renewals"));
 
         let logged = AlertSettings { desktop: false, ..AlertSettings::default() };
-        assert_eq!(alert_lines(&logged, "c")[0].1, "On, but only logged: desktop notifications are off.");
+        assert_eq!(alert_lines(&logged, "c", false)[0].1, "On, but only logged: desktop notifications are off.");
 
         let off = AlertSettings { enabled: false, ..AlertSettings::default() };
-        let l = alert_lines(&off, "c");
+        let l = alert_lines(&off, "c", false);
         assert_eq!(l[0], ("Status", "Off. None are raised or logged.".to_string()));
         assert_eq!(l.len(), 3);
     }

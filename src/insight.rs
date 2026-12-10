@@ -439,7 +439,8 @@ pub fn verdict(report: Option<&DrawdownReport>, filter: Option<Provider>, now: i
             ),
         );
     }
-    let silent = accounts.iter().filter(|s| s.buckets.is_empty()).count();
+    // `api` and `local` accounts have no limits to read, so they are never "silent".
+    let silent = accounts.iter().filter(|s| !s.account.provider.is_metered() && s.buckets.is_empty()).count();
     let aside = (silent > 0).then(|| {
         format!(
             "{} no live reading, so {} not counted here.",

@@ -1,8 +1,8 @@
 //! Personal records: personal bests over everything the usage ledger holds, by the rules in
 //! `docs/records.md` (that file is the specification; the tests below check this code against it).
 //!
-//! Every reading adds them to the report as `records`; `drawdown records` prints them and
-//! `drawdown share` sends them to a public board.
+//! Every reading adds them to the report as `records`; `drawdown records` prints them. They are
+//! worked out and kept on this machine only.
 //!
 //! Days are the machine's local calendar days: a day runs from its first instant to the first
 //! instant of the next, so a day when the clocks change is 23 or 25 hours long.
@@ -55,7 +55,7 @@ pub struct Event {
     pub unit: &'static str,
 }
 
-/// The events of version 1, in the order the contract lists them.
+/// The events of version 1, in the order `docs/records.md` lists them.
 pub const EVENTS: [Event; 10] = [
     Event { id: "output_day", title: "Most output in a day", unit: "tokens" },
     Event { id: "output_week", title: "Most output in seven days", unit: "tokens" },
@@ -161,7 +161,7 @@ pub struct Records {
     /// The local date of the ledger's first turn
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_day: Option<String>,
-    /// One per event the data supports (one per class for `return_month`), in the contract's order
+    /// One per event the data supports (one per class for `return_month`), in `docs/records.md`'s order
     pub entries: Vec<RecordEntry>,
     /// The events the data cannot support yet, and why
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1501,8 +1501,8 @@ pub fn for_report(snapshots: &[AccountSnapshot]) -> Option<Records> {
     .flatten()
 }
 
-/// Records for `drawdown records` and `drawdown share`: the configured log folders brought up to
-/// date first, as `drawdown sessions` does, without asking any CLI.
+/// Records for `drawdown records`: the configured log folders brought up to date first, as
+/// `drawdown sessions` does, without asking any CLI.
 pub fn from_config(config: Option<&Path>) -> Result<Records> {
     if !ledger::enabled() {
         anyhow::bail!("The usage ledger is turned off (DRAWDOWN_NO_LEDGER is set), and records come only from it.");

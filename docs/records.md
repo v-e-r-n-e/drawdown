@@ -4,11 +4,12 @@ A record is a personal best over everything drawdown's usage ledger holds. This 
 specification: `src/records.rs` computes exactly what is written here, and its tests check the
 cases named below. When a rule changes, this file changes with it and `records::VERSION` goes up.
 
-Records appear in three places, always the same figures:
+Records appear in two places, always the same figures:
 
 - `drawdown records` (and `--json`), which brings the ledger up to date from the logs first;
-- the `records` field of every reading (`drawdown --json`, the dashboard's data);
-- `drawdown share`, which sends some of each record to a public board ([sharing.md](sharing.md)).
+- the `records` field of every reading (`drawdown --json`, the dashboard's data).
+
+Records are worked out and kept on this machine only; nothing about them is sent anywhere.
 
 This is version 1.
 
@@ -59,7 +60,7 @@ record has to be beaten, not equalled. Days, weeks, months and streaks compare t
 sessions compare their last turn, then their first; weekly windows compare their last reset.
 
 **Absent, never zero.** A record needs a value above zero. When nothing in the data can give one,
-the event is listed under `absent` with the reason, and it is never shown or sent as zero.
+the event is listed under `absent` with the reason, and it is never shown as zero.
 
 ## The events
 

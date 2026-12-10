@@ -53,6 +53,14 @@ struct ConnectRequest {
     payment_method: Option<String>,
 }
 
+/// The alert settings are edited by hand in the config file while the server runs. Take the
+/// file's, so the page shows them as they are and saving an account does not write old ones back.
+fn keep_file_alerts(cfg: &mut DrawdownConfig, path: &std::path::Path) {
+    if let Ok((on_disk, _, true)) = crate::config::load_config(Some(path)) {
+        cfg.alerts = on_disk.alerts;
+    }
+}
+
 struct ServerState {
     /// True when the server listens on this machine only (the default).
     loopback_only: bool,
@@ -325,7 +333,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
             write_response(&mut stream, 200, "application/json", &payload).await?;
         }
         ("GET", "/api/config") => {
-            let cfg = state.config.read().await.clone();
+            let mut cfg = state.config.read().await.clone();
+            keep_file_alerts(&mut cfg, &state.config_path);
             let payload = serde_json::to_vec(&cfg)?;
             write_response(&mut stream, 200, "application/json", &payload).await?;
         }
@@ -377,6 +386,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                         } else {
                             cfg.accounts.push(incoming);
                         }
+                        keep_file_alerts(&mut cfg, &state.config_path);
                         if let Err(err) = save_config(&cfg, &state.config_path) {
                             let msg = serde_json::json!({ "error": err.to_string() }).to_string();
                             write_response(&mut stream, 500, "application/json", msg.as_bytes())
@@ -461,6 +471,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                             notes: None,
                         };
                         cfg.accounts.push(acc.clone());
+                        keep_file_alerts(&mut cfg, &state.config_path);
                         if let Err(err) = save_config(&cfg, &state.config_path) {
                             let msg = serde_json::json!({ "error": err.to_string() }).to_string();
                             write_response(&mut stream, 500, "application/json", msg.as_bytes())
@@ -526,7 +537,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                     .await?;
                     return Ok(());
                 }
-                if let Err(err) = save_config(&cfg, &state.config_path) {
+                keep_file_alerts(&mut cfg, &state.config_path);
+                        if let Err(err) = save_config(&cfg, &state.config_path) {
                     let msg = serde_json::json!({ "error": err.to_string() }).to_string();
                     write_response(&mut stream, 500, "application/json", msg.as_bytes()).await?;
                     return Ok(());

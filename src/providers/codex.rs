@@ -143,6 +143,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         quota_updated_at,
         hint,
         warnings,
+        reported: None,
     }
 }
 

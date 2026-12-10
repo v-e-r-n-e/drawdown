@@ -2647,6 +2647,8 @@ pub struct TurnFigures {
     pub cache_write: u64,
     /// The one-hour part of `cache_write`, at most `cache_write`
     pub cache_write_1h: u64,
+    /// The dollars the log recorded for the turn (raw log sources only), when asked for
+    pub cost: Option<f64>,
 }
 
 /// Dollars at API rates for these counts of one model, by the ledger's own pricing rule.
@@ -2716,11 +2718,32 @@ impl Ledger {
             })?)
     }
 
+    /// What `turns_check` leaves out, for a folder whose turns' recorded cost is read too: how
+    /// many turns before `before` record a cost, and the sum of their costs in billionths of a
+    /// dollar. Not on the index, so only for the few folders that need it.
+    pub fn cost_check(&self, root_id: i64, before: i64) -> Result<[i64; 2]> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT COUNT(cost), COALESCE(SUM(CAST(ROUND(cost * 1e9) AS INTEGER)), 0)
+                 FROM turns WHERE root_id = ?1 AND ts < ?2",
+            )?
+            .query_row(params![root_id, before], |r| Ok([r.get(0)?, r.get(1)?]))?)
+    }
+
+    /// Every log folder by id, with its provider id and path (for a raw log source's `api` turns,
+    /// `<source key>#<account id>`).
+    pub fn root_paths(&self) -> Result<Vec<(i64, String, String)>> {
+        self.roots()
+    }
+
     /// Calls `f` with each turn of one log folder at or after `from` and before `to`
-    /// (microseconds), oldest first.
-    pub fn each_turn(&self, root_id: i64, from: i64, to: i64, mut f: impl FnMut(&TurnFigures)) -> Result<()> {
+    /// (microseconds), oldest first. With `with_cost`, each turn's recorded cost too (which the
+    /// index does not hold, so the table is read as well).
+    pub fn each_turn(&self, root_id: i64, from: i64, to: i64, with_cost: bool, mut f: impl FnMut(&TurnFigures)) -> Result<()> {
+        let cost = if with_cost { "cost" } else { "NULL" };
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT ts, model_id, session_id, {TURN_COLUMNS} FROM turns
+            "SELECT ts, model_id, session_id, {TURN_COLUMNS}, {cost} FROM turns
              WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3 ORDER BY ts"
         ))?;
         let mut rows = stmt.query(params![root_id, from, to])?;
@@ -2735,6 +2758,7 @@ impl Ledger {
                 cache_read: s.cache_read,
                 cache_write: s.cache_write,
                 cache_write_1h: s.cache_write_1h,
+                cost: r.get(9)?,
             });
         }
         Ok(())
@@ -3437,6 +3461,41 @@ impl Ledger {
         Ok(summary)
     }
 
+    /// What an `api` or `local` account's turns add up to at or after `from` and before `to`
+    /// (microseconds): token counts, and for an `api` account dollars as `claimed_usage` gives
+    /// them (`crate::sources::turn_usd`; `price` is the account's own). For the connectors, which
+    /// set these beside what a provider or a model server reports over the same span.
+    pub fn claimed_span(
+        &self,
+        provider: Provider,
+        account_id: &str,
+        price: Option<crate::pricing::ModelPrice>,
+        from: i64,
+        to: i64,
+    ) -> Result<ClaimedSpan> {
+        let mut out = ClaimedSpan::default();
+        let roots = self.claimed_roots(provider, account_id)?;
+        if roots.is_empty() || to <= from {
+            return Ok(out);
+        }
+        let charged = provider == Provider::Api && account_id != crate::sources::UNASSIGNED_ID;
+        let names = self.model_names()?;
+        self.source_rows(&roots, from, to, |r| {
+            out.turns += 1;
+            out.input = out.input.saturating_add(r.sums.input);
+            out.output = out.output.saturating_add(r.sums.output);
+            out.cache_read = out.cache_read.saturating_add(r.sums.cache_read);
+            out.cache_write = out.cache_write.saturating_add(r.sums.cache_write);
+            if charged {
+                let model = names.get(&r.model_id).map(String::as_str).unwrap_or("");
+                let (usd, basis) = crate::sources::turn_usd(r.cost, model, &r.sums.counts(), price);
+                out.usd += usd;
+                out.unpriced_turns += basis.unpriced_turns;
+            }
+        })?;
+        Ok(out)
+    }
+
     /// Every source turn ever stored, by (month, root provider, model), with dollars as
     /// `claimed_usage` gives them: for the history, which the cached month totals leave out.
     fn source_month_sums(
@@ -3469,6 +3528,21 @@ impl Ledger {
             .map(|((m, p, model), (s, usd, b))| (m, p, model, s, usd, b))
             .collect())
     }
+}
+
+/// An account's turns over a span of time, as `Ledger::claimed_span` adds them up.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClaimedSpan {
+    pub turns: u64,
+    pub input: u64,
+    /// Billed output; reasoning is part of it
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// Dollars, for an `api` account: logged cost, else the account's price, else the price table
+    pub usd: f64,
+    /// Turns with no dollar figure by any of those (left out of `usd`)
+    pub unpriced_turns: u64,
 }
 
 impl Sums {

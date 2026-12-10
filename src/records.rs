@@ -10,9 +10,10 @@
 //! Speed: adding up a few hundred thousand turns takes longer than a reading can spare, so the
 //! turns from before the start of the day before yesterday are summed once and kept in
 //! `records_cache.json` in the data folder, with a check of what they were summed from: for each
-//! log folder, how many turns and the sum of every column records read. Each reading repeats that
-//! check (one pass over the ledger's index, inside SQLite, in the same read transaction as
-//! everything else) and reads only the newer turns; as days pass, the newly settled days are
+//! log folder, how many turns and the sum of every column records read (for `api` folders, the
+//! recorded cost too). Each reading repeats that check (one pass over the ledger's index, inside
+//! SQLite, in the same read transaction as everything else; the few `api` turns are read from the
+//! table for their cost) and reads only the newer turns; as days pass, the newly settled days are
 //! added to the cache. When the check differs, the day boundaries of any summed day have moved
 //! (a new time zone), or the ledger was started afresh, everything is summed again.
 
@@ -31,7 +32,12 @@ use std::path::{Path, PathBuf};
 /// Version of the record rules. Bump it with `docs/records.md` whenever a definition changes.
 pub const VERSION: u32 = 1;
 /// Version of the cache's layout and of what it sums. A different version is summed again.
-const CACHE_VERSION: u32 = 1;
+/// 2: `api` turns' recorded cost is summed and checked (December 2026).
+const CACHE_VERSION: u32 = 2;
+/// Version of `records_prices.json`. A different version is read again from the start of
+/// history.jsonl. 2: readings without `subscription_usd` (taken before drawdown recorded it) are
+/// told from readings with it unknown (December 2026).
+const PRICES_VERSION: u32 = 2;
 const CACHE_FILE: &str = "records_cache.json";
 const PRICES_FILE: &str = "records_prices.json";
 /// Turns from before the start of the local day this many days ago are kept summed.
@@ -105,14 +111,11 @@ fn providers_of(mask: u8) -> Vec<String> {
         .collect()
 }
 
-/// The dollar value of one model's turns on one provider: the charged cost for `api` turns and
-/// the API-rate value for subscription turns; None when it cannot be known.
-///
-/// Until the ledger keeps the cost an API service charged for each turn, `api` turns are priced
-/// the way the ledger prices every turn. This is the one place to change when it does.
+/// The API-rate value of one model's subscription turns; None when it cannot be known. `api`
+/// turns are valued at what they were charged instead (`charged_usd`).
 fn value_usd(provider: &str, model: &str, s: &Counts) -> Option<f64> {
     match provider {
-        "claude" | "codex" | "agy" | "api" => Some(ledger::api_rate_usd(
+        "claude" | "codex" | "agy" => Some(ledger::api_rate_usd(
             model,
             s[IN],
             s[OUT],
@@ -122,6 +125,26 @@ fn value_usd(provider: &str, model: &str, s: &Counts) -> Option<f64> {
         )),
         _ => None,
     }
+}
+
+/// What one day's `api` turns of one model under one log folder were charged, and how many turns
+/// that covers, in the order the rest of drawdown prices a turn (`sources::turn_usd`): the cost
+/// its log recorded, else the account's own price (`price`), else drawdown's price table. Turns
+/// none of these prices are left out of both.
+fn charged_usd(model: &str, c: &Charged, price: Option<crate::pricing::ModelPrice>) -> (f64, u64) {
+    let (_, _, unlogged, logged_nanos, logged_turns) = *c;
+    let mut usd = logged_nanos as f64 / 1e9;
+    let mut turns = logged_turns;
+    if unlogged[TURNS] > 0 {
+        let counts = [unlogged[IN], unlogged[OUT], unlogged[CACHE_READ], unlogged[CACHE_WRITE], unlogged[CACHE_WRITE_1H], 0];
+        // Linear in the counts, so pricing the day's sum is pricing each turn.
+        let (v, basis) = crate::sources::turn_usd(None, model, &counts, price);
+        if basis.unpriced_turns == 0 {
+            usd += v;
+            turns += unlogged[TURNS];
+        }
+    }
+    (usd, turns)
 }
 
 /* ------------------------------------------------------------- the report */
@@ -319,14 +342,50 @@ type ModelSums = (u8, i64, Counts);
 /// One session: turns, output, first and last turn (microseconds).
 type Sess = (u64, u64, i64, i64);
 
+/// One day's `api` turns of one model under one log folder, for what they were charged: (log
+/// folder id, model id, the counts of the turns whose log recorded no cost, the recorded cost of
+/// the others in billionths of a dollar, how many those are). Whole numbers, so sums do not
+/// depend on the order they are added in.
+type Charged = (i64, i64, Counts, i64, u64);
+
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Agg {
     days: BTreeMap<i32, Vec<ModelSums>>,
     /// Sessions by (provider index, the ledger's session id)
     sessions: HashMap<(u8, i64), Sess>,
+    /// `api` turns by day, for charged dollars
+    charged: BTreeMap<i32, Vec<Charged>>,
+}
+
+/// A recorded cost in billionths of a dollar, when it is one (above zero, as `sources::turn_usd`
+/// takes it).
+fn logged_nanos(cost: Option<f64>) -> Option<i64> {
+    cost.filter(|c| c.is_finite() && *c > 0.0).map(|c| (c * 1e9).round() as i64)
+}
+
+fn add_charged(list: &mut Vec<Charged>, x: Charged) {
+    match list.iter_mut().find(|c| c.0 == x.0 && c.1 == x.1) {
+        Some(c) => {
+            for k in 0..6 {
+                c.2[k] = c.2[k].saturating_add(x.2[k]);
+            }
+            c.3 = c.3.saturating_add(x.3);
+            c.4 += x.4;
+        }
+        None => list.push(x),
+    }
 }
 
 impl Agg {
+    /// An `api` turn under log folder `root`, for charged dollars (besides `add`).
+    fn add_charged(&mut self, root: i64, day: i32, t: &TurnFigures) {
+        let x = match logged_nanos(t.cost) {
+            Some(n) => (root, t.model_id, [0; 6], n, 1),
+            None => (root, t.model_id, [1, t.input, t.output, t.cache_read, t.cache_write, t.cache_write_1h], 0, 0),
+        };
+        add_charged(self.charged.entry(day).or_default(), x);
+    }
+
     fn add(&mut self, p: u8, day: i32, t: &TurnFigures) {
         let models = self.days.entry(day).or_default();
         let i = match models.iter().position(|m| m.0 == p && m.1 == t.model_id) {
@@ -374,7 +433,17 @@ impl Agg {
             e.2 = e.2.min(s.2);
             e.3 = e.3.max(s.3);
         }
+        for (day, list) in &other.charged {
+            let mine = self.charged.entry(*day).or_default();
+            for x in list {
+                add_charged(mine, *x);
+            }
+        }
     }
+}
+
+fn is_api(p: u8) -> bool {
+    PROVIDERS.get(p as usize) == Some(&"api")
 }
 
 /// Reads the turns of every folder in `roots` from `from` to `to` (microseconds) into `agg`.
@@ -387,13 +456,27 @@ fn scan<C: Calendar + ?Sized>(
     agg: &mut Agg,
 ) -> Result<()> {
     for &(root, p) in roots {
-        ledger.each_turn(root, from, to, |t| {
+        let api = is_api(p);
+        ledger.each_turn(root, from, to, api, |t| {
             if let Some(day) = days.day_of(t.ts) {
                 agg.add(p, day, t);
+                if api {
+                    agg.add_charged(root, day, t);
+                }
             }
         })?;
     }
     Ok(())
+}
+
+/// The check on one log folder's turns before `before`: `Ledger::turns_check`, and for an `api`
+/// folder `Ledger::cost_check` as well.
+fn root_check(ledger: &Ledger, id: i64, provider: &str, before: i64) -> Result<Vec<i64>> {
+    let mut check = ledger.turns_check(id, before)?.to_vec();
+    if provider == "api" {
+        check.extend(ledger.cost_check(id, before)?);
+    }
+    Ok(check)
 }
 
 /* ------------------------------------------------------------------ cache */
@@ -409,10 +492,12 @@ struct LedgerCache {
     /// Every local day the summed turns span, and the day that starts at `settled_before`, with
     /// the instant each starts: a change of time zone moves at least one of them
     day_starts: Vec<(i32, i64)>,
-    /// Each log folder: id, provider, and `Ledger::turns_check` before `settled_before`
-    roots: Vec<(i64, String, [i64; 10])>,
+    /// Each log folder: id, provider, and `root_check` before `settled_before`
+    roots: Vec<(i64, String, Vec<i64>)>,
     days: Vec<(i32, Vec<ModelSums>)>,
     sessions: Vec<(u8, i64, Sess)>,
+    #[serde(default)]
+    charged: Vec<(i32, Vec<Charged>)>,
 }
 
 impl LedgerCache {
@@ -420,6 +505,7 @@ impl LedgerCache {
         Agg {
             days: self.days.iter().cloned().collect(),
             sessions: self.sessions.iter().map(|&(p, id, s)| ((p, id), s)).collect(),
+            charged: self.charged.iter().cloned().collect(),
         }
     }
 }
@@ -478,7 +564,7 @@ fn cache_holds<C: Calendar + ?Sized>(
     }
     let known: Vec<&(i64, String)> = roots.iter().filter(|r| provider_index(&r.1).is_some()).collect();
     for (id, provider) in &known {
-        let check = ledger.turns_check(*id, c.settled_before)?;
+        let check = root_check(ledger, *id, provider, c.settled_before)?;
         let ok = match c.roots.iter().find(|r| r.0 == *id) {
             Some(r) => r.1 == *provider && r.2 == check,
             None => check[0] == 0,
@@ -507,7 +593,7 @@ fn settle<C: Calendar + ?Sized>(
     agg.merge(&more);
     let mut checks = Vec::new();
     for (id, p) in roots.iter().filter(|r| provider_index(&r.1).is_some()) {
-        checks.push((*id, p.clone(), ledger.turns_check(*id, settled_before)?));
+        checks.push((*id, p.clone(), root_check(ledger, *id, p, settled_before)?));
     }
     let first = cache
         .day_starts
@@ -524,6 +610,7 @@ fn settle<C: Calendar + ?Sized>(
         roots: checks,
         days: agg.days.into_iter().collect(),
         sessions: agg.sessions.into_iter().map(|((p, id), s)| (p, id, s)).collect(),
+        charged: agg.charged.into_iter().collect(),
     })
 }
 
@@ -569,6 +656,7 @@ fn ledger_sums<C: Calendar + ?Sized>(
                     roots: Vec::new(),
                     days: Vec::new(),
                     sessions: Vec::new(),
+                    charged: Vec::new(),
                 };
                 (settle(l, empty, &roots, days, end_day)?, CacheUse::Rebuilt)
             }
@@ -599,19 +687,27 @@ struct PriceLog {
     last: Option<(i64, i64)>,
     /// Stretches with a known price: from, to (milliseconds), cents a month
     runs: Vec<(i64, i64, i64)>,
-    /// Whether the latest reading read had a known price (for saying why `return_month` is absent)
+    /// Whether the latest reading that recorded the price had it known; None while no reading
+    /// read has recorded it (for saying why `return_month` is absent)
     #[serde(default)]
     latest_known: Option<bool>,
+    /// The first reading with a known price (milliseconds)
+    #[serde(default)]
+    first_known: Option<i64>,
 }
 
 impl PriceLog {
-    /// One reading. A reading with no known price is passed over; a known one holds until the
-    /// next known one, if that comes within `PRICE_HOLDS_MS`.
+    /// One reading that recorded the price: `usd` is None when a plan had none. A reading with no
+    /// known price is passed over; a known one holds until the next known one, if that comes
+    /// within `PRICE_HOLDS_MS`. Readings taken before drawdown recorded the price are not added.
     fn add(&mut self, at_ms: i64, usd: Option<f64>) {
         self.latest_known = Some(usd.is_some_and(|u| u.is_finite() && u >= 0.0));
         let Some(cents) = usd.filter(|u| u.is_finite() && *u >= 0.0).map(|u| (u * 100.0).round() as i64) else {
             return;
         };
+        if self.first_known.is_none_or(|f| at_ms < f) {
+            self.first_known = Some(at_ms);
+        }
         if let Some((t, c)) = self.last {
             if at_ms <= t {
                 return;
@@ -659,8 +755,8 @@ fn update_prices(log: &mut PriceLog, history: &Path) -> bool {
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let head = file_head(&mut f);
-    if log.version != VERSION || len < log.offset || (log.offset > 0 && head != log.head) {
-        *log = PriceLog { version: VERSION, ..PriceLog::default() };
+    if log.version != PRICES_VERSION || len < log.offset || (log.offset > 0 && head != log.head) {
+        *log = PriceLog { version: PRICES_VERSION, ..PriceLog::default() };
     }
     if len == log.offset && log.head.is_some() {
         return false;
@@ -683,8 +779,9 @@ fn update_prices(log: &mut PriceLog, history: &Path) -> bool {
             let Ok(p) = p else {
                 break;
             };
-            if let Some(at) = crate::insight::parse_ms(&p.ts) {
-                log.add(at, p.subscription_usd);
+            // A reading without the field predates it: it says nothing about the price.
+            if let (Some(at), Some(usd)) = (crate::insight::parse_ms(&p.ts), p.subscription_usd) {
+                log.add(at, usd);
             }
         }
     }
@@ -739,8 +836,12 @@ struct Series {
     subs_mask: Vec<u8>,
 }
 
+/// Each `api` log folder's account price (`price_per_mtok` or `price_like`), by folder id: for the
+/// turns whose log recorded no cost.
+type FolderPrices = HashMap<i64, crate::pricing::ModelPrice>;
+
 impl Series {
-    fn new(agg: &Agg, models: &HashMap<i64, String>, today: i32) -> Option<Series> {
+    fn new(agg: &Agg, models: &HashMap<i64, String>, folder_prices: &FolderPrices, today: i32) -> Option<Series> {
         let first = *agg.days.keys().next()?;
         let first = first.min(today);
         let n = (today - first + 1) as usize;
@@ -774,7 +875,8 @@ impl Series {
                     s.paid_turns[i] += c[TURNS];
                     s.paid_mask[i] |= b;
                     let name = models.get(&model).map(String::as_str).unwrap_or("");
-                    let v = value_usd(PROVIDERS[p as usize], name, &c);
+                    // `api` turns are valued at what they were charged, below.
+                    let v = if is_api(p) { None } else { value_usd(PROVIDERS[p as usize], name, &c) };
                     if let Some(v) = v {
                         usd += v;
                         s.value_turns[i] += c[TURNS];
@@ -792,6 +894,15 @@ impl Series {
                 if b & local != 0 {
                     s.local_output[i] += c[OUT];
                     s.local_turns[i] += c[TURNS];
+                }
+            }
+            for c in agg.charged.get(&day).into_iter().flatten() {
+                let name = models.get(&c.1).map(String::as_str).unwrap_or("");
+                let (v, turns) = charged_usd(name, c, folder_prices.get(&c.0).copied());
+                if turns > 0 {
+                    usd += v;
+                    s.value_turns[i] += turns;
+                    s.value_mask[i] |= bit("api");
                 }
             }
             s.value_cents[i] = (usd * 100.0).round() as i64;
@@ -1159,13 +1270,14 @@ fn quota_used<C: Calendar + ?Sized>(q: &QuotaInputs, days: &mut Days<C>) -> Opti
 fn records_from<C: Calendar + ?Sized>(
     agg: &Agg,
     models: &HashMap<i64, String>,
+    folder_prices: &FolderPrices,
     prices: &PriceLog,
     quota: &QuotaInputs,
     days: &mut Days<C>,
     now: DateTime<Utc>,
 ) -> Records {
     let today = days.day_of(now.timestamp_micros()).unwrap_or_else(|| day_number(now.date_naive()));
-    let series = Series::new(agg, models, today);
+    let series = Series::new(agg, models, folder_prices, today);
     let mut entries: Vec<RecordEntry> = Vec::new();
     if let Some(s) = &series {
         entries.extend(day_event(s, "output_day", &s.paid_output, &s.paid_turns, &s.paid_mask, RecordValue::Count));
@@ -1187,7 +1299,15 @@ fn records_from<C: Calendar + ?Sized>(
     let absent = EVENTS
         .iter()
         .filter(|e| !entries.iter().any(|x| x.event == e.id))
-        .map(|e| Absent { event: e.id.to_string(), reason: why_absent(e.id, series.as_ref(), prices, quota) })
+        .map(|e| Absent {
+            event: e.id.to_string(),
+            reason: match e.id {
+                "return_month" if series.as_ref().is_some_and(|s| s.subs_turns.iter().any(|t| *t > 0)) => {
+                    return_month_absent(prices, days, today)
+                }
+                _ => why_absent(e.id, series.as_ref(), quota),
+            },
+        })
         .collect();
     Records {
         version: VERSION,
@@ -1199,11 +1319,69 @@ fn records_from<C: Calendar + ?Sized>(
     }
 }
 
-fn why_absent(id: &str, s: Option<&Series>, prices: &PriceLog, q: &QuotaInputs) -> String {
+/// The first day of the month after the one day `d` falls in.
+fn next_month(d: i32) -> i32 {
+    let m = date_of_number(d);
+    let next = if m.month() == 12 {
+        NaiveDate::from_ymd_opt(m.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(m.year(), m.month() + 1, 1)
+    };
+    next.map_or(d + 31, day_number)
+}
+
+fn month_start(d: i32) -> i32 {
+    let m = date_of_number(d);
+    NaiveDate::from_ymd_opt(m.year(), m.month(), 1).map_or(d, day_number)
+}
+
+const NEEDS: &str = "It needs a finished calendar month with every subscription's price known throughout.";
+
+/// Why `return_month` has no record: which of its needs the data does not meet yet, and from when
+/// it can.
+fn return_month_absent<C: Calendar + ?Sized>(prices: &PriceLog, days: &mut Days<C>, today: i32) -> String {
+    let month_name = |d: i32| date_of_number(d).format("%B %Y").to_string();
+    match (prices.latest_known, prices.first_known) {
+        (Some(false), _) => "drawdown does not know every subscription's price: at the latest reading a monthly or annual plan had no price set or detected. Give it one in the dashboard's account settings or as monthly_cost_usd in config.json (or mark a free plan as free), and the record can begin with the next full month.".into(),
+        (Some(true), Some(first)) => {
+            let Some(first_day) = days.day_of(first.saturating_mul(1000)) else {
+                return NEEDS.into();
+            };
+            // The first month that starts at or after the first reading with a known price.
+            let this = month_start(first_day);
+            let start = if days.start(this) >= first.saturating_mul(1000) { this } else { next_month(this) };
+            let since = date_of_number(first_day).format("%-d %B %Y");
+            if next_month(start) > today {
+                return format!(
+                    "{NEEDS} Readings have recorded the price since {since}, so the first month that can count is {}, once it ends, if drawdown takes a reading at least every 7 days until then.",
+                    month_name(start)
+                );
+            }
+            // Months have ended since: say why the latest of them did not count.
+            let mut last = start;
+            while next_month(next_month(last)) <= today {
+                last = next_month(last);
+            }
+            let end = next_month(last);
+            let why = match prices.month_cents(days.start(last) / 1000, days.start(end) / 1000) {
+                None => "the subscription price was not known for all of it (more than 7 days passed between two readings, or a reading had a plan with no price)",
+                Some(0) => "the plans cost $0 that month, and a $0 plan has no return",
+                Some(_) => "no subscription turn that month has a value at API rates",
+            };
+            format!("{NEEDS} {} did not count: {why}.", month_name(last))
+        }
+        // No reading read has recorded the price: they were all taken before drawdown did.
+        _ => format!(
+            "{NEEDS} No reading in history.jsonl records the subscriptions' price yet (readings record it from this version of drawdown on), so the first month that can count is {}, once it ends.",
+            month_name(next_month(today))
+        ),
+    }
+}
+
+fn why_absent(id: &str, s: Option<&Series>, q: &QuotaInputs) -> String {
     let any_paid = s.is_some_and(|s| s.paid_turns.iter().any(|t| *t > 0));
     match id {
-        "return_month" if prices.latest_known == Some(false) => "drawdown does not know every subscription's price: at the latest reading a monthly or annual plan had no price set or detected. Give it one in the dashboard's account settings or as monthly_cost_usd in config.json (or mark a free plan as free), and the record can begin with the next full month.".into(),
-        "return_month" => "It needs a finished calendar month in which drawdown knew every subscription's price throughout: each reading's price counts until the next reading, if that comes within 7 days, and readings began recording it in December 2026.".into(),
+        "return_month" => "No subscription turns (Claude, Codex, Antigravity) in the ledger: the record sets their value at API rates against the plans' price.".into(),
         "quota_used" => {
             let n = weekly_windows(q).values().map(Vec::len).max().unwrap_or(0);
             format!(
@@ -1233,14 +1411,37 @@ fn prices_path() -> PathBuf {
     data_dir().join(PRICES_FILE)
 }
 
-/// Records as of `now`, from an open ledger and the files in the data folder.
-fn compute(ledger: &Ledger, now: DateTime<Utc>, segments: &[Segment], providers: HashMap<String, Provider>) -> Result<Records> {
+/// Each `api` log folder's account price, from the `api` accounts' own prices by account id
+/// (`ledger::account_prices`): a raw log source's `api` folder is `<source key>#<account id>`.
+fn folder_prices(ledger: &Ledger, accounts: &HashMap<String, crate::pricing::ModelPrice>) -> FolderPrices {
+    if accounts.is_empty() {
+        return FolderPrices::new();
+    }
+    ledger
+        .root_paths()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, p, _)| p == "api")
+        .filter_map(|(id, _, path)| Some((id, *accounts.get(path.rsplit_once('#')?.1)?)))
+        .collect()
+}
+
+/// Records as of `now`, from an open ledger and the files in the data folder. `account_prices`:
+/// the `api` accounts' own prices, by account id.
+fn compute(
+    ledger: &Ledger,
+    now: DateTime<Utc>,
+    segments: &[Segment],
+    providers: HashMap<String, Provider>,
+    account_prices: &HashMap<String, crate::pricing::ModelPrice>,
+) -> Result<Records> {
     let started = std::time::Instant::now();
     let cal = chrono::Local;
     let mut days = Days::new(&cal);
     let now_us = now.timestamp_micros();
     let today = days.day_of(now_us).unwrap_or_else(|| day_number(now.date_naive()));
     let (agg, models, how) = ledger_sums(ledger, &mut days, now_us, today, &cache_path())?;
+    let folder_prices = folder_prices(ledger, account_prices);
 
     let mut prices: PriceLog = read_json(&prices_path()).unwrap_or_default();
     if update_prices(&mut prices, &crate::config::history_path()) {
@@ -1268,7 +1469,7 @@ fn compute(ledger: &Ledger, now: DateTime<Utc>, segments: &[Segment], providers:
             .sum()
     };
     let quota = QuotaInputs { windows: &windows, providers: &providers, turns: &count };
-    let out = records_from(&agg, &models, &prices, &quota, &mut days, now);
+    let out = records_from(&agg, &models, &folder_prices, &prices, &quota, &mut days, now);
     if std::env::var_os("DRAWDOWN_RECORDS_TIMING").is_some() {
         eprintln!(
             "records: {:.1} ms ({})",
@@ -1293,7 +1494,8 @@ pub fn for_report(snapshots: &[AccountSnapshot]) -> Option<Records> {
         let ledger = Ledger::open().ok()?;
         let segments = ledger::segments_for_report(snapshots);
         let providers = snapshots.iter().map(|s| (s.account.id.clone(), s.account.provider)).collect();
-        compute(&ledger, ledger::reading_time(), &segments, providers).ok()
+        let prices = ledger::account_prices(snapshots.iter().map(|s| &s.account));
+        compute(&ledger, ledger::reading_time(), &segments, providers, &prices).ok()
     }))
     .ok()
     .flatten()
@@ -1316,7 +1518,8 @@ pub fn from_config(config: Option<&Path>) -> Result<Records> {
     }
     ledger.compact_if_due()?;
     let providers = cfg.accounts.iter().map(|a| (a.id.clone(), a.provider)).collect();
-    compute(&ledger, ledger::reading_time(), &segments, providers)
+    let prices = ledger::account_prices(&cfg.accounts);
+    compute(&ledger, ledger::reading_time(), &segments, providers, &prices)
 }
 
 pub fn run_records(config: Option<&Path>, json: bool) -> Result<()> {
@@ -1654,7 +1857,11 @@ mod tests {
                 output: x.output,
                 ..TurnFigures::default()
             };
-            agg.add(x.p, days.day_of(ts).unwrap(), &fig);
+            let day = days.day_of(ts).unwrap();
+            agg.add(x.p, day, &fig);
+            if x.p == A {
+                agg.add_charged(1, day, &fig);
+            }
         }
         agg
     }
@@ -1673,7 +1880,7 @@ mod tests {
         let zero = |_: &str, _: i64, _: i64| 0u64;
         let q = QuotaInputs { windows: &w, providers: &p, turns: &zero };
         let mut days = Days::new(cal);
-        records_from(&agg, &models(), prices, &q, &mut days, DateTime::parse_from_rfc3339(now).unwrap().with_timezone(&Utc))
+        records_from(&agg, &models(), &FolderPrices::new(), prices, &q, &mut days, DateTime::parse_from_rfc3339(now).unwrap().with_timezone(&Utc))
     }
 
     fn get<'a>(r: &'a Records, id: &str) -> &'a RecordEntry {
@@ -1744,7 +1951,7 @@ mod tests {
         let q = QuotaInputs { windows: &w, providers: &p, turns: &zero };
         let mut days = Days::new(&NewYork);
         let now = DateTime::parse_from_rfc3339("2026-06-03T12:00:00Z").unwrap().with_timezone(&Utc);
-        let r = records_from(&agg, &models(), &PriceLog::default(), &q, &mut days, now);
+        let r = records_from(&agg, &models(), &FolderPrices::new(), &PriceLog::default(), &q, &mut days, now);
         let s = get(&r, "session_output");
         assert_eq!((s.value, s.start.as_str(), s.end.as_str(), s.turns), (RecordValue::Count(300), "2026-05-31", "2026-06-01", 3));
         assert_eq!(s.providers, vec!["claude"]);
@@ -2149,21 +2356,160 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A pi session log line for one assistant turn of an API service.
+    fn pi_turn(n: u32, ts: &str, model: &str, input: u64, output: u64, cost: Option<f64>) -> String {
+        let mut usage = serde_json::json!({"input": input, "output": output, "cacheRead": 0, "cacheWrite": 0, "totalTokens": input + output});
+        if let Some(c) = cost {
+            usage["cost"] = serde_json::json!({"total": c});
+        }
+        serde_json::json!({"type": "message", "id": format!("n{n}"), "timestamp": ts, "message": {
+            "role": "assistant", "provider": "openrouter", "model": model,
+            "responseId": format!("gen-{n:010}-abcdefghij"), "timestamp": utc_us(ts) / 1000, "usage": usage}})
+        .to_string()
+    }
+
+    /// A ledger with one pi log of OpenRouter turns, claimed by the `api` account "or".
+    fn api_ledger(dir: &Path, turns: &[String]) -> (Ledger, i64) {
+        let logs = dir.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mut text = serde_json::json!({"type": "session", "version": 3, "id": "sess-a", "timestamp": "2026-06-01T12:00:00Z", "cwd": "/home/u/project"}).to_string();
+        for t in turns {
+            text.push('\n');
+            text.push_str(t);
+        }
+        fs::write(logs.join("s.jsonl"), text + "\n").unwrap();
+        let src = crate::sources::Source::from_config(&crate::sources::SourceConfig {
+            path: logs.display().to_string(),
+            name: Some("pi".into()),
+            map: BTreeMap::new(),
+            counters: crate::sources::Counters::Auto,
+            cost_unit: None,
+            enabled: true,
+        });
+        let accounts: Vec<crate::model::AccountConfig> =
+            vec![serde_json::from_value(serde_json::json!({"id": "or", "provider": "api", "label": "OR", "service": "openrouter"})).unwrap()];
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        l.sync_source(&src, &crate::sources::Router::new(&accounts), &[]).unwrap();
+        let root = l.root_paths().unwrap().into_iter().find(|r| r.1 == "api").map(|r| r.0).unwrap();
+        (l, root)
+    }
+
+    #[test]
+    fn api_turns_count_at_what_they_were_charged() {
+        let dir = temp("charged");
+        // On 2 June: a turn whose log recorded $2.50, and one with no cost of 1M input and 1M output.
+        let (l, root) = api_ledger(
+            &dir,
+            &[
+                pi_turn(1, "2026-06-02T15:00:00Z", "claude-sonnet-4-6", 1_000, 1_000_000, Some(2.5)),
+                pi_turn(2, "2026-06-02T16:00:00Z", "claude-sonnet-4-6", 1_000_000, 1_000_000, None),
+                pi_turn(3, "2026-06-03T16:00:00Z", "vendor/made-up-model", 1_000_000, 1_000_000, None),
+            ],
+        );
+        let now = DateTime::parse_from_rfc3339("2026-06-05T12:00:00Z").unwrap().with_timezone(&Utc);
+        let value_day = |prices: &FolderPrices| {
+            let mut days = Days::new(&NewYork);
+            let today = days.day_of(now.timestamp_micros()).unwrap();
+            let cache = dir.join(CACHE_FILE);
+            let _ = fs::remove_file(&cache);
+            let (agg, models, _) = ledger_sums(&l, &mut days, now.timestamp_micros(), today, &cache).unwrap();
+            let (w, p) = no_quota();
+            let zero = |_: &str, _: i64, _: i64| 0u64;
+            let q = QuotaInputs { windows: &w, providers: &p, turns: &zero };
+            let r = records_from(&agg, &models, prices, &PriceLog::default(), &q, &mut days, now);
+            let e = get(&r, "value_day").clone();
+            (e.value, e.turns, e.start, e.providers)
+        };
+        // No account price: the logged $2.50, and the unlogged turn at drawdown's list price.
+        let list = crate::pricing::known_price("claude-sonnet-4-6").unwrap().estimate_usd(1_000_000, 1_000_000, 0, 0);
+        let expect = ((2.5 + list) * 100.0).round() / 100.0;
+        assert_eq!(value_day(&FolderPrices::new()), (RecordValue::Amount(expect), 2, "2026-06-02".to_string(), vec!["api".to_string()]));
+        // The account's own price comes before the price table: $1 in and $10 out per million.
+        let own = crate::pricing::ModelPrice { input_per_mtok: 1.0, output_per_mtok: 10.0, cache_read_per_mtok: 1.0, cache_write_per_mtok: 1.0 };
+        let priced = FolderPrices::from([(root, own)]);
+        assert_eq!(value_day(&priced).0, RecordValue::Amount(13.5));
+        // A turn no price covers (3 June, a made-up model) is left out of the value and the count:
+        // with the account's price it is covered, $11.00, below 2 June's $13.50.
+        let (_, _, start, _) = value_day(&priced);
+        assert_eq!(start, "2026-06-02");
+
+        // The cache's check notices a change in a recorded cost alone: the same turns with another
+        // cost check the same on the index and differently on the cost.
+        let dir2 = temp("charged2");
+        let (l2, root2) = api_ledger(
+            &dir2,
+            &[
+                pi_turn(1, "2026-06-02T15:00:00Z", "claude-sonnet-4-6", 1_000, 1_000_000, Some(2.75)),
+                pi_turn(2, "2026-06-02T16:00:00Z", "claude-sonnet-4-6", 1_000_000, 1_000_000, None),
+                pi_turn(3, "2026-06-03T16:00:00Z", "vendor/made-up-model", 1_000_000, 1_000_000, None),
+            ],
+        );
+        let before = utc_us("2026-06-04T00:00:00Z");
+        assert_eq!(l.turns_check(root, before).unwrap()[..6], l2.turns_check(root2, before).unwrap()[..6]);
+        assert_ne!(root_check(&l, root, "api", before).unwrap()[10..], root_check(&l2, root2, "api", before).unwrap()[10..]);
+        assert_eq!(root_check(&l, root, "api", before).unwrap()[10..], [1, 2_500_000_000]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn return_month_says_exactly_what_is_missing() {
+        let turns = [t(C, "2026-12-02T15:00:00Z", 1, 1_000_000), t(C, "2026-12-10T15:00:00Z", 2, 1_000_000)];
+        let now = "2026-12-10T20:00:00Z";
+        let reason = |log: &PriceLog, now: &str| {
+            run(&NewYork, &turns, now, log).absent.into_iter().find(|a| a.event == "return_month").unwrap().reason
+        };
+        // Every reading was taken before drawdown recorded the price: nothing is said to be missing.
+        assert_eq!(
+            reason(&PriceLog::default(), now),
+            "It needs a finished calendar month with every subscription's price known throughout. No reading in history.jsonl records the subscriptions' price yet (readings record it from this version of drawdown on), so the first month that can count is January 2027, once it ends."
+        );
+        // Prices recorded since 10 December: January is the first whole month.
+        let log = priced("2026-12-10T15:00:00Z", "2026-12-10T20:00:00Z", 1, 1000.0);
+        assert_eq!(
+            reason(&log, now),
+            "It needs a finished calendar month with every subscription's price known throughout. Readings have recorded the price since 10 December 2026, so the first month that can count is January 2027, once it ends, if drawdown takes a reading at least every 7 days until then."
+        );
+        // A plan with no price at the latest reading.
+        let mut unknown = log.clone();
+        unknown.add(utc_us("2026-12-10T20:00:00Z") / 1000 + 1, None);
+        assert!(reason(&unknown, now).starts_with("drawdown does not know every subscription's price"));
+        // January ended with a gap of more than 7 days in it.
+        let gap = readings(&[
+            ("2026-12-10T15:00:00Z", "2027-01-10T00:00:00Z", 6, Some(1000.0)),
+            ("2027-01-20T00:00:00Z", "2027-02-03T00:00:00Z", 6, Some(1000.0)),
+        ]);
+        assert_eq!(
+            reason(&gap, "2027-02-03T12:00:00Z"),
+            "It needs a finished calendar month with every subscription's price known throughout. January 2027 did not count: the subscription price was not known for all of it (more than 7 days passed between two readings, or a reading had a plan with no price)."
+        );
+    }
+
     #[test]
     fn prices_are_read_from_history_as_it_grows_and_again_when_it_is_rewritten() {
         let dir = temp("prices");
         let path = dir.join("history.jsonl");
+        // A reading as drawdown writes it: the price, or null when a plan has none.
         let point = |ts: &str, usd: Option<f64>| {
             let mut v = serde_json::json!({"ts": ts, "total_monthly_cost_usd": 0.0, "tokens_today": 0,
                 "estimated_api_value_30d_usd": 0.0, "bucket_remaining": {}});
-            if let Some(u) = usd {
-                v["subscription_usd"] = serde_json::json!(u);
-            }
+            v["subscription_usd"] = serde_json::json!(usd);
             v.to_string()
         };
-        append(&path, &[point("2026-05-01T00:00:00Z", Some(20.0)), point("2026-05-02T00:00:00Z", Some(20.0))]);
+        // A reading taken before drawdown recorded the price: no field at all.
+        let older = |ts: &str| {
+            serde_json::json!({"ts": ts, "total_monthly_cost_usd": 0.0, "tokens_today": 0,
+                "estimated_api_value_30d_usd": 0.0, "bucket_remaining": {}})
+            .to_string()
+        };
+        // Older readings say nothing: no price is known, and none is said to be missing.
+        append(&path, &[older("2026-04-30T00:00:00Z")]);
         let mut log = PriceLog::default();
         assert!(update_prices(&mut log, &path));
+        assert_eq!((log.latest_known, log.first_known, log.last), (None, None, None));
+        append(&path, &[point("2026-05-01T00:00:00Z", Some(20.0)), point("2026-05-02T00:00:00Z", Some(20.0))]);
+        assert!(update_prices(&mut log, &path));
+        assert_eq!(log.first_known, Some(utc_us("2026-05-01T00:00:00Z") / 1000));
         assert_eq!(log.runs, vec![(utc_us("2026-05-01T00:00:00Z") / 1000, utc_us("2026-05-02T00:00:00Z") / 1000, 2000)]);
         // Nothing new: nothing to do. A half-written line waits.
         assert!(!update_prices(&mut log, &path));
@@ -2180,6 +2526,10 @@ mod tests {
         update_prices(&mut log, &path);
         assert_eq!(log.runs[0].1, utc_us("2026-05-03T00:00:00Z") / 1000);
         assert_eq!(log.latest_known, Some(false), "the latest reading had a plan with no price");
+        // An older build's reading after it changes nothing.
+        append(&path, &[older("2026-05-04T01:00:00Z")]);
+        update_prices(&mut log, &path);
+        assert_eq!(log.latest_known, Some(false));
         // Rewritten from the start: read again.
         fs::write(&path, format!("{}\n", point("2026-04-01T00:00:00Z", Some(100.0)))).unwrap();
         assert!(update_prices(&mut log, &path));

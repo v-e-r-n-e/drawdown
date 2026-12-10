@@ -86,6 +86,11 @@ pub async fn collect_and_record(accounts: &[AccountConfig], config_path: &Path) 
 }
 
 pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> DrawdownReport {
+    // What providers and model servers report (network, up to 10 s), alongside everything else.
+    let connectors = {
+        let accs = accounts.to_vec();
+        tokio::task::spawn_blocking(move || crate::connectors::fetch_for_reading(&accs))
+    };
     let mut set: JoinSet<(usize, AccountSnapshot)> = JoinSet::new();
 
     for (idx, account) in accounts.iter().enumerate() {
@@ -126,6 +131,10 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
 
     // Claude Code's default profile may be shared by several logins: split its usage between them.
     let claude_shared_profile = claude::attribute_shared_profile(&mut snapshots);
+
+    // The providers' and servers' own figures, beside the logs' (now up to date) over the same spans.
+    let fetched = connectors.await.unwrap_or_default();
+    crate::connectors::attach(&mut snapshots, &fetched);
 
     let today = Utc::now().date_naive();
     let totals = compute_totals_on_date(&mut snapshots, today);
@@ -656,6 +665,7 @@ pub fn compute_totals_on_date(snapshots: &mut [AccountSnapshot], today: NaiveDat
             usage_charges_mtd_usd: usage_charges_mtd,
             usage_charges_projected_usd: usage_charges_projected,
             usage_charges_basis,
+            usage_charges_reported_usd: crate::connectors::month_charges(snapshots, today),
         },
         token_spend: global_token_spend,
         by_provider,
@@ -730,6 +740,7 @@ mod tests {
                 enabled: true,
                 notes: None,
                 rules: Default::default(),
+                connector: Default::default(),
             },
             collected_at: "2026-12-09T15:00:00Z".into(),
             auth_status: AuthStatus::LocalAndHook,
@@ -789,6 +800,7 @@ mod tests {
             quota_updated_at: None,
             hint: None,
             warnings: vec![],
+            reported: None,
         }
     }
 

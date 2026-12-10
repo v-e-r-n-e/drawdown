@@ -484,6 +484,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                             enabled: true,
                             notes: None,
                             rules: Default::default(),
+                            connector: Default::default(),
                         };
                         cfg.accounts.push(acc.clone());
                         keep_file_alerts(&mut cfg, &state.config_path);

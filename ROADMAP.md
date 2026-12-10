@@ -56,6 +56,7 @@ Prioritized feature roadmap for evolving `drawdown` from a local-first subscript
   - **OpenRouter** (`/api/v1/credits`)
   - **Cursor / GitHub Copilot**
 - **Target:** Single unified Actual vs. API ledger across every AI dollar spent.
+- **Status:** Built in December 2026 for OpenRouter (`/api/v1/key`, and `/api/v1/credits` with a management key), Fireworks and Venice, and for a model server's metrics URL ([docs/connectors.md](docs/connectors.md)). The Anthropic, OpenAI, Cursor and Copilot connectors are not.
 
 ## 9. 24×7 Activity Heatmap & Batch-Window Scheduler
 - **Problem:** Daytime sprints collide with 5-hour caps while overnight and weekend windows go unused.

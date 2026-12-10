@@ -459,6 +459,7 @@ pub(crate) mod tests {
                 enabled: true,
                 notes: None,
                 rules: Default::default(),
+                connector: Default::default(),
             },
             collected_at: iso(NOW),
             auth_status: AuthStatus::LocalAndHook,
@@ -475,6 +476,7 @@ pub(crate) mod tests {
             quota_updated_at: None,
             hint: None,
             warnings: vec![],
+            reported: None,
         }
     }
 

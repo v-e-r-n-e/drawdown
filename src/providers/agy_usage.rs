@@ -39,7 +39,7 @@ struct FileEntry {
 }
 
 /// (unix seconds, model number, input, output, cache read, thinking)
-type CachedTurn = (i64, u64, u64, u64, u64, u64);
+pub(crate) type CachedTurn = (i64, u64, u64, u64, u64, u64);
 
 pub fn conversations_dir(account: &AccountConfig) -> PathBuf {
     let home = account
@@ -52,9 +52,19 @@ pub fn conversations_dir(account: &AccountConfig) -> PathBuf {
         .join("conversations")
 }
 
-/// Rolls up the last 30 days of Antigravity turns for this account. Blocking: run it off the
-/// async runtime.
+/// Rolls up the last 30 days of Antigravity turns for this account, through the usage ledger
+/// unless it is turned off or cannot be opened. Blocking: run it off the async runtime.
 pub fn scan(account: &AccountConfig) -> UsageSummary {
+    let dir = conversations_dir(account);
+    if let Some(usage) = crate::ledger::root_usage(crate::model::Provider::Agy, &dir) {
+        return usage;
+    }
+    scan_direct(account)
+}
+
+/// The scan without the ledger: every changed conversation is read again, with a small file
+/// cache of its own (`<data dir>/agy_usage/<account>.json`).
+pub(crate) fn scan_direct(account: &AccountConfig) -> UsageSummary {
     let dir = conversations_dir(account);
     if !dir.is_dir() {
         return UsageSummary::default();
@@ -89,11 +99,14 @@ fn scan_dir(dir: &Path, cache_path: &Path) -> Vec<TurnRecord> {
             continue;
         };
         // A conversation still being written keeps its newest rows in the write-ahead log, so
-        // that file counts towards "has this changed".
+        // that file counts towards "has this changed" when it holds any. An empty one is
+        // touched by every reader that opens the conversation, this one included.
         let (mut mtime, mut size) = stamp(&path).unwrap_or((0, 0));
         if let Some((wal_mtime, wal_size)) = stamp(&path.with_extension("db-wal")) {
-            mtime = mtime.max(wal_mtime);
-            size += wal_size;
+            if wal_size > 0 {
+                mtime = mtime.max(wal_mtime);
+                size += wal_size;
+            }
         }
         if mtime < cutoff {
             continue;
@@ -188,12 +201,92 @@ fn open_readonly(path: &Path) -> Option<Connection> {
     .ok()
 }
 
+/// One conversation as the usage ledger stores it.
+pub(crate) struct LedgerConversation {
+    pub turns: Vec<CachedTurn>,
+    /// Model numbers named for the first time by this conversation
+    pub learned: Vec<(u64, String)>,
+    /// The folder the conversation ran in, when agy recorded one
+    pub workspace: Option<String>,
+}
+
+/// Reads one conversation for the usage ledger: its turns, any model names not in `known`, and
+/// its workspace folder. None when the file cannot be opened, so it is tried again next time.
+pub(crate) fn read_for_ledger(
+    path: &Path,
+    file_mtime: i64,
+    known: &BTreeMap<u64, String>,
+) -> Option<LedgerConversation> {
+    let conn = open_readonly(path)?;
+    let mut models = known.clone();
+    let turns = read_steps(&conn, file_mtime, &mut models)?;
+    let learned = models
+        .into_iter()
+        .filter(|(number, _)| !known.contains_key(number))
+        .collect();
+    Some(LedgerConversation {
+        turns,
+        learned,
+        workspace: read_workspace(&conn),
+    })
+}
+
+/// The conversation's workspace: a `file://` address in the trajectory record (field 7, or
+/// field 1 of its first field 1). Only that address is read from the record.
+fn read_workspace(conn: &Connection) -> Option<String> {
+    let blob: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let top = pb_fields(&blob)?;
+    let uri = bytes_field(&top, 7).or_else(|| {
+        let first = bytes_field(&top, 1)?;
+        bytes_field(&pb_fields(first)?, 1)
+    })?;
+    workspace_path(std::str::from_utf8(uri).ok()?)
+}
+
+/// `file:///home/u/my%20project` to `/home/u/my project`. Anything that is not a local file
+/// address gives None.
+fn workspace_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let path = String::from_utf8(out).ok()?;
+    let path = path.trim_end_matches('/');
+    path.starts_with('/').then(|| path.to_string())
+}
+
 fn read_conversation(
     path: &Path,
     file_mtime: i64,
     models: &mut BTreeMap<u64, String>,
 ) -> Option<Vec<CachedTurn>> {
     let conn = open_readonly(path)?;
+    read_steps(&conn, file_mtime, models)
+}
+
+fn read_steps(
+    conn: &Connection,
+    file_mtime: i64,
+    models: &mut BTreeMap<u64, String>,
+) -> Option<Vec<CachedTurn>> {
     let mut turns = Vec::new();
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut unknown: HashSet<u64> = HashSet::new();
@@ -229,7 +322,7 @@ fn read_conversation(
         }
     }
     if !unknown.is_empty() {
-        learn_model_names(&conn, &mut unknown, models);
+        learn_model_names(conn, &mut unknown, models);
     }
     Some(turns)
 }
@@ -376,8 +469,30 @@ fn pb_fields(buf: &[u8]) -> Option<Vec<(u64, Wire<'_>)>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A conversation file with these steps (time, model, input, output, cached, thinking,
+    /// response id) and one generation record naming `model`.
+    pub(crate) fn write_conversation(path: &Path, steps: &[(u64, u64, u64, u64, u64, u64, &str)], model: (u64, &str)) {
+        let _ = fs::remove_file(path);
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (idx integer primary key, metadata blob);
+             CREATE TABLE gen_metadata (idx integer primary key, data blob);",
+        )
+        .unwrap();
+        for (i, s) in steps.iter().enumerate() {
+            let blob = step(s.0, s.1, s.2, s.3, s.4, s.5, s.6);
+            conn.execute("INSERT INTO steps VALUES (?1, ?2)", (i as i64, blob)).unwrap();
+        }
+        let mut gen = Vec::new();
+        num(3, model.0, &mut gen);
+        bytes(19, model.1.as_bytes(), &mut gen);
+        let mut top = Vec::new();
+        bytes(1, &gen, &mut top);
+        conn.execute("INSERT INTO gen_metadata VALUES (0, ?1)", (&top,)).unwrap();
+    }
 
     fn varint(mut v: u64, out: &mut Vec<u8>) {
         loop {
@@ -473,6 +588,24 @@ mod tests {
         assert_eq!(turns.iter().map(|t| t.input + t.output + t.cache_read).sum::<u64>(), 360);
         assert!(cache.exists());
         assert_eq!(scan_dir(&dir, &cache).len(), 2, "second pass comes from the cache");
+
+        // The ledger reads the same turns, learns the model's name once, and finds no folder.
+        let conv = read_for_ledger(&dir.join("a.db"), now as i64, &BTreeMap::new()).unwrap();
+        assert_eq!(conv.turns.len(), 2);
+        assert_eq!(conv.learned, vec![(1532, "gemini-4-neon".to_string())]);
+        assert_eq!(conv.workspace, None);
+        let known = BTreeMap::from([(1532, "gemini-4-neon".to_string())]);
+        assert!(read_for_ledger(&dir.join("a.db"), now as i64, &known).unwrap().learned.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_uris_become_folder_paths() {
+        assert_eq!(
+            workspace_path("file:///home/u/my%20project/").as_deref(),
+            Some("/home/u/my project")
+        );
+        assert_eq!(workspace_path("file:///home/u/a%2").as_deref(), Some("/home/u/a%2"));
+        assert_eq!(workspace_path("https://example.com/x"), None);
     }
 }

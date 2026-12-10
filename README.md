@@ -117,6 +117,8 @@ drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --l
 | `drawdown next [--provider claude\|codex\|agy]` | Suggest which account to use next, ranked by where each will stand at its reset, with the command to start it. A suggestion only: drawdown never switches accounts for you (`--json`) |
 | `drawdown waste [--days 30]` | How much of each limit expired unused at its reset, how long limits sat at zero, and an estimated dollar value of unused weekly capacity (`--json`) |
 | `drawdown alerts [--limit 20]` / `drawdown alerts test` | Recent alerts (`--json`), or send one sample desktop notification to check they reach you |
+| `drawdown projects [--days 30] [--json]` | Usage by project folder: tokens, turns, estimated cost at API rates, share, last active, and the split by tool and account |
+| `drawdown sessions [--days 7] [--project NAME] [--limit 50] [--json]` | The most expensive sessions: tool, account, project, first and last turn, turns, tokens, estimated cost at API rates, main model |
 
 ## The dashboard is local, and stays that way
 
@@ -228,6 +230,9 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 - **Window record**: `~/.local/share/drawdown/windows.jsonl` (one line per limit window that has reset; `windows_state.json` holds the windows still running)
 - **Alerts**: `~/.local/share/drawdown/alerts.jsonl` (every alert raised) and `alerts_state.json` (what has already fired)
 - **Last reading**: `~/.local/share/drawdown/last_report.json` (the latest report, replaced whole after each reading; `drawdown line` and the menu bar read it)
+- **Usage ledger**: `~/.local/share/drawdown/ledger.db`, a SQLite file with one row per billed turn: the log folder it came from, a key for the turn, its time, model, token counts, session id and working directory. It never holds message text, prompts or tool output, and it holds no dollar amounts; those are worked out from the price table when the ledger is read. It is also the scan cache: each reading parses only what was added to the logs since the last one. Turns stay in it after Claude Code deletes old session logs, so its history goes back further than the logs do. A ledger that cannot be read is renamed `ledger.db.unreadable-<time>` and a new one is built from the logs still on disk. Set `DRAWDOWN_NO_LEDGER=1` to read the logs directly instead; `drawdown projects`, `drawdown sessions` and the report's `projects`, `sessions` and `ledger` fields need the ledger and are empty without it.
+
+`drawdown projects` groups usage by git repository, worked out from folder paths and a few file checks, never by running git. A folder under `<repo>/.claude/worktrees/` counts under `<repo>`. Otherwise the nearest folder above the session's working directory (and below your home folder) that holds `.git` is the project; a linked worktree, whose `.git` file points into `<repo>/.git/worktrees/`, counts under `<repo>`. A folder in no repository, or one that no longer exists, is a project of its own. The answer for each folder is kept in the ledger, so a worktree deleted later stays with its repository.
 
 ## Roadmap
 

@@ -89,6 +89,7 @@ pub async fn run_server(
         waste: None,
         routing: None,
         alerts: Vec::new(),
+        breakdown: Default::default(),
     };
 
     let state = Arc::new(ServerState {

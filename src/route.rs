@@ -491,6 +491,7 @@ pub(crate) mod tests {
             waste: None,
             routing: None,
             alerts: Vec::new(),
+            breakdown: Default::default(),
         }
     }
 

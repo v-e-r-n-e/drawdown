@@ -1,0 +1,3367 @@
+//! The usage ledger: one row per billed turn drawdown has counted, kept in SQLite at
+//! `<data dir>/ledger.db`.
+//!
+//! It does two jobs. It is the scan cache: for every log file it remembers how far it has been
+//! read, so a reading parses only what was appended since the last one. And it is the record:
+//! Claude Code deletes session logs after about 30 days, but a turn counted here stays, so the
+//! history reaches back past what the logs keep.
+//!
+//! A row holds the log folder it came from, a key that identifies the turn, its time, the model
+//! name, the token counts, the session id and the working directory the session ran in. Never
+//! message text, prompts or tool output. Dollars are not stored: they come from `src/pricing.rs`
+//! when the rows are read, so a price correction applies to old turns too.
+//!
+//! The same turn is never counted twice:
+//! - Claude Code repeats an assistant message on several lines (one per content block) and copies
+//!   earlier messages into a resumed session. A turn is keyed by its message id within one log
+//!   folder, as the direct scan does; of the copies, the one with the most output, and of those
+//!   the latest, is kept.
+//! - Codex logs each event's tokens on its own and, in older logs, only a running total; the
+//!   ledger keeps the running total per file between readings, so a file read in several pieces
+//!   gives the same counts as one read whole. An event logged twice in a row is counted once.
+//! - An Antigravity conversation is a SQLite file that changes in place; when it changes, its
+//!   turns are read again and replace the ones stored for it.
+//!
+//! Set `DRAWDOWN_NO_LEDGER=1` to read the logs directly, as drawdown did before the ledger.
+
+use crate::config::{data_dir, home_dir, load_config};
+use crate::model::{
+    AccountConfig, AccountSnapshot, CreditBalance, LedgerTotals, MonthUsage, ProjectUsage,
+    Provider, QuotaBucket, SessionUsage, TokenMetrics, UsageBreakdown, UsageSlice, UsageSummary,
+};
+use crate::pricing::lookup_price;
+use crate::providers::{agy_usage, claude, codex};
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, SecondsFormat, TimeZone, Utc};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const FILE_NAME: &str = "ledger.db";
+/// Bump with a migration step in `Ledger::migrate` whenever the tables change.
+pub const SCHEMA_VERSION: i64 = 1;
+const US_PER_DAY: i64 = 86_400_000_000;
+/// A log file untouched for longer than this holds no turn inside the 30-day window. The direct
+/// scan skips such files, and a log folder counts as a usage source only if it has a newer one.
+const RECENT_FILE_SECS: u64 = 31 * 86_400;
+/// How many sessions the report lists.
+pub const SESSION_LIMIT: usize = 50;
+const UNKNOWN_PROJECT: &str = "Unknown folder";
+const AGY_MODEL_PREFIX: &str = "antigravity-model-";
+
+/// False when `DRAWDOWN_NO_LEDGER` is set (to anything but `0` or `false`): every reading then
+/// scans the logs directly, as before the ledger.
+pub fn enabled() -> bool {
+    match std::env::var("DRAWDOWN_NO_LEDGER") {
+        Ok(v) => {
+            let v = v.trim();
+            v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")
+        }
+        Err(_) => true,
+    }
+}
+
+pub fn path() -> PathBuf {
+    data_dir().join(FILE_NAME)
+}
+
+/// A testing aid for comparing readings on logs that are still being written:
+/// `DRAWDOWN_USAGE_AS_OF=<RFC 3339 time>` makes every usage reading, with the ledger or without,
+/// count as if it were that time. The windows end there and later turns are left out. Unset in
+/// normal use.
+pub fn as_of() -> Option<DateTime<Utc>> {
+    let v = std::env::var("DRAWDOWN_USAGE_AS_OF").ok()?;
+    DateTime::parse_from_rfc3339(v.trim())
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+/// The time a usage reading counts to: now, or `DRAWDOWN_USAGE_AS_OF` when set.
+pub fn reading_time() -> DateTime<Utc> {
+    as_of().unwrap_or_else(Utc::now)
+}
+
+const SCHEMA_V1: &str = "
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+-- A folder of logs: a Claude profile's projects folder, a Codex sessions folder, an
+-- Antigravity conversations folder.
+CREATE TABLE IF NOT EXISTS roots (
+    id       INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    path     TEXT NOT NULL,
+    UNIQUE (provider, path)
+);
+-- Every log file seen, and how far it has been read.
+CREATE TABLE IF NOT EXISTS files (
+    id             INTEGER PRIMARY KEY,
+    root_id        INTEGER NOT NULL,
+    path           TEXT NOT NULL UNIQUE,
+    size           INTEGER NOT NULL,
+    mtime_ns       INTEGER NOT NULL,
+    inode          INTEGER NOT NULL,
+    parsed_to      INTEGER NOT NULL,
+    state          TEXT,
+    present        INTEGER NOT NULL DEFAULT 1,
+    rate_limits_ts INTEGER,
+    rate_limits    TEXT
+);
+CREATE INDEX IF NOT EXISTS files_by_root ON files(root_id);
+-- Model names as logged. `name` is set when a log gives only a number (Antigravity).
+CREATE TABLE IF NOT EXISTS models (
+    id   INTEGER PRIMARY KEY,
+    raw  TEXT NOT NULL UNIQUE,
+    name TEXT
+);
+-- Working directories sessions ran in, and the project folder each is counted under.
+CREATE TABLE IF NOT EXISTS folders (
+    id      INTEGER PRIMARY KEY,
+    path    TEXT NOT NULL UNIQUE,
+    project TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+-- One row per billed turn: counts, ids, times and references. Never message text.
+CREATE TABLE IF NOT EXISTS turns (
+    id             INTEGER PRIMARY KEY,
+    root_id        INTEGER NOT NULL,
+    key            TEXT NOT NULL,
+    ts             INTEGER NOT NULL,
+    model_id       INTEGER NOT NULL,
+    input          INTEGER NOT NULL,
+    output         INTEGER NOT NULL,
+    cache_read     INTEGER NOT NULL,
+    cache_write    INTEGER NOT NULL,
+    cache_write_1h INTEGER NOT NULL,
+    reasoning      INTEGER NOT NULL,
+    session_id     INTEGER,
+    folder_id      INTEGER,
+    file_id        INTEGER,
+    UNIQUE (root_id, key)
+);
+-- Holds every column a reading sums, so a window is one stretch of this index and the table
+-- itself is not visited.
+CREATE INDEX IF NOT EXISTS turns_by_root_time ON turns(
+    root_id, ts, model_id, input, output, cache_read, cache_write, cache_write_1h, reasoning,
+    folder_id, session_id
+);
+CREATE INDEX IF NOT EXISTS turns_by_file ON turns(file_id);
+-- Sums for past calendar months (UTC), so the history does not re-add every turn each reading.
+CREATE TABLE IF NOT EXISTS month_totals (
+    month          TEXT NOT NULL,
+    provider       TEXT NOT NULL,
+    model          TEXT NOT NULL,
+    turns          INTEGER NOT NULL,
+    input          INTEGER NOT NULL,
+    output         INTEGER NOT NULL,
+    cache_read     INTEGER NOT NULL,
+    cache_write    INTEGER NOT NULL,
+    cache_write_1h INTEGER NOT NULL,
+    PRIMARY KEY (month, provider, model)
+);
+";
+
+/* ------------------------------------------------------------------ time */
+
+/// Microseconds since the epoch, rounded up, so `ts >= ceil_us(t)` holds exactly when a turn at
+/// `ts` (logged to the millisecond) is at or after `t`.
+fn ceil_us(t: DateTime<Utc>) -> i64 {
+    match t.timestamp_nanos_opt() {
+        Some(ns) => ns.div_euclid(1000) + i64::from(ns.rem_euclid(1000) > 0),
+        None => t.timestamp_micros(),
+    }
+}
+
+fn from_us(us: i64) -> DateTime<Utc> {
+    Utc.timestamp_micros(us).single().unwrap_or_else(Utc::now)
+}
+
+fn rfc3339(us: i64) -> String {
+    from_us(us).to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn day_key(day: i64) -> String {
+    NaiveDate::from_ymd_opt(1970, 1, 1)
+        .and_then(|d| d.checked_add_signed(ChronoDuration::days(day)))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+fn month_key(us: i64) -> String {
+    from_us(us).format("%Y-%m").to_string()
+}
+
+fn month_start_us(t: DateTime<Utc>) -> i64 {
+    t.date_naive()
+        .with_day(1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|d| ceil_us(d.and_utc()))
+        .unwrap_or(0)
+}
+
+fn next_month_start_us(t: DateTime<Utc>) -> i64 {
+    let (y, m) = if t.month() == 12 {
+        (t.year() + 1, 1)
+    } else {
+        (t.year(), t.month() + 1)
+    };
+    NaiveDate::from_ymd_opt(y, m, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|d| ceil_us(d.and_utc()))
+        .unwrap_or(i64::MAX)
+}
+
+fn ns_since_epoch(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn recent_cutoff() -> SystemTime {
+    SystemTime::now()
+        .checked_sub(Duration::from_secs(RECENT_FILE_SECS))
+        .unwrap_or(UNIX_EPOCH)
+}
+
+/// The reporting windows of a reading, as the direct scan draws them: today and month-to-date
+/// start at midnight UTC, the 7- and 30-day windows roll with the clock.
+#[derive(Debug, Clone, Copy)]
+pub struct Window {
+    c30: i64,
+    c7: i64,
+    /// Earliest turn any window wants: the 30-day cutoff or the 1st of the month, whichever is first
+    lo: i64,
+    today_day: i64,
+    month_day: i64,
+}
+
+impl Window {
+    pub fn at(now: DateTime<Utc>) -> Self {
+        let cutoff_30d = now - ChronoDuration::days(30);
+        let cutoff_7d = now - ChronoDuration::days(7);
+        let today_start = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .map(|d| d.and_utc())
+            .unwrap_or(cutoff_7d);
+        let month_start = now
+            .date_naive()
+            .with_day(1)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|d| d.and_utc())
+            .unwrap_or(cutoff_30d);
+        let c30 = ceil_us(cutoff_30d);
+        let ms = ceil_us(month_start);
+        Window {
+            c30,
+            c7: ceil_us(cutoff_7d),
+            lo: c30.min(ms),
+            today_day: ceil_us(today_start).div_euclid(US_PER_DAY),
+            month_day: ms.div_euclid(US_PER_DAY),
+        }
+    }
+}
+
+/// Turns at or after `from` and before `to`, in microseconds; `None` leaves that end open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TimeRange {
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+impl TimeRange {
+    pub const ALL: TimeRange = TimeRange { from: None, to: None };
+}
+
+/// Splits time at each change of login: the login active in each stretch, `None` before the
+/// first. The same rule as `login_at` in the Claude provider: a turn belongs to the last change
+/// at or before it.
+pub fn login_ranges(timeline: &[(DateTime<Utc>, String)]) -> Vec<(TimeRange, Option<&str>)> {
+    let starts: Vec<i64> = timeline.iter().map(|(t, _)| ceil_us(*t)).collect();
+    let mut out = vec![(
+        TimeRange {
+            from: None,
+            to: starts.first().copied(),
+        },
+        None,
+    )];
+    for (i, (_, email)) in timeline.iter().enumerate() {
+        out.push((
+            TimeRange {
+                from: Some(starts[i]),
+                to: starts.get(i + 1).copied(),
+            },
+            Some(email.as_str()),
+        ));
+    }
+    out
+}
+
+/* ------------------------------------------------------------- the ledger */
+
+pub struct Ledger {
+    conn: Connection,
+    path: PathBuf,
+}
+
+enum OpenFailure {
+    /// Not a database, or a damaged one
+    Damaged(anyhow::Error),
+    /// Written by a newer drawdown, with this schema version
+    Newer(i64),
+    Other(anyhow::Error),
+}
+
+fn classify(e: rusqlite::Error) -> OpenFailure {
+    if is_damage(&e) {
+        OpenFailure::Damaged(e.into())
+    } else {
+        OpenFailure::Other(e.into())
+    }
+}
+
+fn is_damage(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(f.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
+}
+
+impl Ledger {
+    pub fn open() -> Result<Self> {
+        Self::open_at(&path())
+    }
+
+    /// Opens the ledger at `path`, creating it or bringing its tables up to date. A file that is
+    /// not a readable ledger is renamed `<name>.unreadable-<time>` and a new one started, so a
+    /// reading never fails on it; the new ledger fills from the logs on disk.
+    pub fn open_at(path: &Path) -> Result<Self> {
+        match Self::try_open(path) {
+            Ok(l) => Ok(l),
+            Err(OpenFailure::Damaged(_)) => {
+                set_aside(path)?;
+                Self::try_open(path).map_err(|f| match f {
+                    OpenFailure::Damaged(e) | OpenFailure::Other(e) => e,
+                    OpenFailure::Newer(v) => anyhow!("schema {v}"),
+                })
+            }
+            Err(OpenFailure::Newer(v)) => Err(anyhow!(
+                "{} was written by a newer drawdown (schema {v}, this one reads {SCHEMA_VERSION})",
+                path.display()
+            )),
+            Err(OpenFailure::Other(e)) => Err(e),
+        }
+    }
+
+    fn try_open(path: &Path) -> std::result::Result<Self, OpenFailure> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| OpenFailure::Other(e.into()))?;
+        }
+        let conn = Connection::open(path).map_err(classify)?;
+        conn.busy_timeout(Duration::from_secs(30)).map_err(classify)?;
+        // Reading the schema is what finds a file that is not a database.
+        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))
+            .map_err(classify)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(classify)?;
+        if version > SCHEMA_VERSION {
+            return Err(OpenFailure::Newer(version));
+        }
+        if version == 0 {
+            // A new file: 16 KB pages, so a month of turns is a few hundred page reads. This
+            // takes effect only before the first table is written.
+            conn.execute_batch("PRAGMA page_size = 16384;").map_err(classify)?;
+        }
+        conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+            .map_err(classify)?;
+        // The write-ahead log is cut back to 4 MB after a large write (the first reading).
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=4194304;")
+            .map_err(classify)?;
+        let mut ledger = Ledger {
+            conn,
+            path: path.to_path_buf(),
+        };
+        if version < SCHEMA_VERSION {
+            ledger.migrate().map_err(classify)?;
+        }
+        Ok(ledger)
+    }
+
+    /// Brings the tables up to `SCHEMA_VERSION`, one version at a time.
+    fn migrate(&mut self) -> rusqlite::Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            tx.execute_batch(SCHEMA_V1)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('created_at', ?1)",
+                [Utc::now().to_rfc3339()],
+            )?;
+        }
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        tx.commit()
+    }
+
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT NOT EXISTS (SELECT 1 FROM files)", [], |r| r.get(0))?)
+    }
+
+    fn root_id(&self, provider: Provider, root: &Path) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT id FROM roots WHERE provider = ?1 AND path = ?2")?
+            .query_row(params![provider.as_str(), root_key(root)], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn ensure_root(&self, provider: Provider, root: &Path) -> Result<i64> {
+        if let Some(id) = self.root_id(provider, root)? {
+            return Ok(id);
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO roots (provider, path) VALUES (?1, ?2)",
+            params![provider.as_str(), root_key(root)],
+        )?;
+        self.root_id(provider, root)?
+            .ok_or_else(|| anyhow!("could not record {}", root.display()))
+    }
+
+    /// Display names of the models, by id: the name a log gave, or the one learned for a number.
+    fn model_names(&self) -> Result<HashMap<i64, String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, COALESCE(name, raw) FROM models")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn agy_model_numbers(&self) -> Result<BTreeMap<u64, String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT raw, name FROM models WHERE name IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (raw, name) = row?;
+            if let Some(n) = raw
+                .strip_prefix(AGY_MODEL_PREFIX)
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                out.insert(n, name);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Keeps an unreadable ledger beside the new one, for inspection.
+fn set_aside(path: &Path) -> Result<()> {
+    let stamp = Utc::now().format("%Y%m%dT%H%M%S");
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| FILE_NAME.to_string());
+    let aside = path.with_file_name(format!("{name}.unreadable-{stamp}"));
+    if path.exists() {
+        fs::rename(path, &aside)
+            .with_context(|| format!("could not move the unreadable {} aside", path.display()))?;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{suffix}", path.display()));
+        if side.exists() {
+            let _ = fs::rename(&side, PathBuf::from(format!("{}{suffix}", aside.display())));
+        }
+    }
+    Ok(())
+}
+
+/// After a failed read: a damaged ledger is moved aside so the next reading starts a new one.
+fn note_failure(err: &anyhow::Error) {
+    if err
+        .downcast_ref::<rusqlite::Error>()
+        .is_some_and(is_damage)
+    {
+        let _ = set_aside(&path());
+    }
+}
+
+fn root_key(root: &Path) -> String {
+    root.to_string_lossy().into_owned()
+}
+
+fn int(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn uint(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+/// FNV-1a, 64 bits: a short key that stays the same across builds and platforms.
+fn fnv64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/* -------------------------------------------------------------- scanning */
+
+#[derive(Debug, Clone)]
+struct Found {
+    path: PathBuf,
+    size: u64,
+    mtime_ns: i64,
+    inode: u64,
+    recent: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Known {
+    id: i64,
+    path: String,
+    size: u64,
+    mtime_ns: i64,
+    inode: u64,
+    parsed_to: u64,
+    state: Option<String>,
+    present: bool,
+}
+
+struct Job {
+    found: Found,
+    known: Option<Known>,
+    from: u64,
+    state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    key: String,
+    ts: i64,
+    model: String,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cache_write_1h: u64,
+    reasoning: u64,
+    session: Option<String>,
+    project: Option<String>,
+}
+
+#[derive(Default)]
+struct Parsed {
+    rows: Vec<Row>,
+    /// Byte offset parsing reached: a line still being written waits for the next reading
+    end: u64,
+    state: Option<String>,
+    /// Codex: the newest rate-limit reading in the part read (time, readings)
+    rate_limits: Option<(i64, String)>,
+    /// Antigravity: model numbers named for the first time
+    learned: Vec<(u64, String)>,
+    /// Antigravity: the conversation was read whole, so its stored turns are replaced
+    replace: bool,
+}
+
+/// What a sync did.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct SyncStats {
+    pub files: usize,
+    pub parsed: usize,
+    pub bytes: u64,
+    pub rows: usize,
+    /// Whether the folder holds a log file new enough to have turns in the 30-day window
+    #[serde(skip)]
+    pub recent: bool,
+}
+
+#[cfg(unix)]
+fn inode_of(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn inode_of(_meta: &fs::Metadata) -> u64 {
+    0
+}
+
+/// Every `*.jsonl` under `dir`, walked as the direct scan walks it.
+fn walk_jsonl(dir: &Path, cutoff: SystemTime, out: &mut Vec<Found>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_jsonl(&path, cutoff, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let modified = meta.modified().ok();
+            out.push(Found {
+                size: meta.len(),
+                mtime_ns: modified.map(ns_since_epoch).unwrap_or(0),
+                inode: inode_of(&meta),
+                recent: modified.map_or(true, |m| m >= cutoff),
+                path,
+            });
+        }
+    }
+}
+
+/// Antigravity's conversation files. One still being written keeps its newest rows in the
+/// write-ahead log beside it, so that file counts towards "has this changed" when it holds any.
+/// (An empty one is touched by every reader that opens the conversation, readers included.)
+fn walk_agy(dir: &Path, cutoff: SystemTime, out: &mut Vec<Found>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("db") {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let mut modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let mut size = meta.len();
+        if let Ok(wal) = fs::metadata(path.with_extension("db-wal")) {
+            if wal.len() > 0 {
+                modified = modified.max(wal.modified().unwrap_or(UNIX_EPOCH));
+                size += wal.len();
+            }
+        }
+        out.push(Found {
+            size,
+            mtime_ns: ns_since_epoch(modified),
+            inode: inode_of(&meta),
+            recent: modified >= cutoff,
+            path,
+        });
+    }
+}
+
+/// Calls `f` with each complete line from byte `from` on, and returns where reading stopped. A
+/// last line with no newline yet is taken only if it already parses as JSON; otherwise its writer
+/// is still busy and it waits for the next reading. A line that is not valid UTF-8 is skipped.
+fn read_lines(path: &Path, from: u64, mut f: impl FnMut(&str)) -> io::Result<u64> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut pos = from;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.last() != Some(&b'\n')
+            && serde_json::from_slice::<serde::de::IgnoredAny>(&buf).is_err()
+        {
+            break;
+        }
+        pos += n as u64;
+        let mut end = buf.len();
+        while end > 0 && matches!(buf[end - 1], b'\n' | b'\r') {
+            end -= 1;
+        }
+        if let Ok(text) = std::str::from_utf8(&buf[..end]) {
+            f(text);
+        }
+    }
+    Ok(pos)
+}
+
+/// Of two copies of one turn, whether `new` should replace `old`: the copy with the most output
+/// wins (a message streamed in parts), then the latest. An exact repeat keeps the first, so a
+/// turn copied into a resumed session stays with the session it was first logged in.
+fn replaces(new: &Row, old: &Row) -> bool {
+    new.output > old.output || (new.output == old.output && new.ts > old.ts)
+}
+
+/* Claude Code */
+
+#[derive(Deserialize)]
+struct ClaudeLine {
+    #[serde(default)]
+    timestamp: Option<Value>,
+    #[serde(default)]
+    message: Option<ClaudeMessage>,
+    #[serde(default, rename = "requestId")]
+    request_id: Option<Value>,
+    #[serde(default, rename = "sessionId")]
+    session_id: Option<Value>,
+    #[serde(default)]
+    cwd: Option<Value>,
+}
+
+/// Only these fields of a message are read; its content is skipped unparsed.
+#[derive(Deserialize)]
+struct ClaudeMessage {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    model: Option<Value>,
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+/// One assistant turn from a Claude Code log line, read by the same rules as the direct scan
+/// (`scan_turns` in the Claude provider). The key is None when the line has neither a message
+/// id nor a request id.
+fn claude_row(line: &str) -> Option<(Option<String>, Row)> {
+    let parsed: ClaudeLine = match serde_json::from_str(line) {
+        Ok(p) => p,
+        Err(_) => {
+            // Whatever the quick reader rejects goes through the general one, so the two
+            // readers always agree with the direct scan.
+            let v: Value = serde_json::from_str(line).ok()?;
+            let msg = v.get("message")?;
+            ClaudeLine {
+                timestamp: v.get("timestamp").cloned(),
+                message: Some(ClaudeMessage {
+                    id: msg.get("id").cloned(),
+                    model: msg.get("model").cloned(),
+                    usage: msg.get("usage").cloned(),
+                }),
+                request_id: v.get("requestId").cloned(),
+                session_id: v.get("sessionId").cloned(),
+                cwd: v.get("cwd").cloned(),
+            }
+        }
+    };
+    let msg = parsed.message?;
+    let usage = msg.usage?;
+    let ts = parsed
+        .timestamp
+        .as_ref()
+        .and_then(|t| t.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())?
+        .with_timezone(&Utc);
+    let count = |k: &str| usage.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let input = count("input_tokens");
+    let output = count("output_tokens");
+    let cache_read = count("cache_read_input_tokens");
+    let cache_write = count("cache_creation_input_tokens");
+    let cache_write_1h = usage
+        .get("cache_creation")
+        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
+        return None;
+    }
+    let text = |v: &Option<Value>| {
+        v.as_ref()
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let key = msg
+        .id
+        .as_ref()
+        .and_then(|id| id.as_str())
+        .or_else(|| parsed.request_id.as_ref().and_then(|id| id.as_str()))
+        .map(str::to_string);
+    Some((
+        key,
+        Row {
+            key: String::new(),
+            ts: ceil_us(ts),
+            model: msg
+                .model
+                .as_ref()
+                .and_then(|m| m.as_str())
+                .unwrap_or("claude-sonnet")
+                .to_string(),
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cache_write_1h,
+            reasoning: 0,
+            session: text(&parsed.session_id),
+            project: text(&parsed.cwd),
+        },
+    ))
+}
+
+fn parse_claude_file(path: &Path, from: u64) -> io::Result<Parsed> {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let file = path.display().to_string();
+    let end = read_lines(path, from, |line| {
+        if !line.contains("\"usage\"") {
+            return;
+        }
+        let Some((key, mut row)) = claude_row(line) else {
+            return;
+        };
+        // A turn with neither id is keyed by what it holds, so reading its file again finds it.
+        row.key = key.unwrap_or_else(|| {
+            let content = format!(
+                "{file}|{}|{}|{}|{}|{}",
+                row.ts, row.input, row.output, row.cache_read, row.cache_write
+            );
+            format!("anon:{:016x}", fnv64(&content))
+        });
+        match index.get(&row.key) {
+            Some(&i) => {
+                if replaces(&row, &rows[i]) {
+                    rows[i] = row;
+                }
+            }
+            None => {
+                index.insert(row.key.clone(), rows.len());
+                rows.push(row);
+            }
+        }
+    })?;
+    Ok(Parsed {
+        rows,
+        end,
+        ..Parsed::default()
+    })
+}
+
+/* Codex */
+
+/// What reading a Codex log needs to carry from one part of a file to the next.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CodexState {
+    model: String,
+    /// Running totals (input, cached, output, reasoning) for logs that only report those
+    prev: [u64; 4],
+    session: Option<String>,
+    cwd: Option<String>,
+    rate_limits_ts: Option<i64>,
+}
+
+impl Default for CodexState {
+    fn default() -> Self {
+        CodexState {
+            model: "gpt-5-codex".to_string(),
+            prev: [0; 4],
+            session: None,
+            cwd: None,
+            rate_limits_ts: None,
+        }
+    }
+}
+
+/// The newest rate-limit reading of a Codex log, as stored: percentages and reset times.
+#[derive(Serialize, Deserialize)]
+struct StoredLimits {
+    buckets: Vec<QuotaBucket>,
+    credits: Option<CreditBalance>,
+}
+
+/// Reads a Codex rollout from byte `from`, by the rules of `scan_codex_sessions` in the Codex
+/// provider, except that no event is skipped for its age: the ledger keeps every turn.
+fn parse_codex_file(path: &Path, from: u64, state: Option<&str>, now_us: i64) -> io::Result<Parsed> {
+    let mut st: CodexState = state
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut rows: Vec<Row> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut rate_limits = None;
+    let end = read_lines(path, from, |line| {
+        if !line.contains("token_count")
+            && !line.contains("rate_limits")
+            && !line.contains("turn_context")
+            && !line.contains("session_meta")
+        {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let ts_text = v.get("timestamp").and_then(|t| t.as_str());
+        let ts = ts_text
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let payload = v.get("payload").unwrap_or(&v);
+        let event_type = payload
+            .get("type")
+            .or_else(|| v.get("type"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+
+        if event_type == "turn_context" || event_type == "session_meta" {
+            if let Some(m) = payload
+                .get("model")
+                .or_else(|| payload.get("model_name"))
+                .and_then(|x| x.as_str())
+            {
+                if !m.is_empty() {
+                    st.model = m.to_string();
+                }
+            }
+            if event_type == "session_meta" && st.session.is_none() {
+                st.session = payload
+                    .get("id")
+                    .or_else(|| payload.get("session_id"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            if let Some(cwd) = payload
+                .get("cwd")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                st.cwd = Some(cwd.to_string());
+            }
+        }
+
+        if let Some(rl) = payload.get("rate_limits").or_else(|| v.get("rate_limits")) {
+            if !rl.is_null() {
+                let event_us = ts.map(ceil_us).unwrap_or(now_us);
+                if st.rate_limits_ts.map_or(true, |prev| event_us >= prev) {
+                    let (buckets, credits, _) =
+                        codex::parse_codex_rate_limits_value(rl, "codex-session-log");
+                    if !buckets.is_empty() {
+                        st.rate_limits_ts = Some(event_us);
+                        rate_limits = serde_json::to_string(&StoredLimits { buckets, credits })
+                            .ok()
+                            .map(|j| (event_us, j));
+                    }
+                }
+            }
+        }
+
+        if event_type != "token_count" {
+            return;
+        }
+        let Some(event_ts) = ts else {
+            return;
+        };
+        let info = payload.get("info").unwrap_or(payload);
+        let count = |node: &Value, k: &str| node.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+        let (inp, cached, out_tok, reasoning) = if let Some(last) = info.get("last_token_usage") {
+            let total_in = count(last, "input_tokens");
+            let cached_in = count(last, "cached_input_tokens");
+            (
+                total_in.saturating_sub(cached_in),
+                cached_in,
+                count(last, "output_tokens"),
+                count(last, "reasoning_output_tokens"),
+            )
+        } else if let Some(tot) = info.get("total_token_usage") {
+            let now = [
+                count(tot, "input_tokens"),
+                count(tot, "cached_input_tokens"),
+                count(tot, "output_tokens"),
+                count(tot, "reasoning_output_tokens"),
+            ];
+            let d: Vec<u64> = (0..4).map(|i| now[i].saturating_sub(st.prev[i])).collect();
+            st.prev = now;
+            (d[0].saturating_sub(d[1]), d[1], d[2], d[3])
+        } else {
+            return;
+        };
+        if inp == 0 && cached == 0 && out_tok == 0 {
+            return;
+        }
+        let running = info
+            .get("total_token_usage")
+            .and_then(|t| t.get("total_tokens"))
+            .and_then(|x| x.as_u64())
+            .map_or_else(|| "-".to_string(), |t| t.to_string());
+        let content = format!(
+            "{stem}|{}|{running}|{inp}|{cached}|{out_tok}|{reasoning}",
+            ts_text.unwrap_or("")
+        );
+        // Some Codex versions log the same event twice in a row.
+        if !seen.insert(content.clone()) {
+            return;
+        }
+        rows.push(Row {
+            key: format!("{:016x}", fnv64(&content)),
+            ts: ceil_us(event_ts),
+            model: st.model.clone(),
+            input: inp,
+            output: out_tok,
+            cache_read: cached,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning,
+            session: st.session.clone(),
+            project: st.cwd.clone(),
+        });
+    })?;
+    Ok(Parsed {
+        rows,
+        end,
+        state: serde_json::to_string(&st).ok(),
+        rate_limits,
+        ..Parsed::default()
+    })
+}
+
+/* Antigravity */
+
+fn parse_agy_file(found: &Found, models: &BTreeMap<u64, String>) -> Option<Parsed> {
+    let mtime_secs = found.mtime_ns.div_euclid(1_000_000_000);
+    let conv = agy_usage::read_for_ledger(&found.path, mtime_secs, models)?;
+    let stem = found
+        .path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let rows = conv
+        .turns
+        .iter()
+        .enumerate()
+        .map(|(i, &(ts, model, input, output, cache_read, reasoning))| Row {
+            key: format!("{stem}#{i}"),
+            ts: ts.saturating_mul(1_000_000),
+            model: format!("{AGY_MODEL_PREFIX}{model}"),
+            input,
+            output,
+            cache_read,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning,
+            session: Some(stem.clone()),
+            project: conv.workspace.clone(),
+        })
+        .collect();
+    Some(Parsed {
+        rows,
+        end: found.size,
+        learned: conv.learned,
+        replace: true,
+        ..Parsed::default()
+    })
+}
+
+/// Parses each job on a small pool of threads; results come back in job order. A job that
+/// could not be read gives None and is tried again at the next reading.
+fn parse_all(provider: Provider, jobs: &[Job], models: &BTreeMap<u64, String>) -> Vec<Option<Parsed>> {
+    let n = jobs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let now_us = ceil_us(Utc::now());
+    let parse_one = |job: &Job| -> Option<Parsed> {
+        match provider {
+            Provider::Claude => parse_claude_file(&job.found.path, job.from).ok(),
+            Provider::Codex => {
+                parse_codex_file(&job.found.path, job.from, job.state.as_deref(), now_us).ok()
+            }
+            Provider::Agy => parse_agy_file(&job.found, models),
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(n);
+    if threads == 1 {
+        return jobs.iter().map(parse_one).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<Parsed>> = (0..n).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        done.push((i, parse_one(&jobs[i])));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for w in workers {
+            for (i, p) in w.join().unwrap_or_default() {
+                out[i] = p;
+            }
+        }
+    });
+    out
+}
+
+const UPSERT_TURN: &str = "
+INSERT INTO turns (root_id, key, ts, model_id, input, output, cache_read, cache_write,
+                   cache_write_1h, reasoning, session_id, folder_id, file_id)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+ON CONFLICT (root_id, key) DO UPDATE SET
+    ts = excluded.ts, model_id = excluded.model_id, input = excluded.input,
+    output = excluded.output, cache_read = excluded.cache_read,
+    cache_write = excluded.cache_write, cache_write_1h = excluded.cache_write_1h,
+    reasoning = excluded.reasoning, session_id = excluded.session_id,
+    folder_id = excluded.folder_id, file_id = excluded.file_id
+WHERE excluded.output > turns.output
+   OR (excluded.output = turns.output AND excluded.ts > turns.ts)";
+
+/// An Antigravity step read again: the new reading replaces the stored one.
+const REPLACE_TURN: &str = "
+INSERT INTO turns (root_id, key, ts, model_id, input, output, cache_read, cache_write,
+                   cache_write_1h, reasoning, session_id, folder_id, file_id)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+ON CONFLICT (root_id, key) DO UPDATE SET
+    ts = excluded.ts, model_id = excluded.model_id, input = excluded.input,
+    output = excluded.output, cache_read = excluded.cache_read,
+    cache_write = excluded.cache_write, cache_write_1h = excluded.cache_write_1h,
+    reasoning = excluded.reasoning, session_id = excluded.session_id,
+    folder_id = excluded.folder_id, file_id = excluded.file_id";
+
+/// A turn as stored, apart from its key and file: time, model, counts, session, folder.
+type StoredTurn = (i64, i64, [i64; 6], Option<i64>, Option<i64>);
+
+/// Small lookup tables (models, folders, sessions): the id for a name, adding it when new.
+#[derive(Clone, Copy)]
+enum Names {
+    Models,
+    Folders,
+    Sessions,
+}
+
+impl Names {
+    fn sql(self) -> (&'static str, &'static str) {
+        match self {
+            Names::Models => (
+                "SELECT id FROM models WHERE raw = ?1",
+                "INSERT INTO models (raw) VALUES (?1)",
+            ),
+            Names::Folders => (
+                "SELECT id FROM folders WHERE path = ?1",
+                "INSERT INTO folders (path) VALUES (?1)",
+            ),
+            Names::Sessions => (
+                "SELECT id FROM sessions WHERE name = ?1",
+                "INSERT INTO sessions (name) VALUES (?1)",
+            ),
+        }
+    }
+}
+
+fn intern(
+    conn: &Connection,
+    cache: &mut HashMap<String, i64>,
+    table: Names,
+    name: &str,
+) -> rusqlite::Result<i64> {
+    if let Some(&id) = cache.get(name) {
+        return Ok(id);
+    }
+    let (select, insert) = table.sql();
+    let id = match conn
+        .prepare_cached(select)?
+        .query_row([name], |r| r.get(0))
+        .optional()?
+    {
+        Some(id) => id,
+        None => {
+            conn.prepare_cached(insert)?.execute([name])?;
+            conn.last_insert_rowid()
+        }
+    };
+    cache.insert(name.to_string(), id);
+    Ok(id)
+}
+
+/// A parsed turn as it is stored, with its model, session and folder as ids.
+fn stored_form(
+    conn: &Connection,
+    row: &Row,
+    models: &mut HashMap<String, i64>,
+    sessions: &mut HashMap<String, i64>,
+    folders: &mut HashMap<String, i64>,
+) -> rusqlite::Result<StoredTurn> {
+    let model_id = intern(conn, models, Names::Models, &row.model)?;
+    let session_id = row
+        .session
+        .as_deref()
+        .map(|s| intern(conn, sessions, Names::Sessions, s))
+        .transpose()?;
+    let folder_id = row
+        .project
+        .as_deref()
+        .map(|p| intern(conn, folders, Names::Folders, p))
+        .transpose()?;
+    let counts = [
+        int(row.input),
+        int(row.output),
+        int(row.cache_read),
+        int(row.cache_write),
+        int(row.cache_write_1h),
+        int(row.reasoning),
+    ];
+    Ok((row.ts, model_id, counts, session_id, folder_id))
+}
+
+impl Ledger {
+    /// Brings the ledger up to date with the logs under `root`: new files are read whole,
+    /// grown ones from where the last reading stopped, shrunk or replaced ones again from the
+    /// start. Turns from files that have since been deleted stay.
+    pub fn sync(&mut self, provider: Provider, root: &Path) -> Result<SyncStats> {
+        let cutoff = recent_cutoff();
+        let mut found = Vec::new();
+        match provider {
+            Provider::Claude | Provider::Codex => walk_jsonl(root, cutoff, &mut found),
+            Provider::Agy => walk_agy(root, cutoff, &mut found),
+        }
+        let mut stats = SyncStats {
+            files: found.len(),
+            recent: match provider {
+                Provider::Agy => root.is_dir(),
+                _ => found.iter().any(|f| f.recent),
+            },
+            ..SyncStats::default()
+        };
+        let root_id = self.ensure_root(provider, root)?;
+        let known = self.known_files(root_id)?;
+
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut back: Vec<i64> = Vec::new();
+        for f in found {
+            let key = f.path.to_string_lossy().into_owned();
+            let k = known.get(&key).cloned();
+            seen.insert(key);
+            match k {
+                Some(k) if k.size == f.size && k.mtime_ns == f.mtime_ns && k.inode == f.inode => {
+                    if !k.present {
+                        back.push(k.id);
+                    }
+                }
+                // Grown in place: read on from where the last reading stopped.
+                Some(k)
+                    if provider != Provider::Agy
+                        && k.inode == f.inode
+                        && f.size >= k.parsed_to
+                        && (provider != Provider::Codex || k.state.is_some() || k.parsed_to == 0) =>
+                {
+                    jobs.push(Job {
+                        from: k.parsed_to,
+                        state: k.state.clone(),
+                        known: Some(k),
+                        found: f,
+                    });
+                }
+                // New, shrunk or replaced: read from the start.
+                k => jobs.push(Job {
+                    from: 0,
+                    state: None,
+                    known: k,
+                    found: f,
+                }),
+            }
+        }
+        let gone: Vec<i64> = known
+            .values()
+            .filter(|k| k.present && !seen.contains(&k.path))
+            .map(|k| k.id)
+            .collect();
+        if jobs.is_empty() && gone.is_empty() && back.is_empty() {
+            return Ok(stats);
+        }
+        // Oldest first: of two exact copies of a turn, the one first logged keeps it.
+        jobs.sort_by_key(|j| j.found.mtime_ns);
+        let models = if provider == Provider::Agy {
+            self.agy_model_numbers()?
+        } else {
+            BTreeMap::new()
+        };
+        let parsed = parse_all(provider, &jobs, &models);
+        stats.parsed = parsed.iter().filter(|p| p.is_some()).count();
+        stats.bytes = jobs
+            .iter()
+            .zip(&parsed)
+            .filter_map(|(j, p)| p.as_ref().map(|p| p.end.saturating_sub(j.from)))
+            .sum();
+        stats.rows = self.apply(root_id, &jobs, parsed, &gone, &back)?;
+        Ok(stats)
+    }
+
+    fn known_files(&self, root_id: i64) -> Result<HashMap<String, Known>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, path, size, mtime_ns, inode, parsed_to, state, present FROM files WHERE root_id = ?1",
+        )?;
+        let rows = stmt.query_map([root_id], |r| {
+            Ok(Known {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                size: uint(r.get(2)?),
+                mtime_ns: r.get(3)?,
+                inode: uint(r.get(4)?),
+                parsed_to: uint(r.get(5)?),
+                state: r.get(6)?,
+                present: r.get::<_, i64>(7)? != 0,
+            })
+        })?;
+        let mut out = HashMap::new();
+        for k in rows {
+            let k = k?;
+            out.insert(k.path.clone(), k);
+        }
+        Ok(out)
+    }
+
+    /// Writes one sync's results in a single transaction. A file another drawdown process
+    /// recorded in the meantime is left to it.
+    fn apply(
+        &mut self,
+        root_id: i64,
+        jobs: &[Job],
+        parsed: Vec<Option<Parsed>>,
+        gone: &[i64],
+        back: &[i64],
+    ) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut written = 0usize;
+        let mut earliest: Option<i64> = None;
+        let mut model_ids = HashMap::new();
+        let mut folder_ids = HashMap::new();
+        let mut session_ids = HashMap::new();
+        {
+            let mut grown = tx.prepare_cached(
+                "UPDATE files SET size = ?1, mtime_ns = ?2, parsed_to = ?3, state = ?4, present = 1,
+                     rate_limits_ts = COALESCE(?5, rate_limits_ts), rate_limits = COALESCE(?6, rate_limits)
+                 WHERE id = ?7 AND parsed_to = ?8 AND size = ?9 AND mtime_ns = ?10 AND inode = ?11",
+            )?;
+            let mut reread = tx.prepare_cached(
+                "UPDATE files SET size = ?1, mtime_ns = ?2, inode = ?3, parsed_to = ?4, state = ?5,
+                     present = 1, rate_limits_ts = ?6, rate_limits = ?7
+                 WHERE id = ?8 AND parsed_to = ?9 AND size = ?10 AND mtime_ns = ?11 AND inode = ?12",
+            )?;
+            let mut insert_file = tx.prepare_cached(
+                "INSERT INTO files (root_id, path, size, mtime_ns, inode, parsed_to, state, present,
+                                    rate_limits_ts, rate_limits)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)
+                 ON CONFLICT (path) DO NOTHING",
+            )?;
+            let mut upsert = tx.prepare_cached(UPSERT_TURN)?;
+            let mut replace = tx.prepare_cached(REPLACE_TURN)?;
+            let mut file_rows = tx.prepare_cached(
+                "SELECT key, ts, model_id, input, output, cache_read, cache_write, cache_write_1h,
+                        reasoning, session_id, folder_id
+                 FROM turns WHERE file_id = ?1",
+            )?;
+            let mut drop_row = tx.prepare_cached("DELETE FROM turns WHERE root_id = ?1 AND key = ?2")?;
+            let mut name_model = tx.prepare_cached(
+                "INSERT INTO models (raw, name) VALUES (?1, ?2)
+                 ON CONFLICT (raw) DO UPDATE SET name = COALESCE(models.name, excluded.name)",
+            )?;
+            // Rows to write: (time, job, row, file, replaces the stored row)
+            let mut pending: Vec<(i64, usize, usize, i64, bool)> = Vec::new();
+            for (j, (job, p)) in jobs.iter().zip(&parsed).enumerate() {
+                let Some(p) = p else {
+                    continue;
+                };
+                let f = &job.found;
+                let (rl_ts, rl) = match &p.rate_limits {
+                    Some((ts, json)) => (Some(*ts), Some(json.as_str())),
+                    None => (None, None),
+                };
+                let file_id = match &job.known {
+                    Some(k) => {
+                        let changed = if job.from > 0 {
+                            grown.execute(params![
+                                int(f.size), f.mtime_ns, int(p.end), p.state, rl_ts, rl,
+                                k.id, int(k.parsed_to), int(k.size), k.mtime_ns, int(k.inode)
+                            ])?
+                        } else {
+                            reread.execute(params![
+                                int(f.size), f.mtime_ns, int(f.inode), int(p.end), p.state, rl_ts, rl,
+                                k.id, int(k.parsed_to), int(k.size), k.mtime_ns, int(k.inode)
+                            ])?
+                        };
+                        if changed == 0 {
+                            continue;
+                        }
+                        k.id
+                    }
+                    None => {
+                        let added = insert_file.execute(params![
+                            root_id,
+                            f.path.to_string_lossy(),
+                            int(f.size),
+                            f.mtime_ns,
+                            int(f.inode),
+                            int(p.end),
+                            p.state,
+                            rl_ts,
+                            rl
+                        ])?;
+                        if added == 0 {
+                            continue;
+                        }
+                        tx.last_insert_rowid()
+                    }
+                };
+                for (number, name) in &p.learned {
+                    name_model.execute(params![format!("{AGY_MODEL_PREFIX}{number}"), name])?;
+                }
+                if !p.replace {
+                    pending.extend((0..p.rows.len()).map(|i| (p.rows[i].ts, j, i, file_id, false)));
+                    continue;
+                }
+                // A conversation read again: keep the steps that are unchanged, write those that
+                // changed or are new, and drop those no longer in it.
+                let mut stored: HashMap<String, StoredTurn> = HashMap::new();
+                {
+                    let rows = file_rows.query_map([file_id], |r| {
+                        let mut counts = [0i64; 6];
+                        for (k, c) in counts.iter_mut().enumerate() {
+                            *c = r.get(3 + k)?;
+                        }
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            (r.get(1)?, r.get(2)?, counts, r.get(9)?, r.get(10)?),
+                        ))
+                    })?;
+                    for row in rows {
+                        let (k, v) = row?;
+                        stored.insert(k, v);
+                    }
+                }
+                for (i, row) in p.rows.iter().enumerate() {
+                    let now = stored_form(&tx, row, &mut model_ids, &mut session_ids, &mut folder_ids)?;
+                    match stored.remove(&row.key) {
+                        Some(old) if old == now => {}
+                        old => {
+                            if let Some(old) = old {
+                                earliest = Some(earliest.map_or(old.0, |e| e.min(old.0)));
+                            }
+                            pending.push((row.ts, j, i, file_id, true));
+                        }
+                    }
+                }
+                for (key, old) in stored {
+                    earliest = Some(earliest.map_or(old.0, |e| e.min(old.0)));
+                    drop_row.execute(params![root_id, key])?;
+                }
+            }
+            // Oldest first, so the time index fills in order and a window reads as one stretch.
+            // The sort is stable: of two copies with the same time, the older file's goes first.
+            pending.sort_by_key(|x| x.0);
+            for (ts, j, i, file_id, replaces_stored) in pending {
+                let Some(row) = parsed[j].as_ref().map(|p| &p.rows[i]) else {
+                    continue;
+                };
+                let (_, model_id, c, session_id, folder_id) =
+                    stored_form(&tx, row, &mut model_ids, &mut session_ids, &mut folder_ids)?;
+                let stmt = if replaces_stored { &mut replace } else { &mut upsert };
+                let changed = stmt.execute(params![
+                    root_id, row.key, ts, model_id, c[0], c[1], c[2], c[3], c[4], c[5], session_id,
+                    folder_id, file_id
+                ])?;
+                if changed > 0 {
+                    earliest = Some(earliest.map_or(ts, |e| e.min(ts)));
+                    written += 1;
+                }
+            }
+            let mut mark = tx.prepare_cached("UPDATE files SET present = ?1 WHERE id = ?2")?;
+            for id in gone {
+                mark.execute(params![0, id])?;
+            }
+            for id in back {
+                mark.execute(params![1, id])?;
+            }
+        }
+        if let Some(ts) = earliest {
+            // A row replaced by a later copy of the same turn was at most a day older.
+            forget_months_from(&tx, ts.saturating_sub(US_PER_DAY))?;
+        }
+        if written >= COMPACT_AFTER_ROWS {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('compact', '1')
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// After a large build, rewrites the file once so each index lies in order on disk: a
+    /// window of turns is then one contiguous read, even when the file is not in memory. Takes
+    /// about a second for a year of heavy use.
+    pub fn compact_if_due(&mut self) -> Result<()> {
+        let due: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'compact'", [], |r| r.get(0))
+            .optional()?;
+        if due.is_some() {
+            self.compact()?;
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self) -> Result<()> {
+        self.conn.execute_batch("VACUUM;")?;
+        self.conn.execute("DELETE FROM meta WHERE key = 'compact'", [])?;
+        // Give back the write-ahead log the rewrite went through.
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+}
+
+/// A sync that writes this many turns (the first reading, or a rebuild) is followed by a
+/// compaction.
+const COMPACT_AFTER_ROWS: usize = 20_000;
+
+/// The monthly totals cached for past months no longer hold once a turn in or after the month
+/// of `ts` is written.
+fn forget_months_from(conn: &Connection, ts: i64) -> rusqlite::Result<()> {
+    let month = month_key(ts);
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'months_cached_before' AND value > ?1",
+        [&month],
+    )?;
+    conn.execute("DELETE FROM month_totals WHERE month >= ?1", [&month])?;
+    Ok(())
+}
+
+/* --------------------------------------------------------------- reading */
+
+/// Token sums for one group of turns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sums {
+    turns: u64,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    /// The one-hour part of cache writes, at most `cache_write` per turn
+    cache_write_1h: u64,
+    reasoning: u64,
+}
+
+impl Sums {
+    /// Aggregate columns: turns, input, output, cache read, cache write, 1-hour cache write,
+    /// reasoning, starting at column `at`.
+    fn from_row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Sums> {
+        let get = |i: usize| -> rusqlite::Result<u64> {
+            Ok(uint(r.get::<_, Option<i64>>(at + i)?.unwrap_or(0)))
+        };
+        Ok(Sums {
+            turns: get(0)?,
+            input: get(1)?,
+            output: get(2)?,
+            cache_read: get(3)?,
+            cache_write: get(4)?,
+            cache_write_1h: get(5)?,
+            reasoning: get(6)?,
+        })
+    }
+
+    /// One turn's columns: input, output, cache read, cache write, 1-hour cache write,
+    /// reasoning, starting at column `at`.
+    fn turn(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Sums> {
+        let get = |i: usize| -> rusqlite::Result<u64> { Ok(uint(r.get::<_, i64>(at + i)?)) };
+        let cache_write = get(3)?;
+        Ok(Sums {
+            turns: 1,
+            input: get(0)?,
+            output: get(1)?,
+            cache_read: get(2)?,
+            cache_write,
+            cache_write_1h: get(4)?.min(cache_write),
+            reasoning: get(5)?,
+        })
+    }
+
+    fn add(&mut self, o: &Sums) {
+        self.turns = self.turns.saturating_add(o.turns);
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_write = self.cache_write.saturating_add(o.cache_write);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
+        self.reasoning = self.reasoning.saturating_add(o.reasoning);
+    }
+
+    fn total(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    /// Dollars at API rates, by the same rule as the direct scan: the price table's rates, plus
+    /// the extra 0.75x input that a one-hour cache write costs over a five-minute one.
+    fn usd(&self, model: &str) -> f64 {
+        let price = lookup_price(model);
+        price.estimate_usd(self.input, self.output, self.cache_read, self.cache_write)
+            + self.cache_write_1h as f64 * price.input_per_mtok * 0.75 / 1_000_000.0
+    }
+
+    fn add_to(&self, tm: &mut TokenMetrics, usd: f64) {
+        tm.input_tokens = tm.input_tokens.saturating_add(self.input);
+        tm.output_tokens = tm.output_tokens.saturating_add(self.output);
+        tm.cache_read_tokens = tm.cache_read_tokens.saturating_add(self.cache_read);
+        tm.cache_write_tokens = tm.cache_write_tokens.saturating_add(self.cache_write);
+        tm.reasoning_tokens = tm.reasoning_tokens.saturating_add(self.reasoning);
+        tm.total_tokens = tm.total_tokens.saturating_add(self.total());
+        tm.turns = tm.turns.saturating_add(self.turns);
+        tm.estimated_api_value_usd += usd;
+    }
+}
+
+const TURN_COLUMNS: &str = "input, output, cache_read, cache_write, cache_write_1h, reasoning";
+
+pub fn merge_metrics(dst: &mut TokenMetrics, src: &TokenMetrics) {
+    dst.input_tokens = dst.input_tokens.saturating_add(src.input_tokens);
+    dst.output_tokens = dst.output_tokens.saturating_add(src.output_tokens);
+    dst.cache_read_tokens = dst.cache_read_tokens.saturating_add(src.cache_read_tokens);
+    dst.cache_write_tokens = dst.cache_write_tokens.saturating_add(src.cache_write_tokens);
+    dst.reasoning_tokens = dst.reasoning_tokens.saturating_add(src.reasoning_tokens);
+    dst.total_tokens = dst.total_tokens.saturating_add(src.total_tokens);
+    dst.turns = dst.turns.saturating_add(src.turns);
+    dst.estimated_api_value_usd += src.estimated_api_value_usd;
+}
+
+/// Adds `src` into `dst`, window by window. `dst.source` is left as it is.
+pub fn merge_usage(dst: &mut UsageSummary, src: &UsageSummary) {
+    merge_metrics(&mut dst.today, &src.today);
+    merge_metrics(&mut dst.last_7d, &src.last_7d);
+    merge_metrics(&mut dst.month_to_date, &src.month_to_date);
+    merge_metrics(&mut dst.last_30d, &src.last_30d);
+    for (k, v) in &src.by_model_30d {
+        merge_metrics(dst.by_model_30d.entry(k.clone()).or_default(), v);
+    }
+    for (k, v) in &src.by_day_30d {
+        merge_metrics(dst.by_day_30d.entry(k.clone()).or_default(), v);
+    }
+}
+
+/// Whether a summary holds any turn the direct scan would have read (in the 30-day window or
+/// this month).
+pub fn has_turns(u: &UsageSummary) -> bool {
+    u.last_30d.turns > 0 || u.month_to_date.turns > 0
+}
+
+impl Ledger {
+    /// The report's usage figures for turns logged under `root` in the given time ranges (all
+    /// turns when `ranges` is empty), drawn exactly as the direct scan draws them.
+    pub fn usage(
+        &self,
+        provider: Provider,
+        root: &Path,
+        ranges: &[TimeRange],
+        w: &Window,
+    ) -> Result<UsageSummary> {
+        let mut summary = UsageSummary::default();
+        let Some(root_id) = self.root_id(provider, root)? else {
+            return Ok(summary);
+        };
+        let all = [TimeRange::ALL];
+        let ranges = if ranges.is_empty() { &all[..] } else { ranges };
+        // The direct Codex scan drops events older than 30 days before it counts month-to-date,
+        // so on the 31st of a month its month-to-date starts at the 30-day cutoff. Kept, so the
+        // ledger gives the same figures.
+        let floor = if provider == Provider::Codex { w.c30 } else { w.lo };
+        let cap = as_of().map_or(i64::MAX, |t| t.timestamp_micros().saturating_add(1));
+        let mut groups: HashMap<(i64, i64, bool, bool), Sums> = HashMap::new();
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT model_id, ts, {TURN_COLUMNS} FROM turns
+             WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3"
+        ))?;
+        for r in ranges {
+            let lo = r.from.map_or(floor, |f| f.max(floor));
+            let hi = r.to.unwrap_or(i64::MAX).min(cap);
+            if lo >= hi {
+                continue;
+            }
+            let mut rows = stmt.query(params![root_id, lo, hi])?;
+            while let Some(row) = rows.next()? {
+                let model: i64 = row.get(0)?;
+                let ts: i64 = row.get(1)?;
+                let key = (model, ts.div_euclid(US_PER_DAY), ts >= w.c7, ts >= w.c30);
+                groups.entry(key).or_default().add(&Sums::turn(row, 2)?);
+            }
+        }
+        if groups.is_empty() {
+            return Ok(summary);
+        }
+        let names = self.model_names()?;
+        for ((model_id, day, in7, in30), s) in groups {
+            let model = names.get(&model_id).cloned().unwrap_or_default();
+            let usd = s.usd(&model);
+            if in30 {
+                s.add_to(&mut summary.last_30d, usd);
+                s.add_to(summary.by_day_30d.entry(day_key(day)).or_default(), usd);
+                s.add_to(summary.by_model_30d.entry(model).or_default(), usd);
+            }
+            if day >= w.month_day {
+                s.add_to(&mut summary.month_to_date, usd);
+            }
+            if in7 {
+                s.add_to(&mut summary.last_7d, usd);
+            }
+            if day >= w.today_day {
+                s.add_to(&mut summary.today, usd);
+            }
+        }
+        Ok(summary)
+    }
+
+    /// The newest rate-limit reading in a Codex log folder, from the files the direct scan
+    /// would read (still on disk, changed in the last 31 days).
+    fn latest_rate_limits(&self, root: &Path) -> Result<Option<(i64, StoredLimits)>> {
+        let Some(root_id) = self.root_id(Provider::Codex, root)? else {
+            return Ok(None);
+        };
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT rate_limits_ts, rate_limits FROM files
+                 WHERE root_id = ?1 AND present = 1 AND mtime_ns >= ?2 AND rate_limits IS NOT NULL
+                 ORDER BY rate_limits_ts DESC LIMIT 1",
+                params![root_id, ns_since_epoch(recent_cutoff())],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(ts, json)| Some((ts, serde_json::from_str(&json).ok()?))))
+    }
+}
+
+/* ------------------------------------------------- the providers' entry points */
+
+fn with_ledger<T>(f: impl FnOnce(&mut Ledger) -> Result<T>) -> Option<T> {
+    if !enabled() {
+        return None;
+    }
+    let result = Ledger::open().and_then(|mut l| f(&mut l));
+    match result {
+        Ok(v) => Some(v),
+        Err(e) => {
+            note_failure(&e);
+            None
+        }
+    }
+}
+
+/// One log folder's usage through the ledger: brings it up to date, then reads it. None when
+/// the ledger is off or cannot be used; the caller then scans the logs directly.
+pub fn root_usage(provider: Provider, root: &Path) -> Option<UsageSummary> {
+    with_ledger(|l| {
+        let sync = l.sync(provider, root)?;
+        let mut usage = l.usage(provider, root, &[], &Window::at(reading_time()))?;
+        usage.source = sync.recent.then(|| root.display().to_string());
+        Ok(usage)
+    })
+}
+
+/// The newest Codex rate-limit reading from the session logs.
+pub struct CodexLogLimits {
+    pub buckets: Vec<QuotaBucket>,
+    pub credits: Option<CreditBalance>,
+    pub at: String,
+}
+
+/// A Codex log folder's usage and newest rate-limit reading through the ledger.
+pub fn codex_usage(root: &Path) -> Option<(UsageSummary, Option<CodexLogLimits>)> {
+    with_ledger(|l| {
+        let sync = l.sync(Provider::Codex, root)?;
+        let mut usage = l.usage(Provider::Codex, root, &[], &Window::at(reading_time()))?;
+        usage.source = sync.recent.then(|| root.display().to_string());
+        let limits = l.latest_rate_limits(root)?.map(|(ts, s)| CodexLogLimits {
+            buckets: s.buckets,
+            credits: s.credits,
+            at: from_us(ts).to_rfc3339(),
+        });
+        Ok((usage, limits))
+    })
+}
+
+/// A shared log folder split into stretches of time: the usage of each group of stretches,
+/// after bringing the folder up to date. Also says whether the folder counts as a usage source.
+pub fn split_usage(
+    provider: Provider,
+    root: &Path,
+    groups: &[Vec<TimeRange>],
+) -> Option<(Vec<UsageSummary>, bool)> {
+    with_ledger(|l| {
+        let sync = l.sync(provider, root)?;
+        let w = Window::at(reading_time());
+        let mut out = Vec::new();
+        for ranges in groups {
+            if ranges.is_empty() {
+                out.push(UsageSummary::default());
+            } else {
+                out.push(l.usage(provider, root, ranges, &w)?);
+            }
+        }
+        Ok((out, sync.recent))
+    })
+}
+
+/* ------------------------------------------------------- projects and sessions */
+
+/// Turns under one log folder in one stretch of time, and the account they count for.
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub provider: Provider,
+    pub root: PathBuf,
+    pub range: TimeRange,
+    pub account_id: String,
+    pub account_label: String,
+}
+
+/// Where an account's logs live.
+pub fn account_root(a: &AccountConfig) -> PathBuf {
+    match a.provider {
+        Provider::Claude => claude::resolve_claude_dir(a).join("projects"),
+        Provider::Codex => codex::resolve_codex_home(a).join("sessions"),
+        Provider::Agy => agy_usage::conversations_dir(a),
+    }
+}
+
+fn whole_root(a: &AccountConfig) -> Segment {
+    Segment {
+        provider: a.provider,
+        root: account_root(a),
+        range: TimeRange::ALL,
+        account_id: a.id.clone(),
+        account_label: a.label.clone(),
+    }
+}
+
+/// A folder claimed by two accounts counts once, for the first.
+fn dedupe_segments(segments: Vec<Segment>) -> Vec<Segment> {
+    let mut seen = HashSet::new();
+    segments
+        .into_iter()
+        .filter(|s| seen.insert((s.provider, s.root.clone(), s.range)))
+        .collect()
+}
+
+/// The accounts' log folders, and the shared Claude profile split by login, from a reading.
+pub fn segments_for_report(snapshots: &[AccountSnapshot]) -> Vec<Segment> {
+    let mut out: Vec<Segment> = snapshots
+        .iter()
+        .filter(|s| s.account.id != claude::UNASSIGNED_ACCOUNT_ID)
+        .map(|s| whole_root(&s.account))
+        .collect();
+    out.extend(claude::shared_profile_segments(snapshots));
+    dedupe_segments(out)
+}
+
+/// The same from the config alone, without asking any CLI: what `drawdown projects` and
+/// `drawdown sessions` use.
+pub fn segments_from_config(accounts: &[AccountConfig]) -> Vec<Segment> {
+    let enabled: Vec<&AccountConfig> = accounts.iter().filter(|a| a.enabled).collect();
+    let mut out: Vec<Segment> = enabled.iter().map(|a| whole_root(a)).collect();
+    out.extend(claude::shared_profile_segments_for_config(&enabled));
+    dedupe_segments(out)
+}
+
+/// The folder a session's usage is grouped under. Rule: the root of the git repository the
+/// working directory is in, found from the path and a few `stat` calls, never by running git.
+/// - `<repo>/.claude/worktrees/<name>/...` (Claude Code's worktrees) is `<repo>`.
+/// - Otherwise each folder from the directory up (stopping below the home folder) is checked
+///   for `.git`. A `.git` folder marks the repository root. A `.git` file is a linked worktree
+///   or a submodule: a worktree (`gitdir: <repo>/.git/worktrees/<name>`) counts under `<repo>`,
+///   a submodule under its own folder.
+/// - With no repository found, or a folder that no longer exists, the directory itself.
+///
+/// The answer for each directory is kept in the ledger, so a worktree deleted later stays
+/// grouped with its repository.
+pub fn project_group(path: &str, home: &Path) -> String {
+    if let Some(i) = path.find("/.claude/worktrees/") {
+        if i > 0 {
+            return path[..i].to_string();
+        }
+    }
+    let p = Path::new(path);
+    for dir in p.ancestors() {
+        if dir == home || dir.parent().is_none() || dir.as_os_str().is_empty() {
+            break;
+        }
+        let dotgit = dir.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&dotgit) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return dir.to_string_lossy().into_owned();
+        }
+        if meta.is_file() {
+            let target = fs::read_to_string(&dotgit)
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .next()
+                        .and_then(|l| l.strip_prefix("gitdir:"))
+                        .map(|t| t.trim().to_string())
+                })
+                .unwrap_or_default();
+            if let Some(i) = target.find("/.git/worktrees/") {
+                let repo = &target[..i];
+                let repo = if Path::new(repo).is_absolute() {
+                    PathBuf::from(repo)
+                } else {
+                    dir.join(repo)
+                };
+                return repo.to_string_lossy().into_owned();
+            }
+            return dir.to_string_lossy().into_owned();
+        }
+    }
+    path.trim_end_matches('/').to_string()
+}
+
+/// Short names for project folders: the last path component, with parent folders added until
+/// no two are the same.
+pub fn display_names(paths: &[String]) -> HashMap<String, String> {
+    let parts: Vec<Vec<&str>> = paths
+        .iter()
+        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
+        .collect();
+    let mut depth: Vec<usize> = vec![1; paths.len()];
+    let name = |i: usize, d: usize| -> String {
+        let comps = &parts[i];
+        if comps.is_empty() {
+            return if paths[i].is_empty() {
+                UNKNOWN_PROJECT.to_string()
+            } else {
+                paths[i].clone()
+            };
+        }
+        comps[comps.len().saturating_sub(d)..].join("/")
+    };
+    loop {
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for i in 0..paths.len() {
+            by_name.entry(name(i, depth[i])).or_default().push(i);
+        }
+        let mut grew = false;
+        for group in by_name.values().filter(|g| g.len() > 1) {
+            for &i in group {
+                if depth[i] < parts[i].len() {
+                    depth[i] += 1;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    (0..paths.len())
+        .map(|i| (paths[i].clone(), name(i, depth[i])))
+        .collect()
+}
+
+#[derive(Default)]
+struct ProjectAcc {
+    sums: Sums,
+    usd: f64,
+    last: i64,
+    by_provider: BTreeMap<Provider, UsageSlice>,
+    by_account: BTreeMap<String, UsageSlice>,
+}
+
+struct SessionAcc {
+    provider: Provider,
+    first: i64,
+    last: i64,
+    sums: Sums,
+    usd: f64,
+    by_model: HashMap<String, f64>,
+    by_account: HashMap<(String, String), f64>,
+    by_project: HashMap<String, f64>,
+}
+
+#[derive(Default)]
+struct Span {
+    sums: Sums,
+    first: i64,
+    last: i64,
+}
+
+impl Span {
+    fn add(&mut self, s: &Sums, ts: i64) {
+        if self.sums.turns == 0 {
+            self.first = ts;
+            self.last = ts;
+        } else {
+            self.first = self.first.min(ts);
+            self.last = self.last.max(ts);
+        }
+        self.sums.add(s);
+    }
+}
+
+fn add_slice(slice: &mut UsageSlice, s: &Sums, usd: f64) {
+    slice.total_tokens = slice.total_tokens.saturating_add(s.total());
+    slice.turns = slice.turns.saturating_add(s.turns);
+    slice.api_rate_usd += usd;
+}
+
+fn sorted_slices(map: impl IntoIterator<Item = UsageSlice>) -> Vec<UsageSlice> {
+    let mut v: Vec<UsageSlice> = map.into_iter().collect();
+    v.sort_by(|a, b| {
+        b.api_rate_usd
+            .total_cmp(&a.api_rate_usd)
+            .then(b.total_tokens.cmp(&a.total_tokens))
+            .then(a.id.cmp(&b.id))
+    });
+    v
+}
+
+fn top_key<K: Clone + Ord>(m: &HashMap<K, f64>) -> Option<K> {
+    m.iter()
+        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(k, _)| k.clone())
+}
+
+/// What to break down, and over how many days (0 leaves that part out).
+#[derive(Debug, Clone)]
+pub struct BreakdownQuery<'a> {
+    pub project_days: i64,
+    pub session_days: i64,
+    pub session_project: Option<&'a str>,
+    pub session_limit: usize,
+}
+
+impl Ledger {
+    /// Usage by project folder and by session in the given segments, from one pass over their
+    /// turns.
+    pub fn breakdown(
+        &mut self,
+        segments: &[Segment],
+        now: DateTime<Utc>,
+        q: &BreakdownQuery,
+    ) -> Result<(Vec<ProjectUsage>, Vec<SessionUsage>)> {
+        let since = |days: i64| (days > 0).then(|| ceil_us(now - ChronoDuration::days(days)));
+        let project_lo = since(q.project_days);
+        let session_lo = since(q.session_days);
+        let Some(lo0) = project_lo.into_iter().chain(session_lo).min() else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let cap = as_of().map_or(i64::MAX, |t| t.timestamp_micros().saturating_add(1));
+
+        // (segment, folder, model) and (segment, session, folder, model)
+        let mut by_project: HashMap<(usize, Option<i64>, i64), Span> = HashMap::new();
+        let mut by_session: HashMap<(usize, i64, Option<i64>, i64), Span> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(&format!(
+                "SELECT ts, model_id, folder_id, session_id, {TURN_COLUMNS} FROM turns
+                 WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3"
+            ))?;
+            for (i, seg) in segments.iter().enumerate() {
+                let Some(root_id) = self.root_id(seg.provider, &seg.root)? else {
+                    continue;
+                };
+                let lo = seg.range.from.map_or(lo0, |f| f.max(lo0));
+                let hi = seg.range.to.unwrap_or(i64::MAX).min(cap);
+                if lo >= hi {
+                    continue;
+                }
+                let mut rows = stmt.query(params![root_id, lo, hi])?;
+                while let Some(row) = rows.next()? {
+                    let ts: i64 = row.get(0)?;
+                    let model: i64 = row.get(1)?;
+                    let folder: Option<i64> = row.get(2)?;
+                    let session: Option<i64> = row.get(3)?;
+                    let s = Sums::turn(row, 4)?;
+                    if project_lo.is_some_and(|p| ts >= p) {
+                        by_project.entry((i, folder, model)).or_default().add(&s, ts);
+                    }
+                    if let Some(session) = session {
+                        if session_lo.is_some_and(|p| ts >= p) {
+                            by_session
+                                .entry((i, session, folder, model))
+                                .or_default()
+                                .add(&s, ts);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Folder to project, and short project names.
+        let folders: HashSet<i64> = by_project
+            .keys()
+            .filter_map(|k| k.1)
+            .chain(by_session.keys().filter_map(|k| k.2))
+            .collect();
+        let groups = self.project_groups(&folders)?;
+        let group_of = |f: &Option<i64>| -> String {
+            f.and_then(|f| groups.get(&f).cloned()).unwrap_or_default()
+        };
+        let mut all_groups: Vec<String> = by_project
+            .keys()
+            .map(|k| group_of(&k.1))
+            .chain(by_session.keys().map(|k| group_of(&k.2)))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        all_groups.sort();
+        let short = display_names(&all_groups);
+        let name_of = |g: &str| short.get(g).cloned().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
+        let models = self.model_names()?;
+        let model_of = |m: i64| models.get(&m).cloned().unwrap_or_default();
+
+        // Projects
+        let mut projects: HashMap<String, ProjectAcc> = HashMap::new();
+        for ((i, folder, model), span) in &by_project {
+            let seg = &segments[*i];
+            let usd = span.sums.usd(&model_of(*model));
+            let acc = projects.entry(group_of(folder)).or_default();
+            acc.sums.add(&span.sums);
+            acc.usd += usd;
+            acc.last = acc.last.max(span.last);
+            let pv = acc.by_provider.entry(seg.provider).or_insert_with(|| UsageSlice {
+                id: seg.provider.as_str().to_string(),
+                label: crate::insight::provider_name(seg.provider).to_string(),
+                ..UsageSlice::default()
+            });
+            add_slice(pv, &span.sums, usd);
+            let ac = acc
+                .by_account
+                .entry(seg.account_id.clone())
+                .or_insert_with(|| UsageSlice {
+                    id: seg.account_id.clone(),
+                    label: seg.account_label.clone(),
+                    ..UsageSlice::default()
+                });
+            add_slice(ac, &span.sums, usd);
+        }
+        let total_usd: f64 = projects.values().map(|p| p.usd).sum();
+        let mut project_list: Vec<ProjectUsage> = projects
+            .into_iter()
+            .map(|(path, acc)| ProjectUsage {
+                name: name_of(&path),
+                path,
+                total_tokens: acc.sums.total(),
+                input_tokens: acc.sums.input,
+                output_tokens: acc.sums.output,
+                cache_read_tokens: acc.sums.cache_read,
+                cache_write_tokens: acc.sums.cache_write,
+                turns: acc.sums.turns,
+                api_rate_usd: acc.usd,
+                share_pct: if total_usd > 0.0 {
+                    acc.usd / total_usd * 100.0
+                } else {
+                    0.0
+                },
+                last_active: rfc3339(acc.last),
+                by_provider: sorted_slices(acc.by_provider.into_values()),
+                by_account: sorted_slices(acc.by_account.into_values()),
+            })
+            .collect();
+        project_list.sort_by(|a, b| {
+            b.api_rate_usd
+                .total_cmp(&a.api_rate_usd)
+                .then(b.total_tokens.cmp(&a.total_tokens))
+                .then(a.name.cmp(&b.name))
+        });
+
+        // Sessions
+        let mut sessions: HashMap<(Provider, i64), SessionAcc> = HashMap::new();
+        for ((i, session, folder, model), span) in &by_session {
+            let seg = &segments[*i];
+            let model = model_of(*model);
+            let usd = span.sums.usd(&model);
+            let acc = sessions
+                .entry((seg.provider, *session))
+                .or_insert_with(|| SessionAcc {
+                    provider: seg.provider,
+                    first: span.first,
+                    last: span.last,
+                    sums: Sums::default(),
+                    usd: 0.0,
+                    by_model: HashMap::new(),
+                    by_account: HashMap::new(),
+                    by_project: HashMap::new(),
+                });
+            acc.first = acc.first.min(span.first);
+            acc.last = acc.last.max(span.last);
+            acc.sums.add(&span.sums);
+            acc.usd += usd;
+            *acc.by_model.entry(model).or_default() += usd;
+            *acc
+                .by_account
+                .entry((seg.account_id.clone(), seg.account_label.clone()))
+                .or_default() += usd;
+            *acc.by_project.entry(group_of(folder)).or_default() += usd;
+        }
+        let wanted = q
+            .session_project
+            .map(|p| p.trim().trim_end_matches('/').to_string())
+            .filter(|p| !p.is_empty());
+        let wanted_path = wanted
+            .as_deref()
+            .map(|w| crate::config::expand_tilde(w).to_string_lossy().into_owned());
+        let mut picked: Vec<(i64, SessionUsage)> = sessions
+            .into_iter()
+            .filter_map(|((_, sid), acc)| {
+                let (account_id, account_label) = top_key(&acc.by_account).unwrap_or_default();
+                let project_path = top_key(&acc.by_project).unwrap_or_default();
+                let project = name_of(&project_path);
+                if let (Some(w), Some(wp)) = (&wanted, &wanted_path) {
+                    let hit = project.eq_ignore_ascii_case(w)
+                        || project_path == *wp
+                        || project_path.ends_with(&format!("/{w}"));
+                    if !hit {
+                        return None;
+                    }
+                }
+                Some((
+                    sid,
+                    SessionUsage {
+                        id: String::new(),
+                        provider: acc.provider,
+                        account_id,
+                        account_label,
+                        project,
+                        project_path,
+                        first_at: rfc3339(acc.first),
+                        last_at: rfc3339(acc.last),
+                        turns: acc.sums.turns,
+                        total_tokens: acc.sums.total(),
+                        api_rate_usd: acc.usd,
+                        model: top_key(&acc.by_model).unwrap_or_default(),
+                    },
+                ))
+            })
+            .collect();
+        picked.sort_by(|a, b| {
+            b.1.api_rate_usd
+                .total_cmp(&a.1.api_rate_usd)
+                .then(b.1.last_at.cmp(&a.1.last_at))
+                .then(a.0.cmp(&b.0))
+        });
+        picked.truncate(q.session_limit);
+        let mut session_list = Vec::with_capacity(picked.len());
+        {
+            let mut name = self
+                .conn
+                .prepare_cached("SELECT name FROM sessions WHERE id = ?1")?;
+            for (sid, mut s) in picked {
+                s.id = name
+                    .query_row([sid], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or_default();
+                session_list.push(s);
+            }
+        }
+        Ok((project_list, session_list))
+    }
+
+    /// The project folder for each working directory, from the ledger's own record where it
+    /// has one, otherwise worked out now and recorded.
+    fn project_groups(&mut self, wanted: &HashSet<i64>) -> Result<HashMap<i64, String>> {
+        let mut out: HashMap<i64, String> = HashMap::new();
+        let mut missing: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id, path, project FROM folders")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+            })?;
+            for row in rows {
+                let (id, path, project) = row?;
+                if !wanted.contains(&id) {
+                    continue;
+                }
+                match project {
+                    Some(p) => {
+                        out.insert(id, p);
+                    }
+                    None => missing.push((id, path)),
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let home = home_dir();
+            let tx = self.conn.transaction()?;
+            {
+                let mut set = tx.prepare_cached("UPDATE folders SET project = ?1 WHERE id = ?2")?;
+                for (id, path) in missing {
+                    let g = project_group(&path, &home);
+                    set.execute(params![g, id])?;
+                    out.insert(id, g);
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(out)
+    }
+
+    /* history */
+
+    fn roots(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, provider, path FROM roots ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Totals over everything in the ledger, by calendar month (UTC). Past months are kept
+    /// summed in the ledger; only this month is added up at each reading.
+    pub fn totals(&mut self, now: DateTime<Utc>) -> Result<LedgerTotals> {
+        let this_month = month_key(month_start_us(now));
+        let start = month_start_us(now);
+        let next = next_month_start_us(now);
+        let cached_before: String = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'months_cached_before'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "0000-00".to_string());
+        if cached_before < this_month {
+            let from = NaiveDate::parse_from_str(&format!("{cached_before}-01"), "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|d| ceil_us(d.and_utc()))
+                .unwrap_or(i64::MIN);
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM month_totals WHERE month >= ?1 AND month < ?2",
+                params![cached_before, this_month],
+            )?;
+            tx.execute(
+                "INSERT INTO month_totals (month, provider, model, turns, input, output, cache_read,
+                                           cache_write, cache_write_1h)
+                 SELECT strftime('%Y-%m', t.ts / 1000000, 'unixepoch'), r.provider,
+                        COALESCE(m.name, m.raw), COUNT(*), SUM(t.input), SUM(t.output),
+                        SUM(t.cache_read), SUM(t.cache_write), SUM(MIN(t.cache_write_1h, t.cache_write))
+                 FROM turns t JOIN roots r ON r.id = t.root_id JOIN models m ON m.id = t.model_id
+                 WHERE t.ts >= ?1 AND t.ts < ?2
+                 GROUP BY 1, 2, 3",
+                params![from, start],
+            )?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('months_cached_before', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [&this_month],
+            )?;
+            tx.commit()?;
+        }
+
+        // (month, provider, model) sums: past months from the cache, this month (and any turn
+        // stamped later, from a clock set wrong) from the turns.
+        let mut groups: Vec<(String, String, String, Sums)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT month, provider, model, turns, input, output, cache_read, cache_write,
+                        cache_write_1h, 0
+                 FROM month_totals WHERE month < ?1",
+            )?;
+            let rows = stmt.query_map([&this_month], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, Sums::from_row(r, 3)?))
+            })?;
+            for row in rows {
+                groups.push(row?);
+            }
+        }
+        let names = self.model_names()?;
+        let mut first: Option<i64> = None;
+        let mut last: Option<i64> = None;
+        {
+            let mut recent = self.conn.prepare_cached(&format!(
+                "SELECT ts, model_id, {TURN_COLUMNS} FROM turns WHERE root_id = ?1 AND ts >= ?2"
+            ))?;
+            let mut span = self
+                .conn
+                .prepare_cached("SELECT MIN(ts), MAX(ts) FROM turns WHERE root_id = ?1")?;
+            for (root_id, provider, _) in self.roots()? {
+                let mut sums: HashMap<(String, i64), Sums> = HashMap::new();
+                let mut rows = recent.query(params![root_id, start])?;
+                while let Some(row) = rows.next()? {
+                    let ts: i64 = row.get(0)?;
+                    let month = if ts < next { this_month.clone() } else { month_key(ts) };
+                    sums.entry((month, row.get(1)?))
+                        .or_default()
+                        .add(&Sums::turn(row, 2)?);
+                }
+                for ((month, model), s) in sums {
+                    let model = names.get(&model).cloned().unwrap_or_default();
+                    groups.push((month, provider.clone(), model, s));
+                }
+                let (a, b): (Option<i64>, Option<i64>) =
+                    span.query_row([root_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                first = match (first, a) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (x, y) => x.or(y),
+                };
+                last = match (last, b) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (x, y) => x.or(y),
+                };
+            }
+        }
+
+        let mut months: BTreeMap<String, (Sums, f64, BTreeMap<String, UsageSlice>)> = BTreeMap::new();
+        for (month, provider, model, s) in groups {
+            let usd = s.usd(&model);
+            let entry = months.entry(month).or_default();
+            entry.0.add(&s);
+            entry.1 += usd;
+            let slice = entry.2.entry(provider.clone()).or_insert_with(|| UsageSlice {
+                label: Provider::from_str_loose(&provider)
+                    .map(crate::insight::provider_name)
+                    .unwrap_or("Other")
+                    .to_string(),
+                id: provider,
+                ..UsageSlice::default()
+            });
+            add_slice(slice, &s, usd);
+        }
+        let mut out = LedgerTotals {
+            first_turn_at: first.map(rfc3339),
+            last_turn_at: last.map(rfc3339),
+            ..LedgerTotals::default()
+        };
+        for (month, (s, usd, providers)) in months {
+            out.total_tokens = out.total_tokens.saturating_add(s.total());
+            out.turns = out.turns.saturating_add(s.turns);
+            out.api_rate_usd += usd;
+            out.by_month.push(MonthUsage {
+                month,
+                total_tokens: s.total(),
+                turns: s.turns,
+                api_rate_usd: usd,
+                by_provider: sorted_slices(providers.into_values()),
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// The report's breakdown, from the segments of this reading. Empty when the ledger is off or
+/// cannot be read; the rest of the report does not depend on it.
+pub fn report_breakdown(snapshots: &[AccountSnapshot]) -> UsageBreakdown {
+    if !enabled() {
+        return UsageBreakdown::default();
+    }
+    let segments = segments_for_report(snapshots);
+    with_ledger(|l| {
+        l.compact_if_due()?;
+        let now = reading_time();
+        let (projects, sessions) = l.breakdown(
+            &segments,
+            now,
+            &BreakdownQuery {
+                project_days: 30,
+                session_days: 7,
+                session_project: None,
+                session_limit: SESSION_LIMIT,
+            },
+        )?;
+        Ok(UsageBreakdown {
+            projects,
+            sessions,
+            ledger: Some(l.totals(now)?),
+        })
+    })
+    .unwrap_or_default()
+}
+
+/* ------------------------------------------------------------------ the CLI */
+
+#[derive(clap::Subcommand, Debug)]
+pub enum LedgerAction {
+    /// Row counts, date range, files and size of the usage ledger
+    Stats,
+    /// Read every log again. Turns whose logs have been deleted are kept unless
+    /// --discard-history is given.
+    Rebuild {
+        /// Start from an empty ledger: turns from deleted logs are lost
+        #[arg(long)]
+        discard_history: bool,
+    },
+    /// Time the usage scan with and without the ledger
+    Bench,
+}
+
+fn config_accounts(config: Option<&Path>) -> Result<Vec<AccountConfig>> {
+    Ok(load_config(config)?.0.accounts)
+}
+
+/// Brings every folder in `segments` up to date, saying so when the ledger starts empty.
+fn sync_segments(ledger: &mut Ledger, segments: &[Segment]) -> Result<()> {
+    if ledger.is_empty()? {
+        eprintln!(
+            "Building the usage ledger from your session logs. This happens once and can take a minute."
+        );
+    }
+    let mut done = HashSet::new();
+    for s in segments {
+        if done.insert((s.provider, s.root.clone())) {
+            ledger.sync(s.provider, &s.root)?;
+        }
+    }
+    ledger.compact_if_due()
+}
+
+fn open_for_cli() -> Result<Ledger> {
+    if !enabled() {
+        anyhow::bail!(
+            "The usage ledger is turned off (DRAWDOWN_NO_LEDGER is set), and project and session figures come only from it."
+        );
+    }
+    Ledger::open()
+}
+
+pub fn run_projects(config: Option<&Path>, days: u32, json: bool) -> Result<()> {
+    let days = days.max(1);
+    let accounts = config_accounts(config)?;
+    let segments = segments_from_config(&accounts);
+    let mut ledger = open_for_cli()?;
+    sync_segments(&mut ledger, &segments)?;
+    let (projects, _) = ledger.breakdown(
+        &segments,
+        Utc::now(),
+        &BreakdownQuery {
+            project_days: i64::from(days),
+            session_days: 0,
+            session_project: None,
+            session_limit: 0,
+        },
+    )?;
+    if json {
+        let out = serde_json::json!({ "days": days, "projects": projects });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        print!("{}", crate::display::render_projects(&projects, days, use_color()));
+    }
+    Ok(())
+}
+
+pub fn run_sessions(
+    config: Option<&Path>,
+    days: u32,
+    project: Option<&str>,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    let days = days.max(1);
+    let accounts = config_accounts(config)?;
+    let segments = segments_from_config(&accounts);
+    let mut ledger = open_for_cli()?;
+    sync_segments(&mut ledger, &segments)?;
+    let (_, sessions) = ledger.breakdown(
+        &segments,
+        Utc::now(),
+        &BreakdownQuery {
+            project_days: 0,
+            session_days: i64::from(days),
+            session_project: project,
+            session_limit: limit.max(1),
+        },
+    )?;
+    if json {
+        let out = serde_json::json!({
+            "days": days,
+            "project": project,
+            "sessions": sessions,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        print!(
+            "{}",
+            crate::display::render_sessions(&sessions, days, project, use_color())
+        );
+    }
+    Ok(())
+}
+
+fn use_color() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+#[derive(Debug, Serialize)]
+pub struct LedgerStats {
+    pub path: String,
+    pub size_bytes: u64,
+    pub schema: i64,
+    pub turns: u64,
+    pub first_turn_at: Option<String>,
+    pub last_turn_at: Option<String>,
+    pub files: u64,
+    pub files_on_disk: u64,
+    pub roots: Vec<RootStats>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RootStats {
+    pub provider: String,
+    pub root: String,
+    pub turns: u64,
+    pub first_turn_at: Option<String>,
+    pub last_turn_at: Option<String>,
+    pub files: u64,
+    pub files_on_disk: u64,
+}
+
+impl Ledger {
+    pub fn stats(&self) -> Result<LedgerStats> {
+        let size = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let wal = PathBuf::from(format!("{}-wal", self.path.display()));
+        let mut roots = Vec::new();
+        {
+            let mut turns = self.conn.prepare(
+                "SELECT COUNT(*), MIN(ts), MAX(ts) FROM turns WHERE root_id = ?1",
+            )?;
+            let mut files = self.conn.prepare(
+                "SELECT COUNT(*), COALESCE(SUM(present), 0) FROM files WHERE root_id = ?1",
+            )?;
+            for (id, provider, root) in self.roots()? {
+                let (n, a, b): (i64, Option<i64>, Option<i64>) =
+                    turns.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let (f, on_disk): (i64, i64) =
+                    files.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                roots.push(RootStats {
+                    provider,
+                    root,
+                    turns: uint(n),
+                    first_turn_at: a.map(rfc3339),
+                    last_turn_at: b.map(rfc3339),
+                    files: uint(f),
+                    files_on_disk: uint(on_disk),
+                });
+            }
+        }
+        let first = roots.iter().filter_map(|r| r.first_turn_at.clone()).min();
+        let last = roots.iter().filter_map(|r| r.last_turn_at.clone()).max();
+        Ok(LedgerStats {
+            path: self.path.display().to_string(),
+            size_bytes: size(self.path.as_path()) + size(wal.as_path()),
+            schema: SCHEMA_VERSION,
+            turns: roots.iter().map(|r| r.turns).sum(),
+            first_turn_at: first,
+            last_turn_at: last,
+            files: roots.iter().map(|r| r.files).sum(),
+            files_on_disk: roots.iter().map(|r| r.files_on_disk).sum(),
+            roots,
+        })
+    }
+
+    /// Forgets how far each log under these folders was read, and the turns read from logs
+    /// still on disk, so the next sync reads them all again. Turns from deleted logs stay.
+    fn reset_roots(&mut self, roots: &[(Provider, PathBuf)]) -> Result<()> {
+        let mut ids = Vec::new();
+        for (provider, root) in roots {
+            if let Some(id) = self.root_id(*provider, root)? {
+                let mut found = Vec::new();
+                match provider {
+                    Provider::Agy => walk_agy(root, UNIX_EPOCH, &mut found),
+                    _ => walk_jsonl(root, UNIX_EPOCH, &mut found),
+                }
+                let on_disk: HashSet<String> = found
+                    .iter()
+                    .map(|f| f.path.to_string_lossy().into_owned())
+                    .collect();
+                ids.push((id, on_disk));
+            }
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (id, on_disk) in ids {
+            let files: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare("SELECT id, path FROM files WHERE root_id = ?1")?;
+                let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (file_id, path) in files {
+                if on_disk.contains(&path) {
+                    tx.execute("DELETE FROM turns WHERE file_id = ?1", [file_id])?;
+                    tx.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+                } else {
+                    tx.execute("UPDATE files SET present = 0 WHERE id = ?1", [file_id])?;
+                }
+            }
+        }
+        tx.execute("UPDATE folders SET project = NULL", [])?;
+        tx.execute("DELETE FROM month_totals", [])?;
+        tx.execute("DELETE FROM meta WHERE key = 'months_cached_before'", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+pub fn run_ledger(config: Option<&Path>, action: LedgerAction, json: bool) -> Result<()> {
+    match action {
+        LedgerAction::Stats => {
+            let ledger = Ledger::open()?;
+            let s = ledger.stats()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+                return Ok(());
+            }
+            let day = |t: &Option<String>| t.as_deref().map(|t| t.get(..10).unwrap_or(t).to_string());
+            println!("Usage ledger   {}", s.path);
+            println!(
+                "Size           {:.1} MB, schema {}",
+                s.size_bytes as f64 / 1_048_576.0,
+                s.schema
+            );
+            println!(
+                "Turns          {}{}",
+                crate::insight::commas(s.turns),
+                match (day(&s.first_turn_at), day(&s.last_turn_at)) {
+                    (Some(a), Some(b)) => format!(", {a} to {b}"),
+                    _ => String::new(),
+                }
+            );
+            println!(
+                "Log files      {} recorded, {} still on disk",
+                crate::insight::commas(s.files),
+                crate::insight::commas(s.files_on_disk)
+            );
+            for r in &s.roots {
+                println!(
+                    "  {:<7} {}  {} turns, {} files ({} on disk)",
+                    r.provider,
+                    r.root,
+                    crate::insight::commas(r.turns),
+                    crate::insight::commas(r.files),
+                    crate::insight::commas(r.files_on_disk)
+                );
+            }
+            Ok(())
+        }
+        LedgerAction::Rebuild { discard_history } => {
+            let accounts = config_accounts(config)?;
+            let segments = segments_from_config(&accounts);
+            let start = Instant::now();
+            if discard_history {
+                let p = path();
+                for suffix in ["", "-wal", "-shm"] {
+                    let f = PathBuf::from(format!("{}{suffix}", p.display()));
+                    if f.exists() {
+                        fs::remove_file(&f)
+                            .with_context(|| format!("could not remove {}", f.display()))?;
+                    }
+                }
+            }
+            let mut ledger = Ledger::open()?;
+            let mut roots: Vec<(Provider, PathBuf)> = Vec::new();
+            for s in &segments {
+                if !roots.iter().any(|(p, r)| *p == s.provider && *r == s.root) {
+                    roots.push((s.provider, s.root.clone()));
+                }
+            }
+            ledger.reset_roots(&roots)?;
+            for (provider, root) in &roots {
+                let st = ledger.sync(*provider, root)?;
+                println!(
+                    "{:<7} {}  {} files read, {} turns",
+                    provider.as_str(),
+                    root.display(),
+                    crate::insight::commas(st.parsed as u64),
+                    crate::insight::commas(st.rows as u64)
+                );
+            }
+            ledger.compact()?;
+            println!("Rebuilt in {:.1}s.", start.elapsed().as_secs_f64());
+            Ok(())
+        }
+        LedgerAction::Bench => run_bench(config, json),
+    }
+}
+
+/// Times the usage scan for every configured log folder: the ledger (bring up to date and
+/// read), the per-project breakdown and history, then the direct scan. The ledger goes first so
+/// its figures are those of an ordinary reading, before the direct scan has read gigabytes of
+/// logs through the page cache.
+fn run_bench(config: Option<&Path>, json: bool) -> Result<()> {
+    let accounts = config_accounts(config)?;
+    let segments = segments_from_config(&accounts);
+    let mut roots: Vec<(Provider, PathBuf, Option<&AccountConfig>)> = Vec::new();
+    for s in &segments {
+        if roots.iter().any(|(p, r, _)| *p == s.provider && *r == s.root) {
+            continue;
+        }
+        let acc = accounts.iter().find(|a| a.enabled && account_root(a) == s.root);
+        roots.push((s.provider, s.root.clone(), acc));
+    }
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let mut steps = Vec::new();
+    let total = Instant::now();
+    let mut ledger = Ledger::open()?;
+    let w = Window::at(reading_time());
+    for (p, root, _) in &roots {
+        let t = Instant::now();
+        let st = ledger.sync(*p, root)?;
+        let sync_ms = ms(t);
+        let t = Instant::now();
+        let u = ledger.usage(*p, root, &[], &w)?;
+        steps.push(serde_json::json!({"step": "ledger", "provider": p.as_str(), "root": root, "sync_ms": sync_ms, "read_ms": ms(t), "files_read": st.parsed, "bytes_read": st.bytes, "tokens_30d": u.last_30d.total_tokens}));
+    }
+    let usage_ms = ms(total);
+    let t = Instant::now();
+    let now = reading_time();
+    let (projects, sessions) = ledger.breakdown(
+        &segments,
+        now,
+        &BreakdownQuery {
+            project_days: 30,
+            session_days: 7,
+            session_project: None,
+            session_limit: SESSION_LIMIT,
+        },
+    )?;
+    let breakdown_ms = ms(t);
+    let t = Instant::now();
+    let history = ledger.totals(now)?;
+    drop(ledger);
+    let history_ms = ms(t);
+    let total = Instant::now();
+    for (p, root, acc) in &roots {
+        let t = Instant::now();
+        let tokens = match p {
+            Provider::Claude => claude::scan_claude_projects(root).last_30d.total_tokens,
+            Provider::Codex => codex::scan_sessions_direct(root).last_30d.total_tokens,
+            Provider::Agy => acc
+                .map(|a| agy_usage::scan_direct(a).last_30d.total_tokens)
+                .unwrap_or(0),
+        };
+        steps.push(serde_json::json!({"step": "direct scan", "provider": p.as_str(), "root": root, "ms": ms(t), "tokens_30d": tokens}));
+    }
+    let direct_ms = ms(total);
+    let out = serde_json::json!({
+        "direct_scan_ms": direct_ms,
+        "ledger_usage_ms": usage_ms,
+        "breakdown_ms": breakdown_ms,
+        "history_ms": history_ms,
+        "projects": projects.len(),
+        "sessions": sessions.len(),
+        "months": history.by_month.len(),
+        "steps": steps,
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        for s in &steps {
+            println!("{s}");
+        }
+        println!(
+            "Usage scan: direct {direct_ms:.0} ms, ledger {usage_ms:.0} ms. Projects and sessions {breakdown_ms:.0} ms, history {history_ms:.0} ms."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "drawdown-ledger-{name}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ago(hours: f64) -> String {
+        (Utc::now() - ChronoDuration::milliseconds((hours * 3_600_000.0) as i64))
+            .to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
+
+    fn claude_line(id: Option<&str>, ts: &str, model: &str, usage: (u64, u64, u64, u64, u64)) -> String {
+        let (i, o, cr, cw, cw1h) = usage;
+        let mut v = serde_json::json!({
+            "type": "assistant",
+            "timestamp": ts,
+            "sessionId": "s-1",
+            "cwd": "/home/u/project",
+            "requestId": "req-fallback",
+            "message": {
+                "model": model,
+                "content": [{"type": "text", "text": "not stored"}],
+                "usage": {
+                    "input_tokens": i, "output_tokens": o,
+                    "cache_read_input_tokens": cr, "cache_creation_input_tokens": cw,
+                    "cache_creation": {"ephemeral_1h_input_tokens": cw1h}
+                }
+            }
+        });
+        if let Some(id) = id {
+            v["message"]["id"] = serde_json::json!(id);
+        }
+        v.to_string()
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn same(a: &UsageSummary, b: &UsageSummary) {
+        let key = |m: &TokenMetrics| {
+            (
+                m.input_tokens,
+                m.output_tokens,
+                m.cache_read_tokens,
+                m.cache_write_tokens,
+                m.reasoning_tokens,
+                m.total_tokens,
+                m.turns,
+            )
+        };
+        let close = |x: f64, y: f64| (x - y).abs() <= 1e-9 * x.abs().max(1.0);
+        for (x, y) in [
+            (&a.today, &b.today),
+            (&a.last_7d, &b.last_7d),
+            (&a.month_to_date, &b.month_to_date),
+            (&a.last_30d, &b.last_30d),
+        ] {
+            assert_eq!(key(x), key(y));
+            assert!(close(x.estimated_api_value_usd, y.estimated_api_value_usd));
+        }
+        let keys = |m: &BTreeMap<String, TokenMetrics>| {
+            m.iter().map(|(k, v)| (k.clone(), key(v))).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&a.by_model_30d), keys(&b.by_model_30d));
+        assert_eq!(keys(&a.by_day_30d), keys(&b.by_day_30d));
+    }
+
+    fn read(l: &Ledger, p: Provider, root: &Path) -> UsageSummary {
+        l.usage(p, root, &[], &Window::at(Utc::now())).unwrap()
+    }
+
+    #[test]
+    fn claude_turns_match_the_direct_scan_and_count_once() {
+        let dir = temp("claude");
+        let root = dir.join("projects");
+        let a = root.join("p1").join("a.jsonl");
+        let b = root.join("p2").join("b.jsonl");
+        let m = "claude-sonnet-4-5";
+        let t1 = ago(2.0);
+        let t2 = ago(24.0 * 9.0);
+        write(
+            &a,
+            &[
+                // one message streamed over three lines: the fullest copy counts
+                claude_line(Some("msg_1"), &t1, m, (10, 5, 100, 50, 20)),
+                claude_line(Some("msg_1"), &t1, m, (10, 5, 100, 50, 20)),
+                claude_line(Some("msg_1"), &ago(1.99), m, (10, 40, 100, 50, 20)),
+                // no message id: keyed by its request id
+                claude_line(None, &ago(30.0), m, (1, 2, 3, 4, 0)),
+                // all zero: not a billed turn
+                claude_line(Some("msg_0"), &ago(3.0), m, (0, 0, 0, 0, 0)),
+                // outside every window
+                claude_line(Some("msg_old"), &ago(24.0 * 45.0), m, (7, 7, 7, 7, 0)),
+                claude_line(Some("msg_2"), &t2, "claude-opus-4-1", (3, 300, 0, 9000, 9000)),
+                r#"{"type":"user","message":{"role":"user","content":"hi"}}"#.to_string(),
+            ]
+            .join("\n"),
+        );
+        // a resumed session repeats msg_2 word for word
+        write(
+            &b,
+            &(claude_line(Some("msg_2"), &t2, "claude-opus-4-1", (3, 300, 0, 9000, 9000)) + "\n"),
+        );
+        // make the copy's file the newer one, as it is in practice
+        let t = File::options().write(true).open(&b).unwrap();
+        t.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        let st = l.sync(Provider::Claude, &root).unwrap();
+        assert_eq!(st.parsed, 2);
+        let got = read(&l, Provider::Claude, &root);
+        same(&got, &claude::scan_claude_projects(&root));
+        assert_eq!(got.last_30d.turns, 3);
+        assert_eq!(got.last_30d.output_tokens, 40 + 2 + 300);
+        // the ledger keeps the turn older than 30 days
+        let n: i64 = l.conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 4);
+        // the copied turn stays with the session it was first logged in
+        let file: String = l
+            .conn
+            .query_row(
+                "SELECT f.path FROM turns t JOIN files f ON f.id = t.file_id WHERE t.key = 'msg_2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(file.ends_with("a.jsonl"));
+        // a second sync reads nothing
+        assert_eq!(l.sync(Provider::Claude, &root).unwrap().parsed, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appended_lines_are_read_from_where_the_last_reading_stopped() {
+        let dir = temp("tail");
+        let root = dir.join("projects");
+        let a = root.join("p").join("a.jsonl");
+        let m = "claude-haiku-4-5";
+        let first = claude_line(Some("msg_1"), &ago(5.0), m, (1, 10, 0, 0, 0));
+        let second = claude_line(Some("msg_2"), &ago(4.0), m, (2, 20, 0, 0, 0));
+        let (head, tail) = second.split_at(25);
+        write(&a, &format!("{first}\n{head}"));
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        l.sync(Provider::Claude, &root).unwrap();
+        assert_eq!(read(&l, Provider::Claude, &root).last_30d.turns, 1, "a half-written line waits");
+
+        // the line is finished, msg_1 streams more output, and a new turn arrives
+        append(
+            &a,
+            &format!(
+                "{tail}\n{}\n{}\n",
+                claude_line(Some("msg_1"), &ago(4.9), m, (1, 15, 0, 0, 0)),
+                claude_line(Some("msg_3"), &ago(1.0), m, (3, 30, 0, 0, 0))
+            ),
+        );
+        let st = l.sync(Provider::Claude, &root).unwrap();
+        assert!(st.bytes < fs::metadata(&a).unwrap().len(), "only the tail is read");
+        let got = read(&l, Provider::Claude, &root);
+        same(&got, &claude::scan_claude_projects(&root));
+        assert_eq!(got.last_30d.output_tokens, 15 + 20 + 30);
+
+        // a fresh ledger reading the whole file agrees
+        let mut fresh = Ledger::open_at(&dir.join("fresh.db")).unwrap();
+        fresh.sync(Provider::Claude, &root).unwrap();
+        same(&read(&fresh, Provider::Claude, &root), &got);
+
+        // a deleted log keeps its turns
+        fs::remove_file(&a).unwrap();
+        l.sync(Provider::Claude, &root).unwrap();
+        assert_eq!(read(&l, Provider::Claude, &root).last_30d.turns, 3);
+        assert_eq!(l.stats().unwrap().files_on_disk, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A Codex rollout: session and model lines, then two token events, logged per event or
+    /// (older Codex) only as running totals.
+    fn codex_lines(totals_only: bool) -> Vec<String> {
+        let mut out = vec![
+            serde_json::json!({"timestamp": ago(6.0), "type": "session_meta",
+                "payload": {"type": "session_meta", "id": "sess-9", "cwd": "/home/u/tool"}})
+            .to_string(),
+            serde_json::json!({"timestamp": ago(6.0), "type": "turn_context",
+                "payload": {"type": "turn_context", "model": "gpt-5.1-codex"}})
+            .to_string(),
+        ];
+        let usage = |i: u64, c: u64, o: u64, r: u64| {
+            serde_json::json!({"input_tokens": i, "cached_input_tokens": c, "output_tokens": o,
+                "reasoning_output_tokens": r, "total_tokens": i + o})
+        };
+        let event = |h: f64, last: Option<Value>, total: Value, rl: Option<f64>| {
+            let mut info = serde_json::json!({"total_token_usage": total});
+            if let Some(last) = last {
+                info["last_token_usage"] = last;
+            }
+            let mut payload = serde_json::json!({"type": "token_count", "info": info});
+            if let Some(p) = rl {
+                payload["rate_limits"] = serde_json::json!({
+                    "primary": {"used_percent": p, "window_minutes": 300, "resets_in_seconds": 600}
+                });
+            }
+            serde_json::json!({"timestamp": ago(h), "type": "event_msg", "payload": payload}).to_string()
+        };
+        if totals_only {
+            out.push(event(5.0, None, usage(100, 40, 10, 2), None));
+            out.push(event(4.5, None, usage(250, 100, 30, 5), Some(12.0)));
+        } else {
+            out.push(event(5.0, Some(usage(100, 40, 10, 2)), usage(100, 40, 10, 2), Some(10.0)));
+            out.push(event(4.0, Some(usage(150, 60, 20, 3)), usage(250, 100, 30, 5), Some(20.0)));
+        }
+        out
+    }
+
+    #[test]
+    fn codex_logs_match_the_direct_scan_read_whole_or_in_parts() {
+        let dir = temp("codex");
+        let root = dir.join("sessions");
+        let a = root.join("2026").join("rollout-a.jsonl");
+        let b = root.join("2026").join("rollout-b.jsonl");
+        let la = codex_lines(false);
+        let lb = codex_lines(true);
+        write(&a, &(la[..3].join("\n") + "\n"));
+        write(&b, &(lb[..3].join("\n") + "\n"));
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        l.sync(Provider::Codex, &root).unwrap();
+        append(&a, &(la[3..].join("\n") + "\n"));
+        append(&b, &(lb[3..].join("\n") + "\n"));
+        l.sync(Provider::Codex, &root).unwrap();
+
+        let got = read(&l, Provider::Codex, &root);
+        same(&got, &codex::scan_sessions_direct(&root));
+        // per-event and running-total logs give the same counts, read whole or in two parts
+        assert_eq!(got.last_30d.turns, 4);
+        assert_eq!(got.last_30d.input_tokens, 2 * (60 + 90));
+        assert_eq!(got.by_model_30d.keys().collect::<Vec<_>>(), vec!["gpt-5.1-codex"]);
+        let limits = l.latest_rate_limits(&root).unwrap().unwrap().1;
+        assert_eq!(limits.buckets[0].remaining_percent, 80.0);
+
+        // An event logged twice in a row is one turn. (The direct scan counts it twice.)
+        append(&a, &(la.last().unwrap().clone() + "\n"));
+        l.sync(Provider::Codex, &root).unwrap();
+        assert_eq!(read(&l, Provider::Codex, &root).last_30d.turns, 4);
+        assert_eq!(codex::scan_sessions_direct(&root).last_30d.turns, 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_conversation_read_again_writes_only_what_changed() {
+        use crate::providers::agy_usage::tests::write_conversation;
+        let dir = temp("agy");
+        let root = dir.join("conversations");
+        fs::create_dir_all(&root).unwrap();
+        let conv = root.join("c1.db");
+        let now = Utc::now().timestamp() as u64;
+        let s1 = (now - 7200, 1532, 100, 20, 0, 5, "r1");
+        let s2 = (now - 3600, 1532, 10, 30, 200, 0, "r2");
+        let s3 = (now - 60, 1532, 1, 2, 3, 4, "r3");
+        write_conversation(&conv, &[s1, s1, s2], (1532, "gemini-4-neon"));
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        let st = l.sync(Provider::Agy, &root).unwrap();
+        assert_eq!(st.rows, 2, "a response on two steps is one turn");
+        let u = read(&l, Provider::Agy, &root);
+        assert_eq!(u.last_30d.turns, 2);
+        assert_eq!(u.by_model_30d.keys().collect::<Vec<_>>(), vec!["gemini-4-neon"]);
+        assert!(u.source.is_none(), "usage() leaves the source to its callers");
+
+        // The conversation grows by one step: one row is written.
+        write_conversation(&conv, &[s1, s1, s2, s3], (1532, "gemini-4-neon"));
+        let st = l.sync(Provider::Agy, &root).unwrap();
+        assert_eq!((st.parsed, st.rows), (1, 1));
+        assert_eq!(read(&l, Provider::Agy, &root).last_30d.turns, 3);
+
+        // A step disappears: its turn goes with it.
+        write_conversation(&conv, &[s1, s2], (1532, "gemini-4-neon"));
+        l.sync(Provider::Agy, &root).unwrap();
+        let u = read(&l, Provider::Agy, &root);
+        assert_eq!(u.last_30d.turns, 2);
+        assert_eq!(u.last_30d.input_tokens, 110);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_ledger_is_set_aside_and_a_newer_one_left_alone() {
+        let dir = temp("damaged");
+        let p = dir.join("ledger.db");
+        fs::write(&p, "this is not a database ".repeat(200)).unwrap();
+        let l = Ledger::open_at(&p).unwrap();
+        assert!(l.is_empty().unwrap());
+        drop(l);
+        let aside = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("ledger.db.unreadable-"));
+        assert!(aside);
+
+        let newer = dir.join("newer.db");
+        Connection::open(&newer)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 99")
+            .unwrap();
+        assert!(Ledger::open_at(&newer).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_stretches_split_a_folder_without_losing_a_turn() {
+        let dir = temp("split");
+        let root = dir.join("projects");
+        let m = "claude-sonnet-4-5";
+        // logs and login marks are stamped to the millisecond
+        let at = Utc
+            .timestamp_millis_opt((Utc::now() - ChronoDuration::hours(3)).timestamp_millis())
+            .unwrap();
+        let at_s = at.to_rfc3339_opts(SecondsFormat::Millis, true);
+        write(
+            &root.join("p").join("a.jsonl"),
+            &[
+                claude_line(Some("m1"), &ago(5.0), m, (1, 1, 0, 0, 0)),
+                claude_line(Some("m2"), &at_s, m, (2, 2, 0, 0, 0)),
+                claude_line(Some("m3"), &ago(1.0), m, (4, 4, 0, 0, 0)),
+            ]
+            .join("\n"),
+        );
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        l.sync(Provider::Claude, &root).unwrap();
+        let timeline = vec![(at, "a@example.com".to_string())];
+        let ranges = login_ranges(&timeline);
+        assert_eq!(ranges[0].1, None);
+        assert_eq!(ranges[1].1, Some("a@example.com"));
+        let w = Window::at(Utc::now());
+        let before = l.usage(Provider::Claude, &root, &[ranges[0].0], &w).unwrap();
+        let after = l.usage(Provider::Claude, &root, &[ranges[1].0], &w).unwrap();
+        assert_eq!(before.last_30d.input_tokens, 1);
+        assert_eq!(after.last_30d.input_tokens, 2 + 4, "a turn at the change belongs to the new login");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projects_group_by_repository_and_sessions_list_the_costliest() {
+        let dir = temp("projects");
+        let home = dir.join("home");
+        let repo = home.join("dev").join("app");
+        fs::create_dir_all(repo.join(".git").join("worktrees").join("wt")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let wt = home.join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", repo.display()),
+        )
+        .unwrap();
+        let plain = home.join("notes").join("x");
+        fs::create_dir_all(&plain).unwrap();
+
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(project_group(&s(&repo.join("src")), &home), s(&repo));
+        assert_eq!(project_group(&s(&wt), &home), s(&repo));
+        assert_eq!(project_group(&s(&plain), &home), s(&plain));
+        assert_eq!(
+            project_group("/home/u/project/.claude/worktrees/feat/src", &home),
+            "/home/u/project"
+        );
+        assert_eq!(project_group("/gone/folder/", &home), "/gone/folder");
+
+        let names = display_names(&[
+            "/home/u/a/app".to_string(),
+            "/home/u/b/app".to_string(),
+            "/home/u/tools".to_string(),
+        ]);
+        assert_eq!(names["/home/u/a/app"], "a/app");
+        assert_eq!(names["/home/u/b/app"], "b/app");
+        assert_eq!(names["/home/u/tools"], "tools");
+
+        // two sessions in one repository (one in a worktree), one elsewhere
+        let root = dir.join("projects");
+        let line = |id: &str, session: &str, cwd: &Path, out: u64| {
+            let mut v: Value =
+                serde_json::from_str(&claude_line(Some(id), &ago(2.0), "claude-sonnet-4-5", (10, out, 0, 0, 0)))
+                    .unwrap();
+            v["sessionId"] = serde_json::json!(session);
+            v["cwd"] = serde_json::json!(s(cwd));
+            v.to_string()
+        };
+        write(
+            &root.join("x").join("a.jsonl"),
+            &[
+                line("m1", "s-a", &repo.join("src"), 1000),
+                line("m2", "s-b", &wt, 500),
+                line("m3", "s-c", &plain, 10),
+            ]
+            .join("\n"),
+        );
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        l.sync(Provider::Claude, &root).unwrap();
+        // group with the test's own home folder
+        {
+            let wanted: Vec<(i64, String)> = {
+                let mut st = l.conn.prepare("SELECT id, path FROM folders").unwrap();
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                rows.map(|r| r.unwrap()).collect()
+            };
+            for (id, p) in wanted {
+                l.conn
+                    .execute("UPDATE folders SET project = ?1 WHERE id = ?2", params![project_group(&p, &home), id])
+                    .unwrap();
+            }
+        }
+        let seg = Segment {
+            provider: Provider::Claude,
+            root: root.clone(),
+            range: TimeRange::ALL,
+            account_id: "claude-a".into(),
+            account_label: "Personal".into(),
+        };
+        let q = BreakdownQuery {
+            project_days: 30,
+            session_days: 7,
+            session_project: None,
+            session_limit: 2,
+        };
+        let (projects, sessions) = l.breakdown(&[seg.clone()], Utc::now(), &q).unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].name, "app");
+        assert_eq!(projects[0].turns, 2);
+        assert_eq!(projects[0].by_account[0].label, "Personal");
+        assert!((projects.iter().map(|p| p.share_pct).sum::<f64>() - 100.0).abs() < 1e-9);
+        assert_eq!(sessions.len(), 2, "the limit applies");
+        assert_eq!(sessions[0].id, "s-a");
+        assert_eq!(sessions[0].project, "app");
+        assert_eq!(sessions[0].model, "claude-sonnet-4-5");
+
+        let only = BreakdownQuery {
+            session_project: Some("x"),
+            session_limit: 50,
+            ..q
+        };
+        let (_, sessions) = l.breakdown(&[seg], Utc::now(), &only).unwrap();
+        assert_eq!(sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["s-c"]);
+
+        // whole-ledger totals: one month, all three turns, and the same after compaction
+        let t = l.totals(Utc::now()).unwrap();
+        assert_eq!(t.turns, 3);
+        assert_eq!(t.by_month.last().unwrap().by_provider[0].id, "claude");
+        l.compact().unwrap();
+        assert_eq!(l.totals(Utc::now()).unwrap().turns, 3);
+        let page: i64 = l.conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(page, 16384);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_edges_are_exact_to_the_microsecond() {
+        let now = Utc.with_ymd_and_hms(2026, 3, 31, 15, 0, 0).unwrap() + ChronoDuration::nanoseconds(1500);
+        let w = Window::at(now);
+        let cutoff = now - ChronoDuration::days(30);
+        assert_eq!(w.c30, cutoff.timestamp_micros() + 1);
+        // on the 31st the 30-day window starts after the 1st of the month
+        assert!(w.lo < w.c30);
+        assert_eq!(day_key(w.month_day), "2026-03-01");
+        assert_eq!(day_key(w.today_day), "2026-03-31");
+        assert_eq!(month_key(next_month_start_us(now)), "2026-04");
+    }
+}

@@ -118,6 +118,9 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
     let today = Utc::now().date_naive();
     let totals = compute_totals_on_date(&mut snapshots, today);
 
+    // Usage by project and session, and the ledger's history; empty when the ledger is off.
+    let breakdown = crate::ledger::report_breakdown(&snapshots);
+
     let mut report = DrawdownReport {
         generated_at: Utc::now().to_rfc3339(),
         config_path: config_path.display().to_string(),
@@ -127,6 +130,7 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
         waste: None,
         routing: None,
         alerts: Vec::new(),
+        breakdown,
     };
     // Routing, the waste summary and recent alerts (read-only).
     crate::signals::annotate(&mut report);

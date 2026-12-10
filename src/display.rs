@@ -436,3 +436,140 @@ fn truncate(s: &str, max_chars: usize) -> String {
         out
     }
 }
+
+/* ------------------------------------------------ projects and sessions (usage ledger) */
+
+fn ledger_when(iso: &str) -> String {
+    crate::insight::parse_ms(iso)
+        .map(crate::insight::when)
+        .unwrap_or_else(|| iso.to_string())
+}
+
+fn estimate_footer(c: &dyn Fn(&'static str) -> &'static str) -> String {
+    format!(
+        "{}Dollars are estimates at API list prices ({}), not what a subscription charges.{}\n",
+        c(DIM),
+        crate::pricing::PRICES_AS_OF,
+        c(RESET)
+    )
+}
+
+/// `drawdown projects`: usage by project folder over the last `days` days, most expensive first.
+pub fn render_projects(projects: &[crate::model::ProjectUsage], days: u32, use_color: bool) -> String {
+    let c = |code: &'static str| if use_color { code } else { "" };
+    let mut out = format!(
+        "{}Usage by project, last {}{}\n\n",
+        c(BOLD),
+        crate::insight::plural(days as usize, "day", "days"),
+        c(RESET)
+    );
+    if projects.is_empty() {
+        out.push_str("No turns recorded in this period.\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "{}  {:<26} {:>9} {:>7} {:>10} {:>6}  {:<18} {}{}\n",
+        c(DIM),
+        "Project",
+        "Tokens",
+        "Turns",
+        "API rate",
+        "Share",
+        "Last active",
+        "Split",
+        c(RESET)
+    ));
+    for p in projects {
+        let split = if p.by_account.len() > 1 {
+            let mut parts: Vec<String> = p
+                .by_account
+                .iter()
+                .take(3)
+                .map(|s| format!("{} {}", s.label, crate::insight::usd(s.api_rate_usd)))
+                .collect();
+            if p.by_account.len() > 3 {
+                parts.push(format!("{} more", p.by_account.len() - 3));
+            }
+            parts.join(", ")
+        } else {
+            p.by_provider
+                .iter()
+                .map(|s| s.label.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "  {}{:<26}{} {:>9} {:>7} {:>10} {:>5}%  {:<18} {}{}{}\n",
+            c(CYAN),
+            truncate(&p.name, 26),
+            c(RESET),
+            format_tokens(p.total_tokens),
+            crate::insight::commas(p.turns),
+            crate::insight::usd(p.api_rate_usd),
+            crate::insight::pct(p.share_pct),
+            truncate(&ledger_when(&p.last_active), 18),
+            c(DIM),
+            split,
+            c(RESET)
+        ));
+    }
+    out.push('\n');
+    out.push_str(&estimate_footer(&c));
+    out
+}
+
+/// `drawdown sessions`: the most expensive sessions over the last `days` days.
+pub fn render_sessions(
+    sessions: &[crate::model::SessionUsage],
+    days: u32,
+    project: Option<&str>,
+    use_color: bool,
+) -> String {
+    let c = |code: &'static str| if use_color { code } else { "" };
+    let scope = project.map(|p| format!(" in {p}")).unwrap_or_default();
+    let mut out = format!(
+        "{}Sessions{scope}, last {}, most expensive first{}\n\n",
+        c(BOLD),
+        crate::insight::plural(days as usize, "day", "days"),
+        c(RESET)
+    );
+    if sessions.is_empty() {
+        out.push_str("No sessions recorded in this period.\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "{}  {:<10} {:<7} {:<20} {:<18} {:<18} {:>6} {:>9} {:>10}  {}{}\n",
+        c(DIM),
+        "Session",
+        "Tool",
+        "Project",
+        "Account",
+        "Last turn",
+        "Turns",
+        "Tokens",
+        "API rate",
+        "Model",
+        c(RESET)
+    ));
+    for s in sessions {
+        out.push_str(&format!(
+            "  {:<10} {:<7} {}{:<20}{} {:<18} {:<18} {:>6} {:>9} {:>10}  {}{}{}\n",
+            truncate(&s.id, 10),
+            crate::insight::provider_name(s.provider),
+            c(CYAN),
+            truncate(&s.project, 20),
+            c(RESET),
+            truncate(&s.account_label, 18),
+            truncate(&ledger_when(&s.last_at), 18),
+            crate::insight::commas(s.turns),
+            format_tokens(s.total_tokens),
+            crate::insight::usd(s.api_rate_usd),
+            c(DIM),
+            s.model,
+            c(RESET)
+        ));
+    }
+    out.push('\n');
+    out.push_str(&estimate_footer(&c));
+    out
+}

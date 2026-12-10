@@ -113,7 +113,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         .as_ref()
         .filter(|l| !l.buckets.is_empty())
         .and_then(|l| DateTime::parse_from_rfc3339(&l.captured_at).ok())
-        .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds() < USAGE_PROBE_TTL_SECS)
+        .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds() < usage_probe_ttl_secs())
         .unwrap_or(false);
     let signed_in = auth_probe.as_ref().map(|p| p.logged_in).unwrap_or(false);
     if !reading_is_fresh
@@ -436,6 +436,14 @@ pub fn parse_claude_auth_status_json(raw: &str) -> Option<ClaudeAuthProbe> {
 /// `/usage` is itself rate limited, so this stays well above the dashboard's polling interval.
 const USAGE_PROBE_TTL_SECS: i64 = 600;
 
+/// A reading asked for by hand asks again once the last answer is this old, so that clicking
+/// "Read now" twice in a row does not send two requests.
+const USAGE_PROBE_FRESH_TTL_SECS: i64 = 30;
+
+fn usage_probe_ttl_secs() -> i64 {
+    if crate::providers::fresh_wanted() { USAGE_PROBE_FRESH_TTL_SECS } else { USAGE_PROBE_TTL_SECS }
+}
+
 fn save_live_snapshot(snapshot: &ClaudeLiveSnapshot) -> Result<()> {
     let dest = claude_live_path(&snapshot.account_id);
     if let Some(parent) = dest.parent() {
@@ -455,7 +463,7 @@ fn usage_probe_due(live_path: &Path) -> bool {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map(|age| age.as_secs() < USAGE_PROBE_TTL_SECS as u64)
+        .map(|age| age.as_secs() < usage_probe_ttl_secs() as u64)
         .unwrap_or(false);
     if recent {
         return false;

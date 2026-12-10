@@ -62,6 +62,7 @@ pub fn run(config: Option<PathBuf>, args: MenubarArgs, json: bool) -> Result<()>
             report: saved.as_ref().map(|s| &s.report),
             read_at: saved.as_ref().map(|s| read_time(&s.report, s.written_at)),
             reading: false,
+            asked: false,
             problem: None,
         };
         let model = build_model(&view, now_ms());
@@ -216,6 +217,9 @@ pub struct View<'a> {
     pub read_at: Option<i64>,
     /// A reading is under way.
     pub reading: bool,
+    /// The reading under way is one the user asked for with "Read now": the bar says so, because
+    /// the menu closes on the click and nothing else would show it was heard.
+    pub asked: bool,
     /// What went wrong with the last attempt, if it failed.
     pub problem: Option<String>,
 }
@@ -267,6 +271,9 @@ pub fn build_model(v: &View, now: i64) -> MenuModel {
     rows.push(Row::text(RowKind::Command, "Quit drawdown", Some(Action::Quit)));
 
     let mut bar = bar(v.report, now);
+    if v.reading && v.asked {
+        bar.title = "Reading…".into();
+    }
     bar.stale = stale;
     bar.tooltip = match status_text(v, now) {
         Some(s) => format!("drawdown: {} {s}", head.head),
@@ -823,6 +830,7 @@ mod gui {
         report: Option<DrawdownReport>,
         read_at: Option<i64>,
         reading: bool,
+        asked: bool,
         problem: Option<String>,
     }
 
@@ -836,9 +844,11 @@ mod gui {
                     self.report = Some(merged);
                     self.read_at = Some(read_at);
                     self.reading = false;
+                    self.asked = false;
                 }
                 Reading::Failed { message } => {
                     self.reading = false;
+                    self.asked = false;
                     self.problem = Some(match self.read_at {
                         Some(t) => format!("{message} Showing the reading from {}.", local(t).format("%H:%M")),
                         None => message,
@@ -852,6 +862,7 @@ mod gui {
                 report: self.report.as_ref(),
                 read_at: self.read_at,
                 reading: self.reading,
+                asked: self.asked,
                 problem: self.problem.clone(),
             };
             build_model(&view, now_ms())
@@ -916,8 +927,10 @@ mod gui {
                     let Some(ui) = ui.as_mut() else { return };
                     match ui.action_of(&e) {
                         Some(Action::ReadNow) if !state.reading => {
+                            eprintln!("drawdown menubar: Read now clicked");
                             let _ = requests.send(Request::ReadNow);
                             state.reading = true;
+                            state.asked = true;
                             ui.show(&state.model());
                         }
                         Some(Action::Quit) => {
@@ -1000,9 +1013,23 @@ mod gui {
                 },
                 Step::Collect => {}
             }
+            // Asked for with "Read now" (just received, or waiting while a step ran): then the
+            // reading asks each provider afresh instead of reusing its last answer.
+            let mut asked = matches!(step, Step::Wait(_));
+            while inbox.try_recv().is_ok() {
+                asked = true;
+            }
 
             send(Reading::Started);
-            match read_in_child(config.as_deref()) {
+            let began = Instant::now();
+            let outcome = read_in_child(config.as_deref(), asked);
+            if asked {
+                eprintln!("drawdown menubar: the reading asked for took {:.1}s", began.elapsed().as_secs_f64());
+            }
+            // A "Read now" sent while this reading ran has been answered by it. Cleared before the
+            // result is shown, so a click after that is never lost.
+            while inbox.try_recv().is_ok() {}
+            match outcome {
                 Ok(()) => match load_last_report() {
                     Some(s) => {
                         seen = Some(s.written_at);
@@ -1014,8 +1041,6 @@ mod gui {
             }
             shown_at = Some(SystemTime::now());
             others = false;
-            // A "Read now" sent while this reading ran has been answered by it.
-            while inbox.try_recv().is_ok() {}
         }
     }
 
@@ -1026,11 +1051,14 @@ mod gui {
     /// exits. A reading scans every session log and touches a hundred megabytes or more; in a child,
     /// all of it goes back to the system when the reading ends, and the item itself stays small.
     /// The child's errors go to the item's own stderr (the log, when started at login).
-    fn read_in_child(config: Option<&Path>) -> Result<(), String> {
+    fn read_in_child(config: Option<&Path>, fresh: bool) -> Result<(), String> {
         let started = std::env::current_exe().and_then(|exe| {
             let mut cmd = Command::new(exe);
             if let Some(c) = config {
                 cmd.arg("--config").arg(c);
+            }
+            if fresh {
+                cmd.env(crate::providers::FRESH_ENV, "1");
             }
             cmd.args(["menubar", "--read-once"]).stdin(Stdio::null()).stdout(Stdio::null()).spawn()
         });
@@ -1255,7 +1283,7 @@ mod tests {
     use std::path::Path;
 
     fn view(r: Option<&DrawdownReport>) -> View<'_> {
-        View { report: r, read_at: Some(NOW - 60_000), reading: false, problem: None }
+        View { report: r, read_at: Some(NOW - 60_000), reading: false, asked: false, problem: None }
     }
 
     fn texts(m: &MenuModel) -> Vec<String> {
@@ -1335,10 +1363,16 @@ mod tests {
 
     #[test]
     fn empty_states_use_the_dashboards_words() {
-        let m = build_model(&View { report: None, read_at: None, reading: true, problem: None }, NOW);
+        let m = build_model(&View { report: None, read_at: None, reading: true, asked: false, problem: None }, NOW);
         assert_eq!(texts(&m)[0], "Reading your accounts.");
         assert_eq!(m.bar.title, "");
         assert!(texts(&m).contains(&"Reading now…".to_string()));
+        // A reading the user asked for says so in the bar, where it shows with the menu closed.
+        let r = mixed();
+        let quiet = build_model(&View { report: Some(&r), read_at: Some(NOW), reading: true, asked: false, problem: None }, NOW);
+        let asked = build_model(&View { report: Some(&r), read_at: Some(NOW), reading: true, asked: true, problem: None }, NOW);
+        assert_ne!(quiet.bar.title, "Reading…");
+        assert_eq!(asked.bar.title, "Reading…");
         assert!(!m.rows.iter().find(|r| r.action == Some(Action::ReadNow)).unwrap().enabled);
 
         let none = report(vec![]);
@@ -1361,7 +1395,7 @@ mod tests {
     #[test]
     fn an_old_reading_is_faint_and_says_how_old() {
         let r = mixed();
-        let v = View { report: Some(&r), read_at: Some(NOW - 40 * 60_000), reading: false, problem: None };
+        let v = View { report: Some(&r), read_at: Some(NOW - 40 * 60_000), reading: false, asked: false, problem: None };
         let m = build_model(&v, NOW);
         assert!(m.bar.stale);
         assert!(texts(&m).iter().any(|t| t.starts_with("Last read ") && t.ends_with(", 40m ago")), "{:?}", texts(&m));

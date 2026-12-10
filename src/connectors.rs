@@ -1069,7 +1069,8 @@ pub fn fetch(accounts: &[AccountConfig], cx: &Context) -> Vec<Fetched> {
             let fresh = state.providers.get(&a.id).filter(|c| {
                 c.asked == asked
                     && cx.now_ms >= c.reading.fetched_ms
-                    && cx.now_ms - c.reading.fetched_ms < REFRESH_MS
+                    // A reading asked for by hand asks again after half a minute.
+                    && cx.now_ms - c.reading.fetched_ms < if crate::providers::fresh_wanted() { 30_000 } else { REFRESH_MS }
                     && month_key(c.reading.fetched_ms) == month_key(cx.now_ms)
             });
             f.provider = Some(match fresh {

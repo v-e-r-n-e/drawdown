@@ -75,6 +75,16 @@ fn is_executable(path: &Path) -> bool {
 /// One reading of every account, recorded. Every surface that polls goes through here, so a step
 /// that belongs after each reading (history, alerts, the snapshot other commands read) is added
 /// in this one place.
+/// Set (to anything) for a reading the user asked for by hand, such as the menu bar's "Read now":
+/// providers ask afresh instead of reusing an answer from the last few minutes. Never set for the
+/// readings drawdown takes on its own, because the endpoints behind them are rate limited.
+pub const FRESH_ENV: &str = "DRAWDOWN_FRESH";
+
+/// Whether this reading was asked for by hand (see `FRESH_ENV`).
+pub fn fresh_wanted() -> bool {
+    std::env::var_os(FRESH_ENV).is_some()
+}
+
 pub async fn collect_and_record(accounts: &[AccountConfig], config_path: &Path) -> DrawdownReport {
     let mut report = collect_all(accounts, config_path).await;
     let _ = crate::config::append_history(&report);

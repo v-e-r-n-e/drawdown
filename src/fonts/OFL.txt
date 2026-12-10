@@ -1,4 +1,9 @@
-Copyright 2019 The Sofia Sans Project Authors (https://github.com/lettersoup/Sofia-Sans) SofiaSans-Italic[wght].ttf: Copyright 2019 The Sofia Sans Project Authors (https://github.com/lettersoup/Sofia-Sans)
+IBM Plex Mono: Copyright 2017 IBM Corp. All rights reserved. Reserved Font Name "Plex" (https://github.com/IBM/plex).
+IBM Plex Sans: Copyright 2019 IBM Corp. All rights reserved. Reserved Font Name "Plex" (https://github.com/IBM/plex).
+Saira Semi Condensed: Copyright 2016 The Saira Project Authors (https://github.com/Omnibus-Type/Saira), with Reserved Font Name "Saira".
+
+Files: plex-mono-400.woff2, plex-mono-500.woff2, plex-mono-600.woff2 (IBM Plex Mono); plex-sans-400.woff2,
+plex-sans-500.woff2 (IBM Plex Sans, Latin subset); saira-sc-600.woff2, saira-sc-700.woff2 (Saira Semi Condensed).
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

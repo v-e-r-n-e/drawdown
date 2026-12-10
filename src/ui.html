@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <title>drawdown</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230d3b2e'/%3E%3Cg stroke='%23f2efdc' stroke-width='2.6' stroke-linecap='square'%3E%3Cpath d='M8 7v18M13.3 7v18M18.6 7v18M24 7v18'/%3E%3Cpath d='M4 22 28 10'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23050608'/%3E%3Cg transform='translate(4 4)'%3E%3Cpath d='M6 2h12l-6 10z' fill='%233b93ff'/%3E%3Cpath d='M2 12h20v2H2zM6 16h12v2H6zM9 20h6v2H9z' fill='%23f3f2ed' shape-rendering='crispEdges'/%3E%3C/g%3E%3C/svg%3E">
 <script>
   // Set the theme before first paint so there is no flash.
   (function () {
@@ -17,59 +17,68 @@
 </script>
 <style>
   /* ------------------------------------------------------------------
-     drawdown: a measuring instrument for AI subscriptions.
-     Ground is cutting-mat green, marks are ivory. Colour appears only
-     where something needs attention; provider hues only in charts.
+     drawdown: a stage gauge for AI subscriptions. Each limit is a reserve
+     drawn down against a fixed datum, recorded the way an engineer draws
+     it: hairlines, graduations, hatching, the water-level symbol.
+     True black ground, one azure level. Amber and red only for limits
+     that are low or spent; provider hues only in charts and legends.
      ------------------------------------------------------------------ */
-  @font-face { font-family: "Sofia Sans"; src: url("/fonts/sofia-sans.woff2") format("woff2"); font-weight: 1 1000; font-display: block; }
-  @font-face { font-family: "Sofia Sans Condensed"; src: url("/fonts/sofia-sans-condensed.woff2") format("woff2"); font-weight: 1 1000; font-display: block; }
-  @font-face { font-family: "Sofia Sans Extra Condensed"; src: url("/fonts/sofia-sans-extra-condensed.woff2") format("woff2"); font-weight: 1 1000; font-display: block; }
+  @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/plex-mono-400.woff2") format("woff2"); font-weight: 400; font-display: block; }
+  @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/plex-mono-500.woff2") format("woff2"); font-weight: 500; font-display: block; }
+  @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/plex-mono-600.woff2") format("woff2"); font-weight: 600; font-display: block; }
+  @font-face { font-family: "IBM Plex Sans"; src: url("/fonts/plex-sans-400.woff2") format("woff2"); font-weight: 400; font-display: block; }
+  @font-face { font-family: "IBM Plex Sans"; src: url("/fonts/plex-sans-500.woff2") format("woff2"); font-weight: 500; font-display: block; }
+  @font-face { font-family: "Saira Semi Condensed"; src: url("/fonts/saira-sc-600.woff2") format("woff2"); font-weight: 600; font-display: block; }
+  @font-face { font-family: "Saira Semi Condensed"; src: url("/fonts/saira-sc-700.woff2") format("woff2"); font-weight: 700; font-display: block; }
 
   :root {
-    --text: "Sofia Sans", "DIN Alternate", "Helvetica Neue", Arial, sans-serif;
-    --cond: "Sofia Sans Condensed", "DIN Condensed", "Arial Narrow", sans-serif;
-    --xcond: "Sofia Sans Extra Condensed", "DIN Condensed", "Arial Narrow", sans-serif;
-    --code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --disp: "Saira Semi Condensed", "Arial Narrow", "Helvetica Neue", sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: "IBM Plex Sans", -apple-system, "Helvetica Neue", Arial, sans-serif;
     --pad: clamp(20px, 4.5vw, 64px);
     --gap: clamp(20px, 3.4vw, 56px);
   }
   html[data-theme="dark"] {
     color-scheme: dark;
-    --ground: oklch(0.288 0.05 166);
-    --raised: oklch(0.325 0.054 166);
-    --sunk: oklch(0.245 0.045 166);
-    --ink: oklch(0.955 0.03 104);
-    --ink-2: oklch(0.955 0.03 104 / 0.84);
-    --ink-3: oklch(0.955 0.03 104 / 0.62);
-    --rule: oklch(0.955 0.03 104 / 0.2);
-    --rule-2: oklch(0.955 0.03 104 / 0.44);
-    --off: oklch(0.955 0.03 104 / 0.2);
-    --warn: oklch(0.885 0.165 96);
-    --crit: oklch(0.7 0.21 29);
-    --claude: oklch(0.775 0.14 58);
-    --codex: oklch(0.955 0.03 104);
-    --agy: oklch(0.81 0.09 232);
-    --api: oklch(0.76 0.13 330);
-    --local: oklch(0.8 0.1 150);
+    --ground: #050608;
+    --raised: #0b0d12;
+    --rule: #1b1f28;
+    --rule-2: #303746;
+    --ink: #f3f2ed;
+    --ink-2: #b8bbc3;
+    --ink-3: #838a99;
+    --level: #3b93ff;
+    --on-level: #050608;
+    --warn: #ffb020;
+    --crit: #ff5d5d;
+    --hatch: rgb(243 242 237 / 0.15);
+    --tint: 0.17;
+    --claude: #e8875c;
+    --codex: #f3f2ed;
+    --agy: #62d2df;
+    --api: #e070e6;
+    --local: #6fd08c;
   }
   html[data-theme="light"] {
     color-scheme: light;
-    --ground: oklch(0.958 0.022 138);
-    --raised: oklch(0.985 0.012 138);
-    --sunk: oklch(0.93 0.028 138);
-    --ink: oklch(0.265 0.052 166);
-    --ink-2: oklch(0.265 0.052 166 / 0.86);
-    --ink-3: oklch(0.265 0.052 166 / 0.66);
-    --rule: oklch(0.265 0.052 166 / 0.2);
-    --rule-2: oklch(0.265 0.052 166 / 0.5);
-    --off: oklch(0.265 0.052 166 / 0.2);
-    --warn: oklch(0.6 0.135 72);
-    --crit: oklch(0.53 0.2 29);
-    --claude: oklch(0.63 0.165 46);
-    --codex: oklch(0.265 0.052 166);
-    --agy: oklch(0.52 0.13 252);
-    --api: oklch(0.52 0.17 330);
-    --local: oklch(0.5 0.1 150);
+    --ground: #f3f2ed;
+    --raised: #fbfaf7;
+    --rule: rgb(5 6 8 / 0.11);
+    --rule-2: rgb(5 6 8 / 0.3);
+    --ink: #050608;
+    --ink-2: #353a44;
+    --ink-3: #5c6270;
+    --level: #1668d6;
+    --on-level: #f6f5f1;
+    --warn: #94600a;
+    --crit: #c8322f;
+    --hatch: rgb(5 6 8 / 0.17);
+    --tint: 0.13;
+    --claude: #bf5a2a;
+    --codex: #050608;
+    --agy: #0d8495;
+    --api: #a8309f;
+    --local: #23824a;
   }
 
   *, *::before, *::after { box-sizing: border-box; }
@@ -78,34 +87,37 @@
     margin: 0;
     background: var(--ground);
     color: var(--ink);
-    font: 400 16px/1.5 var(--text);
-    font-variant-numeric: lining-nums;
+    font: 400 15px/1.55 var(--sans);
+    font-variant-numeric: lining-nums tabular-nums;
     font-kerning: normal;
   }
   html[data-theme="dark"] body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
-  ::selection { background: var(--ink); color: var(--ground); }
-  :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
-  a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 3px; }
-  a:hover { text-decoration-thickness: 2px; }
+  ::selection { background: var(--level); color: var(--on-level); }
+  :focus-visible { outline: 2px solid var(--level); outline-offset: 2px; }
+  a { color: var(--level); text-decoration: none; }
+  a:hover { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
   h1, h2, h3, p { margin: 0; }
   code {
-    font: 0.86em/1.3 var(--code);
-    background: var(--rule);
-    padding: 2px 6px;
+    font: 400 0.86em/1.3 var(--mono);
+    background: var(--raised);
+    border: 1px solid var(--rule);
+    color: var(--ink);
+    padding: 1px 5px;
     white-space: nowrap;
   }
   code[data-copy] { cursor: copy; }
-  code[data-copy]:hover { background: var(--ink); color: var(--ground); }
+  code[data-copy]:hover { background: var(--level); border-color: var(--level); color: var(--on-level); }
   .num { font-variant-numeric: tabular-nums lining-nums; }
   .skip { position: absolute; left: -9999px; }
-  .skip:focus { left: var(--pad); top: 8px; background: var(--ink); color: var(--ground); padding: 8px 12px; z-index: 10; }
+  .skip:focus { left: var(--pad); top: 8px; background: var(--level); color: var(--on-level); padding: 8px 12px; z-index: 50; font: 500 13px/1 var(--mono); }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-  /* ---------- Buttons and controls ---------- */
+  /* ---------- Buttons and controls: mono text in a 1 px box; hover is black on the level ---------- */
   .btn {
-    font: 600 14px/1 var(--text);
-    padding: 9px 14px 8px;
+    font: 500 13px/1 var(--mono);
+    padding: 8px 12px;
     border: 1px solid var(--rule-2);
+    border-radius: 0;
     background: transparent;
     color: var(--ink);
     cursor: pointer;
@@ -113,56 +125,63 @@
     text-decoration: none;
     display: inline-flex; align-items: center; gap: 8px;
   }
-  .btn:hover { background: var(--ink); border-color: var(--ink); color: var(--ground); }
-  .btn.solid { background: var(--ink); border-color: var(--ink); color: var(--ground); }
-  .btn.solid:hover { background: transparent; color: var(--ink); }
-  .btn.small { font-size: 13px; padding: 7px 10px 6px; }
+  .btn:hover { background: var(--level); border-color: var(--level); color: var(--on-level); text-decoration: none; }
+  .btn.solid { background: var(--level); border-color: var(--level); color: var(--on-level); }
+  .btn.solid:hover { background: transparent; color: var(--level); }
+  .btn.small { font-size: 12.5px; padding: 6px 9px; }
   .btn.danger:hover { background: var(--crit); border-color: var(--crit); color: var(--ground); }
   .btn:disabled { opacity: 0.5; cursor: progress; }
   .linkish {
-    font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer;
-    text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px;
+    font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left;
   }
-  .linkish:hover { text-decoration-thickness: 2px; }
+  .linkish:hover { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  .show-more .linkish { color: var(--level); }
   .seg { display: inline-flex; border: 1px solid var(--rule-2); }
   .seg button {
-    font: 500 14px/1 var(--text);
-    padding: 8px 12px 7px;
-    border: 0; background: transparent; color: var(--ink-2); cursor: pointer;
+    font: 500 12.5px/1 var(--mono);
+    padding: 8px 11px;
+    border: 0; border-radius: 0; background: transparent; color: var(--ink-2); cursor: pointer;
   }
   .seg button + button { border-left: 1px solid var(--rule-2); }
   .seg button:hover { color: var(--ink); }
   .seg button[aria-pressed="true"] { background: var(--ink); color: var(--ground); }
   .seg button:disabled { color: var(--ink-3); cursor: not-allowed; }
-  .control { display: inline-flex; align-items: center; gap: 10px; font-size: 14px; color: var(--ink-2); }
+  .control { display: inline-flex; align-items: center; gap: 12px; font: 500 12.5px/1 var(--mono); color: var(--ink-2); }
 
   /* ---------- Top bar ---------- */
   .top {
-    display: flex; align-items: center; gap: 12px 28px; flex-wrap: wrap;
-    padding: 16px var(--pad);
+    display: flex; align-items: stretch; gap: 0 28px; flex-wrap: wrap;
+    min-height: 60px; padding: 0 var(--pad);
     border-bottom: 1px solid var(--rule);
   }
   .mark {
-    display: inline-flex; align-items: center; gap: 10px;
-    font: 800 28px/1 var(--xcond); letter-spacing: 0.01em;
+    align-self: center;
+    display: inline-flex; align-items: center; gap: 9px;
+    font: 700 23px/1 var(--disp);
+    color: var(--ink);
     text-decoration: none;
   }
-  .mark svg { width: 22px; height: 22px; }
-  .views { display: flex; gap: 2px; margin-right: auto; }
+  .mark:hover { text-decoration: none; }
+  .mark svg { width: 22px; height: 22px; flex: none; }
+  #dd-mark .tri { fill: var(--level); }
+  #dd-mark .lines { fill: var(--ink); }
+  #dd-hatch line { stroke: var(--hatch); stroke-width: 1; }
+  .views { display: flex; margin-right: auto; }
   .views a {
     position: relative;
-    padding: 8px 12px;
-    font: 500 15px/1 var(--text);
+    display: flex; align-items: center;
+    padding: 0 12px;
+    font: 500 13px/1 var(--mono);
     color: var(--ink-2);
     text-decoration: none;
   }
   .views a:hover { color: var(--ink); }
-  .views a[aria-current="page"] { color: var(--ink); font-weight: 700; }
+  .views a[aria-current="page"] { color: var(--ink); }
   .views a[aria-current="page"]::after {
-    content: ""; position: absolute; left: 12px; right: 12px; bottom: -17px; height: 3px; background: var(--ink);
+    content: ""; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 2px; background: var(--level);
   }
-  .top-side { display: flex; align-items: center; gap: 10px; }
-  .stamp { font-size: 14px; color: var(--ink-2); margin-right: 6px; white-space: nowrap; }
+  .top-side { align-self: center; display: flex; align-items: center; gap: 8px; }
+  .stamp { font: 400 12.5px/1 var(--mono); color: var(--ink-3); margin-right: 8px; white-space: nowrap; }
   .stamp.is-bad { color: var(--crit); }
 
   #jobs:not(:empty) { border-bottom: 1px solid var(--rule); }
@@ -175,103 +194,90 @@
   .job.is-failed { color: var(--crit); }
   .job.is-running::before { content: ""; width: 8px; height: 8px; background: var(--warn); flex: none; align-self: center; animation: blink 1s steps(2) infinite; }
   .job span { margin-right: auto; }
+  .job strong { font-weight: 500; }
   @keyframes blink { 50% { opacity: 0.2; } }
 
-  main { max-width: 1320px; margin: 0 auto; padding: 0 var(--pad) 72px; }
+  main { max-width: 1320px; margin: 0 auto; padding: 0 var(--pad) 80px; }
   footer {
-    max-width: 1320px; margin: 0 auto; padding: 20px var(--pad) 48px;
-    display: flex; flex-wrap: wrap; gap: 6px 28px;
-    font-size: 14px; color: var(--ink-3);
+    /* The same column as main, so its rule lines up with every section rule above it. */
+    width: calc(min(100%, 1320px) - 2 * var(--pad)); margin: 0 auto; padding: 20px 0 48px;
+    display: flex; flex-wrap: wrap; gap: 8px 28px;
+    font: 400 12.5px/1.5 var(--mono); color: var(--ink-3);
     border-top: 1px solid var(--rule);
   }
-  footer kbd { font: 600 12px/1 var(--text); border: 1px solid var(--rule-2); padding: 2px 5px; color: var(--ink-2); }
+  footer kbd { font: 500 11.5px/1 var(--mono); border: 1px solid var(--rule-2); padding: 2px 5px; color: var(--ink-2); }
   footer .push { margin-left: auto; }
 
-  /* ---------- The scale: drawdown's one instrument ---------- */
-  .scale {
-    position: relative;
-    display: flex; justify-content: space-between; align-items: flex-end;
-    height: var(--h, 26px);
-    color: var(--ink);
+  /* ---------- The stage record: drawdown's one instrument ----------
+     A limit's window from its start to its reset. The datum (full) is the hairline at the top,
+     the floor (empty) the axis at the bottom. Under the trace, the reserve, as a flat tint;
+     above it, up to now, what has been drawn down, hatched as a section is on a drawing.
+     Now is the water-level symbol, its tip on the trace. */
+  .scale.burn {
+    position: relative; display: block;
+    height: var(--h, 48px);
+    color: var(--level);
+    border-top: 1px solid var(--rule-2);
+    border-bottom: 1px solid var(--rule-2);
+    cursor: crosshair;
   }
-  .scale i { width: 2px; height: 58%; background: var(--off); flex: none; }
-  .scale i.maj { height: 100%; }
-  .scale i.on { background: currentColor; }
-  .scale .pace {
-    position: absolute; left: var(--pace); bottom: -9px;
-    width: 0; height: 0; margin-left: -5px;
-    border: 5px solid transparent; border-top-width: 0; border-bottom: 7px solid var(--ink-2);
-  }
-  .is-warn > .scale, .is-warn .pct { color: var(--warn); }
-  .is-crit > .scale, .is-crit .pct, .is-spent .pct { color: var(--crit); }
-  .is-spent > .scale:not(.burn)::after {
-    /* A struck tally: the window is used up. */
-    /* Drawn as a vector line so the shallow diagonal is antialiased; a hard-stopped
-       gradient stair-steps at this angle. */
-    content: ""; position: absolute; inset: -2px 0;
-    background: var(--crit);
-    --strike: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'%3E%3Cline x1='0' y1='4' x2='100' y2='96' stroke='%23000' stroke-width='2.5' stroke-linecap='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
-    -webkit-mask: var(--strike) center / 100% 100% no-repeat;
-    mask: var(--strike) center / 100% 100% no-repeat;
-  }
-  /* The burndown: one limit's window, start to reset, and what was left along the way. */
-  .scale.burn { display: block; --h: 46px; border-bottom: 1px solid var(--rule-2); cursor: crosshair; }
-  .is-spent > .scale.burn { color: var(--crit); }
-  .is-spent > .scale.burn .fill { fill: var(--ink); opacity: 0.07; }
-  .scale.burn.idle .fill { opacity: 0.07; }
+  .is-warn .scale.burn, .scale.burn.is-warn { color: var(--warn); }
+  .is-crit .scale.burn, .is-spent .scale.burn { color: var(--crit); }
   .burn svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
   .burn path { fill: none; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
-  .burn .even { stroke: var(--rule); stroke-width: 1; }
-  .burn .fill { fill: currentColor; opacity: 0.13; }
-  .burn .rec { stroke: currentColor; stroke-width: 2; }
-  .burn .est { stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 5 4; opacity: 0.85; }
-  .burn .proj { stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 0.1 5; stroke-linecap: round; opacity: 0.8; }
-  .burn .nowdot {
-    position: absolute; width: 9px; height: 9px; border-radius: 50%;
-    background: currentColor; box-shadow: 0 0 0 3px var(--ground);
-    transform: translate(-50%, 50%); pointer-events: none;
+  .burn .hatch rect { fill: url(#dd-hatch); }
+  /* On the small Overview records the hatch steps back further, so the trace stays the first read. */
+  .cell .burn .hatch { opacity: 0.7; }
+  .burn .even { stroke: var(--rule-2); stroke-width: 1; }
+  .burn .fill { fill: currentColor; opacity: var(--tint); }
+  .burn .rec { stroke: currentColor; stroke-width: 1.5; }
+  .burn .est { stroke: currentColor; stroke-width: 1.25; stroke-dasharray: 4 3; opacity: 0.9; }
+  .burn .proj { stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 0.1 4.5; stroke-linecap: round; opacity: 0.85; }
+  /* The water-level symbol: a triangle pointing down, its tip resting on the trace. */
+  .burn .now {
+    position: absolute; width: 10px; height: 8px; margin: 0 0 1px -5px;
+    background: currentColor; clip-path: polygon(0 0, 100% 0, 50% 100%);
+    pointer-events: none;
   }
-  .sec-band .burn .nowdot { box-shadow: 0 0 0 3px var(--sunk); }
-  .first .scale { animation: rule-in 0.7s cubic-bezier(0.2, 0.7, 0.1, 1) both; animation-delay: calc(var(--r, 0) * 40ms); }
-  @keyframes rule-in { from { clip-path: inset(-12px 100% -12px 0); } to { clip-path: inset(-12px 0 -12px 0); } }
+  /* The staff: graduations at 0, 25, 50, 75 and 100 down the left edge, the major ones longer.
+     It spans the datum and floor lines, so its ends land on them. */
+  .burn .staff { position: absolute; top: -1px; bottom: -1px; left: -15px; width: 10px; border-right: 1px solid var(--ink-3); pointer-events: none; }
+  .burn .staff i { position: absolute; right: 0; width: 4px; height: 1px; background: var(--ink-3); top: calc((100% - 1px) * var(--f)); }
+  .burn .staff i.maj { width: 9px; }
+  /* On the first reading, each record is drawn in from the left, as a recorder's pen would. */
+  .first .scale.burn { animation: rule-in 0.7s cubic-bezier(0.2, 0.7, 0.1, 1) both; animation-delay: calc(var(--r, 0) * 40ms); }
+  @keyframes rule-in { from { clip-path: inset(-14px 100% -14px -24px); } to { clip-path: inset(-14px -4px -14px -24px); } }
 
   /* ---------- Overview ---------- */
-  .verdict { padding: clamp(28px, 3.6vw, 52px) 0 clamp(26px, 3.2vw, 46px); }
+  .verdict { padding: clamp(36px, 4.2vw, 64px) 0 clamp(34px, 3.8vw, 56px); }
   .verdict h1 {
-    font: 700 clamp(44px, 5vw, 72px)/0.92 var(--xcond);
-    letter-spacing: -0.005em;
+    font: 700 clamp(38px, 4.3vw, 60px)/1 var(--disp);
     text-wrap: balance;
-    max-width: 24ch;
+    max-width: 22ch;
   }
   .verdict.is-warn h1 { color: var(--warn); }
   .verdict.is-crit h1 { color: var(--crit); }
   .verdict p {
-    margin-top: 16px;
-    font-size: clamp(17px, 1.35vw, 19px); line-height: 1.45;
+    margin-top: 18px;
+    font-size: clamp(16px, 1.3vw, 18px); line-height: 1.5;
     color: var(--ink-2);
-    max-width: 64ch;
+    max-width: 66ch;
     text-wrap: pretty;
   }
-  .verdict p strong { color: var(--ink); font-weight: 600; }
-  .verdict .aside { font-size: 16px; margin-top: 12px; }
+  .verdict p strong { color: var(--ink); font-weight: 500; }
+  .verdict .aside { font-size: 15px; margin-top: 12px; }
   .verdict .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
 
-  /* A section opens with a heavy rule and a heading two clear steps above anything inside it. */
-  .sec { margin-top: clamp(16px, 2.4vw, 32px); }
+  /* A section opens with a rule and a heading two clear steps above anything inside it. */
+  .sec { margin-top: clamp(24px, 3vw, 44px); }
   .sec-head {
     display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 28px;
-    border-top: 3px solid var(--ink); padding-top: 22px; margin-bottom: 32px;
+    border-top: 1px solid var(--rule-2); padding-top: 22px; margin-bottom: 30px;
   }
-  /* The heading sits alone on its line; the explanation reads beneath it, so a wrapped
-     second line never hangs below the heading's baseline. */
-  .sec-head h2 { font: 700 clamp(32px, 3vw, 42px)/1 var(--xcond); }
-  .sec-head p { grid-column: 1 / -1; margin-top: 8px; font-size: 16px; line-height: 1.45; color: var(--ink-2); max-width: 96ch; text-wrap: balance; }
-  .sec-head .more { grid-column: 2; grid-row: 1; font-size: 15px; font-weight: 600; white-space: nowrap; }
-  .sec-band {
-    margin-top: clamp(48px, 5.5vw, 80px); padding-bottom: clamp(36px, 4vw, 60px);
-    background: var(--sunk); box-shadow: 0 0 0 100vmax var(--sunk); clip-path: inset(0 -100vmax);
-  }
-  .sec-band + footer, main:has(.sec-band) + footer { border-top-color: transparent; }
+  .sec-head h2 { font: 600 clamp(28px, 2.6vw, 36px)/1 var(--disp); }
+  .sec-head p { grid-column: 1 / -1; margin-top: 10px; font-size: 15px; line-height: 1.5; color: var(--ink-2); max-width: 88ch; text-wrap: pretty; }
+  .sec-head .more { grid-column: 2; grid-row: 1; font: 500 13px/1 var(--mono); white-space: nowrap; }
+  .sec-band { margin-top: clamp(56px, 6vw, 96px); padding-bottom: clamp(20px, 2.6vw, 40px); }
 
   .logo { width: 1em; height: 1em; flex: none; fill: currentColor; vertical-align: -0.14em; }
   .logo.claude { color: var(--claude); } .logo.agy { color: var(--agy); }
@@ -279,334 +285,365 @@
   .logo.api { color: var(--api); } .logo.local { color: var(--local); }
   td .logo, .linkish .logo { margin-right: 9px; font-size: 1.05em; }
 
-  .group { margin-top: clamp(26px, 3vw, 40px); }
+  .group { margin-top: clamp(30px, 3.4vw, 48px); }
   .board > .group:first-child { margin-top: 0; }
   .group-head, .acct-block {
     display: grid;
     grid-template-columns: minmax(170px, 0.32fr) minmax(0, 1fr);
     column-gap: var(--gap);
   }
-  .group-head { align-items: end; padding-bottom: 12px; border-bottom: 1px solid var(--rule-2); }
-  .group-name { display: flex; align-items: center; gap: 11px; font: 700 27px/1 var(--cond); }
+  .group-head { align-items: end; padding-bottom: 11px; border-bottom: 1px solid var(--rule-2); }
+  .group-name { display: flex; align-items: center; gap: 10px; font: 600 23px/1 var(--disp); }
+  .group-name .logo { font-size: 0.92em; }
   .col-heads, .lrow {
     display: grid;
-    grid-template-columns: 92px repeat(var(--cols, 1), minmax(0, 1fr));
-    column-gap: 22px;
+    grid-template-columns: 96px repeat(var(--cols, 1), minmax(0, 1fr));
+    column-gap: 24px;
   }
-  .col-heads { font-size: 14px; color: var(--ink-2); }
-  .acct-block { padding: 20px 0 22px; align-items: start; }
+  .col-heads { font: 400 12px/1.3 var(--mono); color: var(--ink-3); }
+  .acct-block { padding: 22px 0 22px; align-items: start; }
   .acct-block + .acct-block { border-top: 1px solid var(--rule); }
   .rows { display: grid; }
   .lrow { align-items: end; }
-  .lrow + .lrow { margin-top: 26px; }
-  .lname { align-self: center; font-size: 14.5px; font-weight: 600; line-height: 1.25; color: var(--ink-2); }
-  .chip { width: 10px; height: 10px; flex: none; background: var(--c, var(--ink)); }
+  .lrow + .lrow { margin-top: 28px; }
+  .lname { align-self: center; font: 400 12px/1.3 var(--mono); color: var(--ink-3); }
+  .chip { width: 9px; height: 9px; flex: none; background: var(--c, var(--ink)); }
   .chip.claude { --c: var(--claude); } .chip.codex { --c: var(--codex); } .chip.agy { --c: var(--agy); } .chip.api { --c: var(--api); } .chip.local { --c: var(--local); }
-  .who { text-decoration: none; display: block; min-width: 0; }
-  .who-name { display: block; font-weight: 700; font-size: 20px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  a.who:hover .who-name { text-decoration: underline; text-underline-offset: 3px; }
-  .who-meta { display: block; margin-top: 2px; font-size: 14.5px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tag { display: inline-block; margin-top: 9px; font-size: 12.5px; font-weight: 700; line-height: 1; padding: 4px 7px 5px; background: var(--ink); color: var(--ground); }
-  .cell { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 18px; align-items: end; }
-  .cell .fig { text-align: right; min-width: 104px; }
-  .pct { display: block; font: 700 44px/0.82 var(--xcond); }
-  .pct small { font-size: 0.55em; font-weight: 600; margin-left: 1px; }
-  .reset { display: block; margin-top: 6px; font-size: 14px; line-height: 1.2; color: var(--ink-2); white-space: nowrap; }
-  .reset.used-up { color: var(--crit); font-weight: 700; }
+  .who { text-decoration: none; display: block; min-width: 0; color: var(--ink); }
+  .who:hover { text-decoration: none; }
+  .who-name { display: block; font: 500 15px/1.3 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  a.who:hover .who-name { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  .who-meta { display: block; margin-top: 3px; font: 400 12.5px/1.35 var(--mono); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag { display: inline-block; margin-top: 10px; font: 500 11.5px/1 var(--mono); padding: 4px 6px; border: 1px solid var(--rule-2); color: var(--ink-2); }
+  .cell { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 20px; align-items: end; }
+  /* A fixed figure column, so every chart on the board ends on the same edge. */
+  .cell .fig { text-align: right; width: 128px; }
+  .pct { display: block; font: 700 40px/0.8 var(--disp); }
+  .is-warn .pct { color: var(--warn); }
+  .is-crit .pct, .is-spent .pct { color: var(--crit); }
+  .pct small, .fact-num small, .big small, .rec-v small, .mix-list strong small {
+    font: 500 13px/1 var(--mono); color: var(--ink-2); margin-left: 3px; letter-spacing: 0;
+  }
+  .reset { display: block; margin-top: 8px; font: 400 12px/1.25 var(--mono); color: var(--ink-3); white-space: nowrap; }
+  .reset.used-up { color: var(--crit); font-weight: 500; }
   .reset.used-up + .reset { margin-top: 2px; }
-  .cell-none { color: var(--ink-3); font-size: 14px; align-self: center; }
-  .cell-wide { align-self: center; font-size: 15.5px; line-height: 1.45; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+  .cell-none { color: var(--ink-3); font: 400 12px/1.3 var(--mono); align-self: center; }
+  .cell-wide { align-self: center; font-size: 15px; line-height: 1.5; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
   .win-label { display: none; }
 
   .trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .fact { padding: 0 var(--gap) 4px 0; }
   .fact + .fact { padding-left: var(--gap); border-left: 1px solid var(--rule); }
-  .fact h3 { font: 700 21px/1.15 var(--cond); }
-  .fact h3 small { display: block; margin-top: 3px; font: 400 14.5px/1.3 var(--text); color: var(--ink-2); }
-  .fact-num { display: block; margin-top: 16px; font: 700 clamp(44px, 4.6vw, 64px)/0.88 var(--xcond); }
-  .fact-num small, .big small { font-size: 0.6em; font-weight: 600; margin-left: 2px; }
+  .fact h3 { font: 500 13px/1.3 var(--mono); color: var(--ink); }
+  .fact h3 small { display: block; margin-top: 2px; font: 400 12.5px/1.3 var(--mono); color: var(--ink-3); }
+  .fact-num { display: block; margin-top: 18px; font: 700 clamp(44px, 4.4vw, 60px)/0.86 var(--disp); }
+  .fact-num small { font-size: 16px; }
   .fact-num.is-neg { color: var(--crit); }
-  .fact p { margin-top: 14px; font-size: 15.5px; line-height: 1.45; color: var(--ink-2); max-width: 36ch; text-wrap: pretty; }
-  .fact p strong { color: var(--ink); font-weight: 600; }
-  .fact .more { display: inline-block; margin-top: 14px; font-size: 15px; font-weight: 600; }
-  .spark { display: flex; align-items: flex-end; gap: 3px; height: 44px; margin-top: 18px; max-width: 320px; }
-  .spark i { flex: 1; min-width: 1px; background: var(--ink); min-height: 1px; }
-  .spark i.zero { background: var(--off); }
+  .fact p { margin-top: 16px; font-size: 15px; line-height: 1.5; color: var(--ink-2); max-width: 38ch; text-wrap: pretty; }
+  .fact p strong { color: var(--ink); font-weight: 500; }
+  .fact .more { display: inline-block; margin-top: 16px; font: 500 13px/1 var(--mono); }
+  .spark { display: flex; align-items: flex-end; gap: 2px; height: 40px; margin-top: 20px; max-width: 320px; border-bottom: 1px solid var(--rule-2); }
+  .spark i { flex: 1; min-width: 1px; background: var(--ink-2); min-height: 1px; }
+  .spark i.zero { background: transparent; }
   /* Recent alerts: a quiet log under the board, on the board's own columns. */
-  .group-note { font-size: 14px; color: var(--ink-2); }
+  .group-note { font: 400 12px/1.3 var(--mono); color: var(--ink-3); }
   .alert-line {
     display: grid; grid-template-columns: minmax(170px, 0.32fr) minmax(0, 1fr); column-gap: var(--gap);
-    padding: 13px 0 12px; font-size: 15.5px; line-height: 1.45;
+    padding: 14px 0 13px; font-size: 15px; line-height: 1.5;
   }
   .alert-line + .alert-line { border-top: 1px solid var(--rule); }
-  .alert-line > div { font-size: 14.5px; color: var(--ink-2); }
+  .alert-line > div { font: 400 12.5px/1.6 var(--mono); color: var(--ink-3); }
+  .alert-line > div .sub { margin-top: 2px; }
   .alert-line p { color: var(--ink-2); text-wrap: pretty; }
-  .alert-line p strong { color: var(--ink); font-weight: 600; }
+  .alert-line p strong { color: var(--ink); font-weight: 500; }
   .alert-line code { white-space: normal; }
 
   /* ---------- View scaffolding ---------- */
-  .view-head { padding: clamp(28px, 3.6vw, 52px) 0 clamp(20px, 3vw, 36px); display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 20px 40px; }
-  .view-head h1 { font: 700 clamp(40px, 4.4vw, 60px)/0.92 var(--xcond); }
-  .view-head p { margin-top: 14px; font-size: 18px; line-height: 1.45; color: var(--ink-2); max-width: 62ch; text-wrap: pretty; }
-  .view-head p strong { color: var(--ink); font-weight: 600; }
+  .view-head { padding: clamp(36px, 4.2vw, 64px) 0 clamp(26px, 3.2vw, 44px); display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 24px 40px; }
+  .view-head h1 { font: 700 clamp(38px, 4.3vw, 60px)/1 var(--disp); }
+  .view-head p { margin-top: 16px; font-size: 17px; line-height: 1.5; color: var(--ink-2); max-width: 64ch; text-wrap: pretty; }
+  .view-head p strong { color: var(--ink); font-weight: 500; }
   .view-tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-  .block { border-top: 3px solid var(--ink); padding: 18px 0 clamp(40px, 4.8vw, 64px); }
-  .block-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px 28px; margin-bottom: 18px; }
-  .block-head h2 { font: 700 clamp(30px, 2.7vw, 38px)/0.95 var(--xcond); }
+  .block { border-top: 1px solid var(--rule-2); padding: 22px 0 clamp(44px, 5vw, 72px); }
+  .block-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px 28px; margin-bottom: 22px; }
+  .block-head h2 { font: 600 clamp(26px, 2.4vw, 34px)/1 var(--disp); }
   .block-head h2.group-name { gap: 12px; }
-  .block-head p { font-size: 15px; color: var(--ink-2); max-width: 70ch; }
-  .block-tools { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+  .block-head p { font-size: 15px; line-height: 1.5; color: var(--ink-2); max-width: 72ch; }
+  .block-tools { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
   .cols-2 { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); column-gap: var(--gap); }
-  .cols-2 > .block + .block { }
-  .empty { padding: 28px 0; color: var(--ink-2); font-size: 16px; max-width: 60ch; }
+  .empty { padding: 26px 0; color: var(--ink-2); font-size: 15px; max-width: 64ch; }
 
   .figures { display: grid; grid-template-columns: repeat(var(--n, 3), minmax(0, 1fr)); border-top: 1px solid var(--rule-2); }
-  .figure { padding: 20px var(--gap) 26px 0; }
+  .figure { padding: 20px var(--gap) 30px 0; }
   .figure + .figure { padding-left: var(--gap); border-left: 1px solid var(--rule); }
-  .figure h2 { font: 500 15px/1.3 var(--text); color: var(--ink-2); }
-  .figure .big { display: block; margin-top: 12px; font: 700 clamp(40px, 4.6vw, 62px)/0.85 var(--xcond); }
-  .figure p { margin-top: 10px; font-size: 14.5px; line-height: 1.4; color: var(--ink-2); max-width: 34ch; }
+  .figure h2 { font: 500 12.5px/1.35 var(--mono); color: var(--ink-2); }
+  .figure .big { display: block; margin-top: 16px; font: 700 clamp(38px, 3.9vw, 54px)/0.86 var(--disp); white-space: nowrap; }
+  .figure .big small { font-size: 13px; }
+  .figure p { margin-top: 14px; font-size: 14px; line-height: 1.5; color: var(--ink-2); max-width: 40ch; text-wrap: pretty; }
   button.figure { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; text-align: left; cursor: pointer; position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; }
   button.figure + button.figure { border-left: 1px solid var(--rule); }
   button.figure:hover h2 { color: var(--ink); }
-  button.figure[aria-pressed="true"]::before { content: ""; position: absolute; left: 0; right: 0; top: -2px; height: 4px; background: var(--ink); }
+  button.figure[aria-pressed="true"]::before { content: ""; position: absolute; left: 0; right: 0; top: -1px; height: 2px; background: var(--ink); }
+  button.figure + button.figure[aria-pressed="true"]::before { left: -1px; }
+  button.figure[aria-pressed="true"] h2 { color: var(--ink); }
   button.figure[aria-pressed="false"] .big { color: var(--ink-2); }
 
-  /* ---------- Tables ---------- */
+  /* ---------- Tables: mono figures, right edges aligned ---------- */
   .table-wrap { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 15px; font-variant-numeric: tabular-nums lining-nums; }
+  table { width: 100%; border-collapse: collapse; font: 400 13.5px/1.4 var(--mono); font-variant-numeric: tabular-nums lining-nums; }
   th {
-    text-align: left; font-weight: 500; font-size: 14px; line-height: 1.25; color: var(--ink-2);
-    padding: 0 20px 9px 0; border-bottom: 1px solid var(--rule-2); vertical-align: bottom; white-space: nowrap;
+    text-align: left; font: 500 12px/1.3 var(--mono); color: var(--ink-3);
+    padding: 0 22px 10px 0; border-bottom: 1px solid var(--rule-2); vertical-align: bottom; white-space: nowrap;
   }
-  td { padding: 12px 20px 11px 0; border-bottom: 1px solid var(--rule); vertical-align: baseline; }
+  td { padding: 12px 22px 11px 0; border-bottom: 1px solid var(--rule); vertical-align: baseline; }
   th:last-child, td:last-child { padding-right: 0; }
-  th.n, td.n { text-align: right; }
-  td small, .sub { display: block; font-size: 13.5px; color: var(--ink-2); }
-  td.strong, td strong { font-weight: 600; }
+  th.n, td.n { text-align: right; white-space: nowrap; }
+  td small, .sub { display: block; margin-top: 2px; font: 400 12px/1.4 var(--mono); color: var(--ink-3); }
+  td.strong, td strong { font-weight: 500; color: var(--ink); }
+  td.strong a, td a { color: var(--ink); }
   td.dim { color: var(--ink-2); }
+  /* On a phone the tables scroll sideways; a name never breaks at its hyphens (claude-|opus-5-5). */
+  @media (max-width: 640px) { td.strong { white-space: nowrap; } td.strong small { white-space: normal; } }
   td.nw { white-space: nowrap; }
   td.neg { color: var(--crit); }
-  tr.sum td { font-weight: 700; border-top: 1px solid var(--rule-2); border-bottom: 3px double var(--rule-2); }
+  tr.sum td { font-weight: 600; border-top: 1px solid var(--rule-2); border-bottom: 1px solid var(--rule-2); }
   tr.sum td small { font-weight: 400; }
-  tr.band td { padding-top: 26px; font: 700 20px/1 var(--cond); border-bottom-color: var(--rule-2); }
+  tr.band td { padding-top: 30px; padding-bottom: 10px; font: 600 19px/1 var(--disp); border-bottom-color: var(--rule-2); }
+  tr.band .logo { margin-right: 10px; font-size: 0.9em; }
   tr.band .chip { display: inline-block; margin-right: 9px; }
   th button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
   th button:hover { color: var(--ink); }
-  th[aria-sort] { color: var(--ink); font-weight: 700; }
+  th[aria-sort] { color: var(--ink); }
   th[aria-sort="descending"] button::after { content: " ↓"; }
   th[aria-sort="ascending"] button::after { content: " ↑"; }
-  .bar { display: inline-block; vertical-align: middle; width: 100%; min-width: 80px; height: 8px; background: var(--off); position: relative; }
-  .bar > i { position: absolute; inset: 0 auto 0 0; background: var(--c, var(--ink)); }
-  td.share { width: 16%; min-width: 120px; }
-  td.share .bar { width: calc(100% - 52px); }
-  td.share span { display: inline-block; width: 46px; text-align: right; font-size: 13.5px; color: var(--ink-2); }
+  /* A share bar: a flat fill standing on a hairline. */
+  .bar { display: inline-block; vertical-align: middle; width: 100%; min-width: 80px; height: 7px; border-bottom: 1px solid var(--rule-2); position: relative; }
+  .bar > i { position: absolute; inset: 0 auto 0 0; background: var(--c, var(--ink-2)); }
+  td.share { width: 16%; min-width: 130px; }
+  td.share .bar { width: calc(100% - 58px); }
+  td.share span { display: inline-block; width: 52px; text-align: right; font-size: 12.5px; color: var(--ink-2); }
 
   /* ---------- Limits ---------- */
-  .legend { display: flex; flex-wrap: wrap; gap: 8px 26px; font-size: 14px; color: var(--ink-2); }
-  .legend span { display: inline-flex; align-items: center; gap: 8px; }
-  .legend .mini { display: inline-flex; align-items: flex-end; gap: 3px; height: 14px; }
-  .legend .mini i { width: 2px; height: 60%; background: var(--ink); }
-  .legend .mini i:first-child { height: 100%; }
-  .legend .mini i.off { background: var(--off); }
-  .legend .key { width: 26px; height: 8px; overflow: visible; }
-  .legend .key path { fill: none; stroke: var(--ink); stroke-linecap: round; }
-  .legend .key .rec { stroke-width: 2; }
-  .legend .key .est { stroke-width: 1.5; stroke-dasharray: 5 4; }
-  .legend .key .proj { stroke-width: 1.5; stroke-dasharray: 0.1 5; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px 26px; font: 400 12px/1.3 var(--mono); color: var(--ink-2); max-width: 760px; }
+  .legend span { display: inline-flex; align-items: center; gap: 9px; }
+  .legend .key { width: 26px; height: 8px; overflow: visible; color: var(--level); }
+  .legend .key path { fill: none; stroke: currentColor; stroke-linecap: butt; }
+  .legend .key .rec { stroke-width: 1.5; }
+  .legend .key .est { stroke-width: 1.25; stroke-dasharray: 4 3; }
+  .legend .key .proj { stroke-width: 1.5; stroke-dasharray: 0.1 4.5; stroke-linecap: round; }
   .legend .key .even { stroke: var(--rule-2); stroke-width: 1; }
-  .legend .keydot { width: 9px; height: 9px; border-radius: 50%; background: var(--ink); }
-  .legend .tri { width: 0; height: 0; border: 5px solid transparent; border-top-width: 0; border-bottom: 7px solid var(--ink-2); }
-  .legend .swatch { width: 14px; height: 3px; background: var(--c); }
+  .legend .now-key { width: 10px; height: 8px; background: var(--level); clip-path: polygon(0 0, 100% 0, 50% 100%); }
+  .legend .hatch-key { width: 18px; height: 12px; border-top: 1px solid var(--rule-2); overflow: hidden; }
+  .legend .hatch-key rect { fill: url(#dd-hatch); }
+  .legend .tint-key { width: 18px; height: 12px; border-bottom: 1px solid var(--rule-2); position: relative; }
+  .legend .tint-key::before { content: ""; position: absolute; inset: 0; background: var(--level); opacity: var(--tint); }
   .pool { font-size: 15px; color: var(--ink-2); }
-  .pool strong { color: var(--ink); font-weight: 600; }
+  .pool strong { color: var(--ink); font-weight: 500; }
   .limit {
     display: grid; grid-template-columns: minmax(150px, 0.5fr) minmax(0, 1.5fr) minmax(220px, 0.9fr);
     column-gap: var(--gap); align-items: start;
-    padding: 22px 0 24px; border-top: 1px solid var(--rule);
+    padding: 26px 0 26px; border-top: 1px solid var(--rule);
   }
-  .limit .who-name { white-space: normal; }
-  .limit-scale { padding-top: 4px; }
-  .limit-scale .scale { --h: 44px; }
-  .limit-scale .scale.burn { --h: 96px; }
-  .limit-scale .ticks.days { margin-top: 14px; }
-  .ticks { display: flex; justify-content: space-between; margin-top: 12px; font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
-  .limit-fig .pct { font-size: 56px; }
-  .limit-fig .pct small { font-size: 0.42em; font-weight: 600; margin-left: 6px; font-family: var(--text); letter-spacing: 0; }
-  .limit-fig p { margin-top: 10px; font-size: 15px; line-height: 1.45; color: var(--ink-2); text-wrap: pretty; }
-  .limit-fig p strong { color: var(--ink); font-weight: 600; }
-  .limit-fig .fine { font-size: 13.5px; color: var(--ink-3); margin-top: 6px; }
+  .block-head + .limit { border-top: 0; padding-top: 10px; }
+  .limit .who-name, .limit .who-meta { white-space: normal; }
+  .limit-scale { padding-top: 6px; }
+  .limit-scale .scale.burn { --h: 120px; margin-left: 15px; }
+  .limit-scale .burn .rec { stroke-width: 2; }
+  .limit-scale .burn .now { width: 12px; height: 10px; margin-left: -6px; }
+  .limit-scale .ticks.days { margin-left: 15px; }
+  .ticks { display: flex; justify-content: space-between; margin-top: 10px; font: 400 11.5px/1.3 var(--mono); color: var(--ink-3); }
+  .limit-fig .pct { font-size: 54px; }
+  .limit-fig .pct small { font-size: 14px; margin-left: 6px; }
+  .limit-fig p { margin-top: 14px; font-size: 15px; line-height: 1.5; color: var(--ink-2); text-wrap: pretty; }
+  .limit-fig p strong { color: var(--ink); font-weight: 500; }
+  .limit-fig .fine { margin-top: 8px; font: 400 12px/1.5 var(--mono); color: var(--ink-3); }
   .limit.is-none { grid-template-columns: minmax(150px, 0.5fr) minmax(0, 2.4fr); }
   .limit.is-none p { font-size: 15px; color: var(--ink-2); align-self: center; }
-  .keys { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .keys { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
   .keys button {
-    font: 500 13.5px/1 var(--text); padding: 7px 10px 6px; cursor: pointer;
+    font: 400 12px/1 var(--mono); padding: 7px 10px; cursor: pointer; border-radius: 0;
     background: transparent; color: var(--ink-2); border: 1px solid var(--rule);
     display: inline-flex; align-items: center; gap: 8px;
   }
   .keys button:hover { color: var(--ink); border-color: var(--rule-2); }
-  .keys button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); }
+  .keys button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink-2); }
   /* Past windows: one line per closed window, newest first, its bar what was left at the
      reset (the tables' share bar). A window that was used up has an empty bar and a red figure. */
   .past .limit-fig .pct { font-size: 44px; }
-  .resets { list-style: none; margin: 0; padding: 2px 0 0; display: grid; row-gap: 12px; font-size: 14px; line-height: 1.3; }
-  .resets li { display: grid; grid-template-columns: 176px minmax(0, 1fr) 46px; column-gap: 16px; align-items: start; }
+  .resets { list-style: none; margin: 0; padding: 2px 0 0; display: grid; row-gap: 12px; font: 400 12.5px/1.35 var(--mono); }
+  .resets li { display: grid; grid-template-columns: 184px minmax(0, 1fr) 46px; column-gap: 18px; align-items: start; }
   .resets li > span { color: var(--ink-2); }
-  .resets small { display: block; margin-top: 2px; font-size: 13px; color: var(--ink-3); }
+  .resets small { display: block; margin-top: 2px; font-size: 12px; color: var(--ink-3); }
   .resets small.dry { color: var(--crit); }
-  .resets .bar { margin-top: 5px; min-width: 0; }
-  .resets b { font-weight: 600; text-align: right; }
+  .resets .bar { margin-top: 3px; min-width: 0; }
+  .resets b { font-weight: 500; text-align: right; }
   .resets li.is-spent b { color: var(--crit); }
 
-  /* ---------- Charts ---------- */
+  /* ---------- Charts: flat fills, hairline axes, mono labels ---------- */
   .chart { position: relative; }
   .chart svg { display: block; width: 100%; overflow: visible; }
   .chart:focus-visible { outline-offset: 6px; }
-  .chart text { font: 12.5px var(--text); fill: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .chart text { font: 400 11.5px var(--mono); fill: var(--ink-3); }
   .chart .gridline { stroke: var(--rule); stroke-width: 1; shape-rendering: crispEdges; }
   .chart .axis { stroke: var(--rule-2); stroke-width: 1; shape-rendering: crispEdges; }
   .chart .hit { fill: transparent; }
   .chart g.day.hot .hit { fill: var(--rule); }
   .s-claude { fill: var(--claude); } .s-codex { fill: var(--codex); } .s-agy { fill: var(--agy); } .s-api { fill: var(--api); } .s-local { fill: var(--local); }
   .s-output { fill: var(--ink); } .s-input { fill: var(--ink); opacity: 0.68; } .s-cache_write { fill: var(--ink); opacity: 0.42; } .s-cache_read { fill: var(--ink); opacity: 0.22; }
-  .chart .line { fill: none; stroke: var(--off); stroke-width: 1; stroke-linejoin: round; }
-  .chart .line.hot { stroke: var(--c, var(--ink)); stroke-width: 2.5; }
+  .chart .line { fill: none; stroke: var(--rule-2); stroke-width: 1; stroke-linejoin: round; }
+  .chart .line.hot { stroke: var(--c, var(--ink)); stroke-width: 2; }
   .chart .dot { fill: var(--c, var(--ink)); }
-  .chart .endlabel { fill: var(--ink); font-weight: 700; font-size: 14px; }
+  .chart .endlabel { fill: var(--ink); font-weight: 500; font-size: 13px; }
   .chart .today { stroke: var(--ink); stroke-width: 1; stroke-dasharray: 2 3; }
-  .legend-row { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 14px; font-size: 14px; color: var(--ink-2); }
+  .legend-row { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 16px; font: 400 12px/1.3 var(--mono); color: var(--ink-2); }
   .legend-row span { display: inline-flex; align-items: center; gap: 8px; }
-  .legend-row i { width: 10px; height: 10px; background: var(--ink); }
+  .legend-row i { width: 9px; height: 9px; background: var(--ink); }
   .legend-row i.claude { background: var(--claude); } .legend-row i.agy { background: var(--agy); } .legend-row i.codex { background: var(--codex); } .legend-row i.api { background: var(--api); } .legend-row i.local { background: var(--local); }
   .legend-row i.input { opacity: 0.68; } .legend-row i.cache_write { opacity: 0.42; } .legend-row i.cache_read { opacity: 0.22; }
   #tip {
     position: fixed; z-index: 30; pointer-events: none; display: none;
-    background: var(--ink); color: var(--ground);
-    padding: 12px 14px; min-width: 190px; max-width: 320px;
-    font-size: 14px; line-height: 1.35; font-variant-numeric: tabular-nums lining-nums;
+    background: var(--raised); color: var(--ink); border: 1px solid var(--rule-2);
+    padding: 11px 13px; min-width: 200px; max-width: 330px;
+    font: 400 12.5px/1.4 var(--mono);
   }
-  #tip h3 { font: 700 15px/1.2 var(--text); margin-bottom: 8px; }
-  #tip dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 3px 18px; }
-  #tip dt { display: flex; align-items: center; gap: 7px; }
-  #tip dt i { width: 8px; height: 8px; background: var(--ground); }
-  #tip dd { margin: 0; text-align: right; font-weight: 600; }
-  #tip .total { border-bottom: 1px solid oklch(0.5 0.03 150 / 0.5); padding-bottom: 5px; margin-bottom: 2px; }
+  #tip h3 { font: 500 13px/1.25 var(--mono); margin-bottom: 8px; }
+  #tip div { color: var(--ink-2); }
+  #tip dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 3px 20px; }
+  #tip dt { display: flex; align-items: center; gap: 8px; color: var(--ink-2); }
+  #tip dt i { width: 8px; height: 8px; background: var(--ink); }
+  #tip dd { margin: 0; text-align: right; }
+  #tip .total { color: var(--ink); font-weight: 500; border-bottom: 1px solid var(--rule-2); padding-bottom: 6px; margin-bottom: 3px; }
 
-  .mix { display: flex; height: 40px; margin: 6px 0 14px; gap: 2px; }
+  .mix { display: flex; height: 32px; margin: 4px 0 18px; gap: 2px; }
   .mix i { background: var(--ink); min-width: 2px; }
   .mix i.input { opacity: 0.68; } .mix i.cache_write { opacity: 0.42; } .mix i.cache_read { opacity: 0.22; }
-  .mix-list { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px var(--gap); }
-  .mix-list div strong { display: block; font: 700 32px/1 var(--xcond); margin-top: 6px; }
-  .mix-list div span { font-size: 14px; color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
-  .mix-list div span i { width: 10px; height: 10px; background: var(--ink); }
-  .mix-list div small { font-size: 13.5px; color: var(--ink-2); }
-  .note { margin-top: 18px; font-size: 15px; color: var(--ink-2); max-width: 74ch; text-wrap: pretty; }
-  .note strong { color: var(--ink); font-weight: 600; }
-  .show-more { margin-top: 16px; font-size: 15px; font-weight: 600; }
+  .mix-list { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px var(--gap); }
+  .mix-list div strong { display: block; font: 600 30px/1 var(--disp); margin-top: 8px; }
+  .mix-list div span { font: 400 12.5px/1.3 var(--mono); color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
+  .mix-list div span i { width: 9px; height: 9px; background: var(--ink); }
+  .mix-list div small { display: block; margin-top: 4px; font: 400 12px/1.3 var(--mono); color: var(--ink-3); }
+  .note { margin-top: 18px; font-size: 15px; line-height: 1.5; color: var(--ink-2); max-width: 76ch; text-wrap: pretty; }
+  .note strong { color: var(--ink); font-weight: 500; }
+  .show-more { margin-top: 16px; font: 500 13px/1 var(--mono); }
 
-  /* Records: a personal record book. Each record's figure is the mark, large and
-     right-aligned so the marks line up, with what it is and when beside it. Two to a row. */
+  /* Records: a personal record book. Each record's figure large and right-aligned so the figures
+     line up, with what it is and when beside it. Two to a row. */
   .records { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--gap); border-top: 1px solid var(--rule-2); }
-  .rec { display: grid; grid-template-columns: minmax(176px, max-content) minmax(0, 1fr); column-gap: 24px; align-items: baseline; padding: 22px 0 20px; border-bottom: 1px solid var(--rule); }
-  .rec-v { font: 700 46px/0.84 var(--xcond); text-align: right; white-space: nowrap; }
-  .rec-v small { font-size: 0.6em; font-weight: 600; margin-left: 2px; }
-.rec-v small.x { font-size: 0.78em; margin-left: 1px; }
-  .rec h3 { font: 600 17px/1.25 var(--text); }
-  .rec-meta { display: block; margin-top: 3px; font-size: 14.5px; line-height: 1.35; color: var(--ink-2); }
-  .rec-now { display: block; margin-top: 7px; font-size: 14.5px; line-height: 1.35; font-weight: 600; }
+  .rec { display: grid; grid-template-columns: minmax(184px, max-content) minmax(0, 1fr); column-gap: 26px; align-items: baseline; padding: 24px 0 22px; border-bottom: 1px solid var(--rule); }
+  .rec-v { font: 700 44px/0.84 var(--disp); text-align: right; white-space: nowrap; }
+  .rec-v small { font-size: 14px; }
+  .rec-v small.x { font-size: 16px; margin-left: 2px; }
+  .rec h3 { font: 500 16px/1.3 var(--sans); }
+  .rec-meta { display: block; margin-top: 5px; font: 400 12.5px/1.45 var(--mono); color: var(--ink-3); }
+  .rec-meta .provs { display: block; }
+  .rec-now { display: block; margin-top: 8px; font-size: 14.5px; line-height: 1.4; color: var(--ink); }
   .rec-none { margin-top: 6px; }
-  .rec-none .alert-line > div { font-weight: 600; color: var(--ink-2); }
+  .rec-none .alert-line > div { color: var(--ink-2); }
   .rec-none .alert-line p { font-size: 14.5px; }
 
   /* ---------- Budget ---------- */
   .month { margin-top: 8px; }
   .flags { position: relative; height: var(--flags, 64px); }
-  .month .scale { --h: 40px; }
-  .month .scale i { width: 2px; }
-  .month .scale i.now { background: var(--ink); height: 135%; width: 3px; }
-  .month .scale i.due { background: var(--ink); }
-  .flag { position: absolute; bottom: 0; padding: 0 0 calc(var(--lift, 0px) + 10px) 8px; border-left: 1px solid var(--ink-2); font-size: 13.5px; line-height: 1.25; white-space: nowrap; color: var(--ink-2); }
-  .flag strong { display: block; color: var(--ink); font: 700 22px/1 var(--xcond); }
+  /* The month as an axis: one even graduation a day, the fifths longer; today is the level mark. */
+  .month .scale {
+    position: relative; display: flex; justify-content: space-between; align-items: flex-end;
+    height: 22px; border-bottom: 1px solid var(--rule-2);
+  }
+  .month .scale i { width: 1px; height: 7px; background: var(--rule-2); flex: none; }
+  .month .scale i.maj { height: 12px; }
+  .month .scale i.on { background: var(--ink-3); }
+  .month .scale i.due { height: 100%; background: var(--ink-2); }
+  .month .scale i.due.on:not(.now) { background: var(--ink-3); }
+  .month .scale .lvl { position: absolute; bottom: 0; width: 12px; height: 10px; margin-left: -6px; background: var(--ink); clip-path: polygon(0 0, 100% 0, 50% 100%); }
+  .flag { position: absolute; bottom: 0; padding: 0 0 calc(var(--lift, 0px) + 10px) 9px; border-left: 1px solid var(--ink-2); font: 400 12px/1.3 var(--mono); white-space: nowrap; color: var(--ink-2); }
+  .flag strong { display: block; margin-bottom: 3px; color: var(--ink); font: 600 21px/1 var(--disp); }
   .flag.is-past { color: var(--ink-3); border-left-color: var(--rule-2); }
   .flag.is-past strong { color: var(--ink-3); }
-  .flag.flip { transform: translateX(-100%); border-left: 0; border-right: 1px solid var(--ink-2); padding-left: 0; padding-right: 8px; text-align: right; margin-left: 2px; }
+  .flag.flip { transform: translateX(-100%); border-left: 0; border-right: 1px solid var(--ink-2); padding-left: 0; padding-right: 9px; text-align: right; margin-left: 1px; }
+  .flag.flip.is-past { border-right-color: var(--rule-2); }
   .ticks.days { position: relative; display: block; height: 18px; }
   .ticks.days span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
   .ticks.days span:first-child { transform: none; }
   .ticks.days span.end { transform: translateX(-100%); }
-  .ticks.days span.now { color: var(--ink); font-weight: 700; }
-  .cardline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; padding: 12px 0; border-bottom: 1px solid var(--rule); font-size: 15px; }
+  .ticks.days span.now { color: var(--ink); font-weight: 500; }
+  .cardline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; padding: 13px 0; border-bottom: 1px solid var(--rule); font: 400 13.5px/1.4 var(--mono); }
   .cardline .bar { grid-column: 1 / -1; }
-  .cardline b { font-weight: 600; }
+  .cardline b { font-weight: 500; }
 
   /* ---------- Accounts ---------- */
   .acct { border-top: 1px solid var(--rule); }
   .acct-row {
-    display: grid; grid-template-columns: minmax(180px, 1.3fr) minmax(120px, 0.8fr) minmax(130px, 0.8fr) minmax(150px, 0.9fr) 150px;
+    display: grid; grid-template-columns: minmax(200px, 1.3fr) minmax(120px, 0.8fr) minmax(130px, 0.8fr) minmax(150px, 0.9fr) 170px;
     column-gap: var(--gap); align-items: center;
     padding: 16px 0;
+    font: 400 13.5px/1.4 var(--mono);
   }
   .acct-row > div { min-width: 0; }
-  .acct-name { font-weight: 600; font-size: 17px; }
+  .acct-name { font: 500 15px/1.3 var(--mono); }
   .acct-toggle { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; display: flex; gap: 10px; align-items: baseline; }
-  .acct-toggle::before { content: "+"; font: 600 18px/1 var(--text); width: 12px; color: var(--ink-2); flex: none; }
+  .acct-toggle::before { content: "+"; font: 400 15px/1 var(--mono); width: 12px; color: var(--ink-3); flex: none; }
   .acct-toggle[aria-expanded="true"]::before { content: "−"; }
-  .acct-toggle:hover .acct-name { text-decoration: underline; text-underline-offset: 3px; }
-  .state { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; }
-  .state::before { content: ""; width: 8px; height: 8px; background: var(--ink); flex: none; }
-  .state.is-idle { color: var(--ink-2); } .state.is-idle::before { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-2); }
+  .acct-toggle:hover .acct-name { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  .acct-toggle .tag { margin: 0 0 0 8px !important; vertical-align: 1px !important; }
+  .state { display: inline-flex; align-items: center; gap: 9px; font: 500 13px/1.3 var(--mono); }
+  .state::before { content: ""; width: 7px; height: 7px; background: var(--ink); flex: none; }
+  .state.is-idle { color: var(--ink-2); } .state.is-idle::before { background: transparent; box-shadow: inset 0 0 0 1px var(--ink-2); }
   .state.is-warn { color: var(--warn); } .state.is-warn::before { background: var(--warn); }
   .state.is-crit { color: var(--crit); } .state.is-crit::before { background: var(--crit); }
   .acct-actions { display: flex; gap: 8px; justify-content: flex-end; }
-  .acct-more { padding: 4px 0 24px 22px; display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); column-gap: var(--gap); row-gap: 18px; }
-  .acct-more dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 7px 20px; font-size: 15px; align-content: start; }
-  .acct-more dt { color: var(--ink-2); }
+  /* An opened row sits forward on the raised panel. */
+  .acct-more { margin: 0 0 18px 22px; padding: 20px 22px 22px; background: var(--raised); border: 1px solid var(--rule); display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); column-gap: var(--gap); row-gap: 18px; }
+  .acct-more dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 8px 22px; font: 400 13px/1.45 var(--mono); align-content: start; }
+  .acct-more dt { color: var(--ink-3); }
   .acct-more dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-  .msgs { display: grid; gap: 10px; align-content: start; font-size: 15px; line-height: 1.45; }
-  .msg { padding-left: 14px; border-left: 3px solid var(--rule-2); color: var(--ink-2); text-wrap: pretty; }
+  .acct-more dd a { color: var(--level); }
+  .acct-more code { background: var(--ground); }
+  .msgs { display: grid; gap: 12px; align-content: start; font-size: 14.5px; line-height: 1.5; }
+  .msg { padding-left: 14px; border-left: 1px solid var(--rule-2); color: var(--ink-2); text-wrap: pretty; }
   .msg.is-warn { border-left-color: var(--warn); color: var(--ink); }
   .msg code { white-space: normal; }
   /* What the provider itself says, on an API or local account's row: one line under the name. */
-  .acct-says { margin: -6px 0 0; padding: 0 0 16px 22px; font-size: 15px; line-height: 1.45; color: var(--ink-2); max-width: 96ch; text-wrap: pretty; }
-  .acct-says strong { color: var(--ink); font-weight: 600; }
+  .acct-says { margin: -6px 0 0; padding: 0 0 16px 22px; font-size: 14.5px; line-height: 1.5; color: var(--ink-2); max-width: 96ch; text-wrap: pretty; }
+  .acct-says strong { color: var(--ink); font-weight: 500; }
   td code.path { white-space: normal; overflow-wrap: anywhere; }
-  .steps { counter-reset: step; display: grid; gap: 18px; max-width: 820px; padding: 0; margin: 0; list-style: none; }
+  .steps { counter-reset: step; display: grid; gap: 20px; max-width: 820px; padding: 0; margin: 0; list-style: none; }
   .steps li { counter-increment: step; display: grid; grid-template-columns: 34px 1fr; }
-  .steps li::before { content: counter(step); font: 700 26px/1 var(--xcond); color: var(--ink-2); }
-  .steps pre { margin: 8px 0 0; padding: 12px 14px; background: var(--sunk); font: 13.5px/1.55 var(--code); overflow-x: auto; }
-  details.block > summary { cursor: pointer; font: 700 26px/1.05 var(--cond); list-style: none; display: flex; gap: 12px; align-items: baseline; }
+  .steps li::before { content: counter(step); font: 500 13px/1.55 var(--mono); color: var(--ink-3); }
+  .steps pre { margin: 10px 0 0; padding: 12px 14px; background: var(--raised); border: 1px solid var(--rule); font: 400 13px/1.6 var(--mono); overflow-x: auto; }
+  details.block > summary { cursor: pointer; font: 600 24px/1.05 var(--disp); list-style: none; display: flex; gap: 12px; align-items: baseline; }
   details.block > summary::-webkit-details-marker { display: none; }
-  details.block > summary::before { content: "+"; color: var(--ink-2); width: 14px; }
+  details.block > summary::before { content: "+"; font: 400 17px/1 var(--mono); color: var(--ink-3); width: 14px; }
   details.block[open] > summary::before { content: "−"; }
   details.block[open] > summary { margin-bottom: 22px; }
 
   /* ---------- Dialogs ---------- */
   dialog {
     background: var(--raised); color: var(--ink);
-    border: 1px solid var(--rule-2);
+    border: 1px solid var(--rule-2); border-radius: 0;
     padding: 0; width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 48px);
   }
   dialog[open] { display: flex; }
   dialog form { display: flex; flex-direction: column; min-height: 0; width: 100%; }
-  dialog::backdrop { background: oklch(0.16 0.03 166 / 0.72); }
-  .dlg-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 24px 28px 0; }
-  .dlg-head h2 { font: 700 34px/0.95 var(--xcond); }
-  .dlg-body { padding: 10px 28px 26px; overflow-y: auto; min-height: 0; }
-  .dlg-body > p { font-size: 15px; line-height: 1.45; color: var(--ink-2); max-width: 54ch; }
-  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 18px 28px; margin-top: 22px; }
+  dialog::backdrop { background: rgb(5 6 8 / 0.78); }
+  html[data-theme="light"] dialog::backdrop { background: rgb(5 6 8 / 0.4); }
+  .dlg-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 26px 28px 0; }
+  .dlg-head h2 { font: 600 30px/1 var(--disp); }
+  .dlg-body { padding: 12px 28px 26px; overflow-y: auto; min-height: 0; }
+  .dlg-body > p { font-size: 15px; line-height: 1.5; color: var(--ink-2); max-width: 54ch; }
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 20px 28px; margin-top: 22px; }
   .fields .wide { grid-column: 1 / -1; }
-  .fields h3 { grid-column: 1 / -1; font: 700 18px/1 var(--cond); padding-top: 12px; border-top: 1px solid var(--rule); margin-top: 6px; }
-  .field label { display: block; font-size: 14px; color: var(--ink-2); margin-bottom: 2px; }
-  .field small { display: block; font-size: 13px; color: var(--ink-3); margin-top: 5px; line-height: 1.35; }
+  .fields h3 { grid-column: 1 / -1; font: 600 19px/1 var(--disp); padding-top: 18px; border-top: 1px solid var(--rule); margin-top: 6px; }
+  .field label { display: block; font: 400 12px/1.3 var(--mono); color: var(--ink-2); margin-bottom: 3px; }
+  .field small { display: block; font-size: 12.5px; color: var(--ink-3); margin-top: 6px; line-height: 1.4; }
   .field input, .field select {
-    width: 100%; font: 400 16px/1.3 var(--text); color: var(--ink);
+    width: 100%; font: 400 14px/1.3 var(--mono); color: var(--ink);
     background: transparent; border: 0; border-bottom: 1px solid var(--rule-2); border-radius: 0;
-    padding: 7px 0 6px; appearance: none; -webkit-appearance: none;
+    padding: 8px 0 7px; appearance: none; -webkit-appearance: none;
   }
-  .field select { background: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%) right 9px center / 6px 6px no-repeat, linear-gradient(-45deg, transparent 50%, var(--ink-2) 50%) right 3px center / 6px 6px no-repeat; padding-right: 22px; }
+  .field select { background: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%) right 9px center / 6px 6px no-repeat, linear-gradient(-45deg, transparent 50%, var(--ink-2) 50%) right 3px center / 6px 6px no-repeat; padding-right: 24px; cursor: pointer; }
   .field select option { background: var(--raised); color: var(--ink); }
   .field input::placeholder { color: var(--ink-3); }
-  .field input:focus, .field select:focus { outline: none; border-bottom: 2px solid var(--ink); padding-bottom: 5px; }
+  .field input:focus, .field select:focus { outline: none; border-bottom-color: var(--level); box-shadow: 0 1px 0 var(--level); }
   .field input[readonly] { color: var(--ink-2); border-bottom-style: dashed; }
   .field .pair { display: grid; grid-template-columns: 1.6fr 1fr; gap: 14px; }
   .dlg-foot { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; align-items: center; padding: 18px 28px 24px; border-top: 1px solid var(--rule); }
@@ -615,22 +652,26 @@
 
   /* ---------- Small screens ---------- */
   @media (max-width: 900px) {
-    .views { order: 3; width: 100%; margin: 0 -12px; overflow-x: auto; }
-    .views a[aria-current="page"]::after { bottom: -1px; }
+    .top { padding-top: 12px; row-gap: 6px; }
+    .views { order: 3; width: calc(100% + 24px); margin: 0 -12px; overflow-x: auto; }
+    .views a { padding: 13px 12px 14px; }
     .top-side { margin-left: auto; }
     .trio, .figures { grid-template-columns: 1fr; }
     .fact, .fact + .fact, .figure, .figure + .figure, button.figure + button.figure { padding-left: 0; padding-right: 0; border-left: 0; }
-    .fact + .fact, .figure + .figure { border-top: 1px solid var(--rule); }
+    .fact + .fact { border-top: 1px solid var(--rule); padding-top: 22px; margin-top: 26px; }
+    .figure + .figure { border-top: 1px solid var(--rule); }
     .figures.keep { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--gap); }
+    .figures.keep .figure:nth-child(2) { border-top: 0; }
+    button.figure + button.figure[aria-pressed="true"]::before { left: 0; }
     .cols-2 { grid-template-columns: 1fr; }
-    .limit { grid-template-columns: 1fr; row-gap: 16px; }
+    .limit { grid-template-columns: 1fr; row-gap: 18px; }
     .limit.is-none { grid-template-columns: 1fr; }
     .mix-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .acct-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 8px; }
-    .acct-row > .acct-plan, .acct-row > .acct-cost { grid-column: 1; padding-left: 22px; font-size: 15px; }
+    .acct-row > .acct-plan, .acct-row > .acct-cost { grid-column: 1; padding-left: 22px; }
     .acct-row > .acct-state { grid-column: 1; padding-left: 22px; }
     .acct-row > .acct-actions { grid-column: 2; grid-row: 1; }
-    .acct-more { grid-template-columns: 1fr; }
+    .acct-more { grid-template-columns: 1fr; margin-left: 0; }
     .records { grid-template-columns: 1fr; }
   }
   @media (max-width: 760px) {
@@ -638,86 +679,100 @@
     .col-heads { display: none; }
     .lrow { grid-template-columns: 1fr; row-gap: 8px; }
     .lname:empty { display: none; }
-    .win-label { display: block; font-size: 14px; color: var(--ink-2); margin-bottom: 6px; grid-column: 1 / -1; }
+    .win-label { display: block; font: 400 12px/1.3 var(--mono); color: var(--ink-3); margin-bottom: 8px; grid-column: 1 / -1; }
     .cell-none { display: none; }
-    .alert-line { grid-template-columns: 1fr; row-gap: 2px; }
-    .rec { grid-template-columns: 1fr; row-gap: 12px; padding: 20px 0 18px; }
-    .rec-v { text-align: left; font-size: 42px; }
+    .alert-line { grid-template-columns: 1fr; row-gap: 4px; }
+    .rec { grid-template-columns: 1fr; row-gap: 12px; padding: 22px 0 20px; }
+    .rec-v { text-align: left; font-size: 40px; }
     .acct-says { padding-left: 22px; }
-    .resets li { grid-template-columns: 136px minmax(0, 1fr) 42px; column-gap: 12px; }
+    .resets li { grid-template-columns: 128px minmax(0, 1fr) 40px; column-gap: 12px; }
     .fields { grid-template-columns: 1fr; }
     .stamp { display: none; }
+    .acct-more { padding: 16px 16px 18px; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .first .scale { animation: none; }
+    .first .scale.burn { animation: none; }
     .job.is-running::before { animation: none; }
   }
 
-  /* ---------- Loader ---------- */
-  /* The loading screen. drawdown keeps count while it reads, in chalk, struck in fives.
-     It sits on the dashboard's own layout, the headline where the verdict will
-     be and the tally where the board will be, so the wipe changes the page
-     in place. --ld-top is the height of the dashboard's top bar. */
+  /* ---------- Loader ----------
+     A sounding. The pane is the water: the mark sits where the top bar's mark sits, the line says
+     what drawdown is doing, and the accounts are listed beside a staff. When the reading is in,
+     each account ticks from quiet to ink, the level marker settles at the tightest limit, and
+     the pane drains away under its own surface to the page beneath. */
+  /* The pane is black in both themes: the light page is what the water drains away from. */
   #loader {
-    --ld-top: 66px;
-    --ld-ease: cubic-bezier(0.62, 0, 0.18, 1);
+    --ld-ease: cubic-bezier(0.55, 0, 0.35, 1);
+    --ground: #050608; --rule: #1b1f28; --rule-2: #303746;
+    --ink: #f3f2ed; --ink-2: #b8bbc3; --ink-3: #838a99;
+    --level: #3b93ff; --warn: #ffb020; --crit: #ff5d5d; --tint: 0.17;
+    color-scheme: dark; -webkit-font-smoothing: antialiased;
     position: fixed; inset: 0; z-index: 40; overflow: hidden;
     color: var(--ink);
   }
   #loader[hidden] { display: none; }
-  #loader .ld-pane, #loader .ld-stay { position: absolute; inset: 0; }
-  #loader .ld-pane { overflow: hidden; background: var(--ground); }
-  /* The straightedge: the leading edge of the wipe. */
-  #loader .ld-pane::before { content: ""; position: absolute; inset: 0 auto 0 0; z-index: 1; width: 2px; background: var(--ink); opacity: 0; }
-  #loader .ld-in {
-    position: relative; max-width: 1320px; margin: 0 auto;
-    padding: calc(var(--ld-top) + clamp(28px, 3.6vw, 52px)) var(--pad, clamp(20px, 4.5vw, 64px)) 0;
+  #loader .ld-pane { position: absolute; inset: 0; overflow: hidden; background: var(--ground); }
+  /* The surface: a level hairline riding the pane's top edge while it drains. */
+  #loader .ld-surface { position: absolute; left: 0; right: 0; top: 0; height: 1px; background: var(--level); opacity: 0; z-index: 2; }
+  #loader .ld-bar { display: flex; align-items: center; min-height: 60px; padding: 0 var(--pad); border-bottom: 1px solid var(--rule); }
+  #loader .ld-in { max-width: 1320px; margin: 0 auto; padding: clamp(36px, 4.2vw, 64px) var(--pad) 48px; }
+  #loader .ld-head { font: 700 clamp(38px, 4.3vw, 60px)/1 var(--disp); }
+  #loader .ld-sub { margin-top: 18px; font-size: clamp(16px, 1.3vw, 18px); line-height: 1.5; color: var(--ink-2); max-width: 66ch; }
+  #loader .ld-body {
+    display: grid; grid-template-columns: 52px minmax(0, 560px); column-gap: 28px;
+    margin-top: clamp(34px, 3.8vw, 56px); padding-top: 28px; border-top: 1px solid var(--rule-2);
   }
-  #loader .ld-head { margin: 0; font: 700 clamp(44px, 5vw, 72px)/0.92 var(--xcond); letter-spacing: -0.005em; text-wrap: balance; }
-  #loader .ld-who {
-    display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 22px;
-    margin: 16px 0 0;
-    font-size: clamp(17px, 1.35vw, 19px); line-height: 1.45; color: var(--ink-2);
-  }
-  #loader .ld-who:empty { display: none; }
-  #loader .ld-who dt { color: var(--ink); font-weight: 600; }
-  #loader .ld-who dd { margin: 0; text-wrap: pretty; }
-  #loader .ld-tally {
-    display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 28px 3%;
-    margin-top: clamp(28px, 3.6vw, 52px); padding-top: clamp(24px, 2.6vw, 36px);
-    border-top: 1px solid var(--rule-2);
-  }
-  #loader .ld-defs { position: absolute; width: 0; height: 0; }
-  #loader .ld-tally svg { display: block; width: 100%; height: auto; overflow: visible; fill: none; stroke: currentColor; }
-  /* A hand, not a wipe: the chalk lands at speed and eases off as it lifts. The strike is quicker. */
-  #loader .ld-tally path { animation: ld-scribe 230ms cubic-bezier(0.3, 0.55, 0.45, 1) both; }
-  #loader .ld-tally path.ld-strike { animation-duration: 190ms; }
-  #loader .ld-tally path.ld-set { animation: none; }
-  @keyframes ld-scribe { from { stroke-dashoffset: var(--ld-from); } to { stroke-dashoffset: 0; } }
+  #loader .ld-staff { position: relative; min-height: 220px; height: 100%; }
+  #loader .ld-staff svg { position: absolute; top: 0; right: 0; width: 24px; height: 100%; overflow: visible; }
+  #loader .ld-staff line { stroke: var(--ink-3); stroke-width: 1; shape-rendering: crispEdges; }
+  #loader .ld-staff line.min { stroke: var(--rule-2); }
+  #loader .ld-staff span { position: absolute; right: 30px; transform: translateY(-50%); font: 400 11px/1 var(--mono); color: var(--ink-3); }
+  /* The level: the water-level symbol on the staff, the reserve tinted beneath it. */
+  #loader .ld-level { position: absolute; right: 0; width: 24px; top: calc(100% - var(--lv, 100) * 1%); bottom: 0; color: var(--level); }
+  #loader .ld-level::before { content: ""; position: absolute; inset: 0; background: currentColor; opacity: var(--tint); }
+  #loader .ld-level::after { content: ""; position: absolute; left: -10px; right: -6px; top: 0; height: 1px; background: currentColor; }
+  #loader .ld-level b { position: absolute; left: 6px; top: -11px; width: 12px; height: 10px; background: currentColor; clip-path: polygon(0 0, 100% 0, 50% 100%); }
+  #loader .ld-level.is-warn { color: var(--warn); }
+  #loader .ld-level.is-crit { color: var(--crit); }
+  #loader .ld-list { list-style: none; margin: -4px 0 0; padding: 0; font: 400 13px/1.5 var(--mono); }
+  #loader .ld-list li { display: grid; grid-template-columns: 13ch minmax(0, 1fr) 6ch; column-gap: 16px; padding: 4px 0 5px; border-bottom: 1px solid var(--rule); color: var(--ink-3); }
+  #loader .ld-list li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #loader .ld-list li b { font-weight: 500; text-align: right; }
+  #loader .ld-list li.is-read { color: var(--ink-2); }
+  #loader .ld-list li.is-read span + span { color: var(--ink); }
+  #loader .ld-list li b.is-warn { color: var(--warn); }
+  #loader .ld-list li b.is-crit { color: var(--crit); }
 
-  /* Exit: the pane slides off to the right while its contents hold still,
-     so a straightedge crosses the page and the dashboard is under its wake. */
+  /* Settle: the level falls from the datum to the reading while the accounts tick in order. */
+  #loader.is-settling .ld-level { transition: top 520ms cubic-bezier(0.3, 0.6, 0.2, 1), color 200ms linear 320ms; }
+  #loader.is-settling .ld-list li { transition: color 160ms linear; transition-delay: calc(var(--i, 0) * var(--step, 30ms)); }
+  /* Exit: the pane's surface drops from top to bottom; the page is what lies under it. */
   #loader.is-out { pointer-events: none; }
-  #loader.is-out .ld-pane { animation: ld-pane 640ms var(--ld-ease) both; }
-  #loader.is-out .ld-stay { animation: ld-stay 640ms var(--ld-ease) both; }
-  #loader.is-out .ld-pane::before { opacity: 1; }
-  @keyframes ld-pane { to { transform: translateX(104%); } }
-  @keyframes ld-stay { to { transform: translateX(-104%); } }
+  #loader.is-out .ld-pane { animation: ld-drain 380ms var(--ld-ease) both; }
+  #loader.is-out .ld-surface { opacity: 1; animation: ld-surface 380ms var(--ld-ease) both; }
+  @keyframes ld-drain { from { clip-path: inset(0 0 0 0); } to { clip-path: inset(100% 0 0 0); } }
+  @keyframes ld-surface { from { transform: translateY(0); } to { transform: translateY(calc(100vh - 1px)); } }
   @keyframes ld-fade { to { opacity: 0; } }
 
-  @media (max-width: 900px) { #loader { --ld-top: 109px; } }
-  @media (max-width: 760px) { #loader .ld-tally { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 22px 6%; } }
+  @media (max-width: 900px) { #loader .ld-bar { min-height: 0; padding-top: 12px; padding-bottom: 12px; } }
+  @media (max-width: 760px) {
+    #loader .ld-body { grid-template-columns: 44px minmax(0, 1fr); column-gap: 16px; }
+    #loader .ld-list li { grid-template-columns: minmax(0, 11ch) minmax(0, 1fr) 5ch; column-gap: 10px; font-size: 12.5px; }
+  }
   @media (prefers-reduced-motion: reduce) {
-    #loader .ld-tally path { animation: none; }
+    #loader.is-settling .ld-level, #loader.is-settling .ld-list li { transition: none; }
     #loader.is-out .ld-pane { animation: ld-fade 160ms linear both; }
-    #loader.is-out .ld-stay { animation: none; }
-    #loader.is-out .ld-pane::before { opacity: 0; }
+    #loader.is-out .ld-surface { opacity: 0; animation: none; }
   }
 </style>
 </head>
 <body>
 <!-- Provider marks, used only to identify accounts. Each is a trademark of its owner. -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <!-- The water-level symbol: drawdown's mark. On a 24 px grid; the lines snap to whole pixels. -->
+  <symbol id="dd-mark" viewBox="0 0 24 24"><path class="tri" d="M6 2h12l-6 10z"/><path class="lines" d="M2 12h20v2H2zM6 16h12v2H6zM9 20h6v2H9z" shape-rendering="crispEdges"/></symbol>
+  <!-- Drawn down: fine 45 degree hairlines, as a section is hatched on a drawing. In screen pixels, so it never stretches. -->
+  <pattern id="dd-hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="2.5" y1="0" x2="2.5" y2="5"/></pattern>
   <symbol id="logo-claude" viewBox="0 0 24 24"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></symbol>
   <symbol id="logo-codex" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/></symbol>
   <symbol id="logo-agy" viewBox="0 0 24 24"><path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></symbol>
@@ -726,7 +781,7 @@
 
 <header class="top">
   <a class="mark" href="#overview" aria-label="drawdown, overview">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true"><path d="M5 3v18M9.7 3v18M14.3 3v18M19 3v18"/><path d="M1.5 17.5 22.5 6.5"/></svg>
+    <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#dd-mark"/></svg>
     drawdown
   </a>
   <nav class="views" aria-label="Views">
@@ -754,26 +809,19 @@
   <span><a href="/api/report" target="_blank" rel="noopener">Raw report (JSON)</a></span>
 </footer>
 
-<div id="loader" role="status" aria-live="polite" hidden>
-  <div class="ld-pane"><div class="ld-stay"><div class="ld-in">
-    <p class="ld-head"></p>
-    <dl class="ld-who"></dl>
-    <div class="ld-tally" aria-hidden="true"></div>
-  </div></div></div>
-  <!-- Chalk, kept neat. Each gate gets its own seeded copy of this filter, applied once to its group of strokes.
-       One fine noise does both jobs: it nudges the edge by about a pixel (the tooth), and it thins the chalk
-       wherever a stroke carries less than full alpha (the lighter passes near the lift). Full pressure stays solid. -->
-  <svg class="ld-defs" aria-hidden="true" focusable="false">
-    <filter id="ld-chalk" filterUnits="userSpaceOnUse" x="-2" y="-2" width="28" height="24" color-interpolation-filters="sRGB">
-      <feTurbulence type="fractalNoise" baseFrequency="3.5 2.2" numOctaves="2" result="tooth"/>
-      <feDisplacementMap in="SourceGraphic" in2="tooth" scale="0.5" xChannelSelector="R" yChannelSelector="G" result="stroke"/>
-      <feColorMatrix in="tooth" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 1 0 0" result="grain"/>
-      <feComposite in="stroke" in2="grain" operator="arithmetic" k2="1" k3="1" k4="-0.92"/>
-      <feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 2.5 0" result="cover"/>
-      <feFlood flood-color="currentColor"/>
-      <feComposite in2="cover" operator="in"/>
-    </filter>
-  </svg>
+<div id="loader" role="status" hidden>
+  <div class="ld-pane">
+    <div class="ld-bar"><span class="mark"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#dd-mark"/></svg>drawdown</span></div>
+    <div class="ld-in">
+      <p class="ld-head"></p>
+      <p class="ld-sub">Checking live limits and scanning session logs.<span class="ld-time" aria-hidden="true"></span></p>
+      <div class="ld-body" aria-hidden="true">
+        <div class="ld-staff"></div>
+        <ol class="ld-list"></ol>
+      </div>
+    </div>
+  </div>
+  <div class="ld-surface"></div>
 </div>
 
 <div id="tip" role="tooltip"></div>
@@ -1164,15 +1212,6 @@ function stateOf(snap) {
 function canSignIn(snap) { return snap.account.provider === 'claude' || snap.account.provider === 'codex'; }
 
 /* ------------------------------------------------------------ components */
-// 51 graduations, 2% apart, every fifth one tall. Lit marks are what is left.
-function scale(remaining, o = {}) {
-  const r = Math.max(0, Math.min(100, remaining));
-  const lit = r <= 0.5 ? 0 : Math.max(1, Math.round(r / 2) + 1);
-  let s = '';
-  for (let i = 0; i <= 50; i++) s += `<i class="${i % 5 === 0 ? 'maj' : ''}${i < lit ? ' on' : ''}"></i>`;
-  const mark = o.pace != null ? `<b class="pace" style="--pace:${(o.pace * 100).toFixed(1)}%"></b>` : '';
-  return `<div class="scale" style="--r:${o.row || 0}" role="img" aria-label="${esc(o.label || `${pct(r)} percent left`)}">${s}${mark}</div>`;
-}
 function tickTime(t, len) {
   const d = new Date(t);
   return len <= 864e5 ? clockTime(d) : `${d.toLocaleDateString([], { weekday: 'short' })} ${clockTime(d)}`;
@@ -1202,20 +1241,32 @@ function burnAt(d, t) {
   let v = first[1]; for (const pt of d.pts) { if (pt[0] <= t) v = pt[1]; else break; }
   return { when, note: v <= 0.5 ? 'Used up' : `${pct(v)}% left` };
 }
+// The stage record. Behind the trace, what has been drawn down, hatched from the datum to the
+// trace up to now: a screen-pixel pattern under a clip in the chart's own proportions, so the
+// hatching never stretches with the chart. Under the trace, the reserve as a flat tint.
+let CLIPS = 0;
+const STAFF = `<span class="staff" aria-hidden="true">${[100, 75, 50, 25, 0].map(v => `<i class="${v % 50 === 0 ? 'maj' : ''}" style="--f:${(100 - v) / 100}"></i>`).join('')}</span>`;
 function burn(x, o = {}) {
   const d = burnData(x); BURNS.set(x.key, d);
   const label = esc(o.label || `${pct(d.rem)} percent left`);
-  const open = `<div class="scale burn${d.idle ? ' idle' : ''}" data-burn="${esc(x.key)}" style="--r:${o.row || 0}" role="img" aria-label="${label}"><svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">`;
-  const n = v => v.toFixed(1);
+  const open = `<div class="scale burn${d.idle ? ' idle' : ''}" data-burn="${esc(x.key)}" style="--r:${o.row || 0}" role="img" aria-label="${label}">${o.staff ? STAFF : ''}`;
+  const n = v => v.toFixed(1), u = v => (Math.round(v * 1e4) / 1e4).toString();
+  const id = `dd-clip-${++CLIPS}`;
+  const hatch = poly => `<svg class="hatch" aria-hidden="true"><clipPath id="${id}" clipPathUnits="objectBoundingBox"><path d="${poly}"/></clipPath><rect width="100%" height="100%" clip-path="url(#${id})"/></svg>`;
+  const svg = `<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">`;
   if (d.idle) {
-    const y = n(100 - d.rem);
-    return `${open}<path class="fill" d="M0,${y}H1000V100H0Z"/><path class="est" d="M0,${y}H1000"/></svg></div>`;
+    const y = 100 - d.rem;
+    return `${open}${d.rem < 99.5 ? hatch(`M0,0H1V${u(y / 100)}H0Z`) : ''}${svg}<path class="fill" d="M0,${n(y)}H1000V100H0Z"/><path class="est" d="M0,${n(y)}H1000"/></svg></div>`;
   }
   const X = t => (t - d.start) / d.len * 1000, Y = v => 100 - v;
   const first = d.pts[0], x0 = X(first[0]), xn = X(d.now);
   const est = x0 > 0.5 ? `M0,0L${n(x0)},${n(Y(first[1]))}` : '';
-  let steps = '';
-  for (const [t, v] of d.pts.slice(1)) steps += `H${n(X(t))}V${n(Y(v))}`;
+  let steps = '', drawn = est ? `M0,0L${u(x0 / 1000)},${u(Y(first[1]) / 100)}` : `M${u(x0 / 1000)},0V${u(Y(first[1]) / 100)}`;
+  for (const [t, v] of d.pts.slice(1)) {
+    steps += `H${n(X(t))}V${n(Y(v))}`;
+    drawn += `H${u(X(t) / 1000)}V${u(Y(v) / 100)}`;
+  }
+  drawn += 'V0Z';
   const from = `${n(x0)},${n(Y(first[1]))}`;
   const rec = `M${from}${steps}`;
   const fill = `${est ? `M0,0L${from}` : `M${from}`}${steps}L${n(xn)},100L${est ? 0 : n(x0)},100Z`;
@@ -1226,7 +1277,44 @@ function burn(x, o = {}) {
       ? `M${n(xn)},${n(Y(d.rem))}L1000,${n(Y(end))}`
       : `M${n(xn)},${n(Y(d.rem))}L${n(Math.min(1000, X(d.now + d.rem / d.rate)))},100`;
   }
-  return `${open}<path class="even" d="M0,0L1000,100"/><path class="fill" d="${fill}"/>${est ? `<path class="est" d="${est}"/>` : ''}<path class="rec" d="${rec}"/>${proj ? `<path class="proj" d="${proj}"/>` : ''}</svg><b class="nowdot" style="left:${n(xn / 10)}%;bottom:${n(d.rem)}%"></b></div>`;
+  return `${open}${hatch(drawn)}${svg}${o.even ? '<path class="even" d="M0,0L1000,100"/>' : ''}<path class="fill" d="${fill}"/>${est ? `<path class="est" d="${est}"/>` : ''}<path class="rec" d="${rec}"/>${proj ? `<path class="proj" d="${proj}"/>` : ''}</svg><b class="now" style="left:${n(xn / 10)}%;bottom:${n(d.rem)}%"></b></div>`;
+}
+// Labels along an axis never touch. On a record's time axis "Now" gives way to the start and the
+// reset (the triangle already marks now); on the month ruler, today's label wins over the others.
+function fitTicks() {
+  // Renewal flags, measured: one whose words would run off the ruler's right end hangs to the left
+  // of its line, and each takes the lowest lane where its words clear the other words and no
+  // flag's line runs through them.
+  for (const box of $$('.flags')) {
+    const edge = box.getBoundingClientRect().right, placed = [];
+    for (const f of box.children) {
+      f.classList.toggle('flip', f.dataset.flip === '1');
+      if (!f.classList.contains('flip') && f.getBoundingClientRect().right > edge + 1) f.classList.add('flip');
+    }
+    for (const f of box.children) {
+      const r = f.getBoundingClientRect(), x = f.classList.contains('flip') ? r.right : r.left;
+      const hits = (lane, g) => g.lane === lane ? r.left < g.r.right + 12 && r.right > g.r.left - 12
+        : g.lane > lane ? g.x > r.left - 6 && g.x < r.right + 6
+        : x > g.r.left - 6 && x < g.r.right + 6;
+      let lane = 0;
+      while (placed.some(g => hits(lane, g))) lane++;
+      placed.push({ r, x, lane });
+      f.style.setProperty('--lift', `${lane * 48}px`);
+    }
+    const top = Math.max(0, ...placed.map(g => g.lane));
+    box.style.setProperty('--flags', `${56 + top * 48}px`);
+  }
+  for (const row of $$('.ticks.days')) {
+    const spans = [...row.children], month = !!row.closest('.month');
+    spans.forEach(sp => { sp.style.visibility = ''; });
+    const rank = sp => sp.classList.contains('now') ? (month ? 0 : 3) : sp === spans[0] ? 1 : sp.classList.contains('end') ? 2 : 4;
+    const kept = [];
+    for (const sp of spans.slice().sort((a, b) => rank(a) - rank(b))) {
+      const b = sp.getBoundingClientRect();
+      if (kept.some(k => b.left < k.right + 12 && b.right > k.left - 12)) sp.style.visibility = 'hidden';
+      else kept.push(b);
+    }
+  }
 }
 // Start, now and reset along the bottom of a burndown.
 function burnAxis(x) {
@@ -1386,7 +1474,7 @@ function boardHtml(r) {
   return `<section class="sec" aria-labelledby="sec-limits">
     <header class="sec-head">
       <h2 id="sec-limits">Limits</h2>
-      <p>Each chart is one limit's window, from its start to its reset. The line is what was left, the dot is now, and the dots ahead carry your pace forward.</p>
+      <p>Each chart is one limit's window, from its start to its reset. The line is what was left, the triangle is now, and the dots ahead carry your pace forward.</p>
       <a class="more" href="#limits">Pace and history</a>
     </header>
     <div class="board">${groups}${recentAlerts(r)}</div>
@@ -1551,7 +1639,7 @@ function viewLimits(r) {
         return `<div class="limit is-${x.status}" id="limit-${esc(x.key)}">
           <a class="who" href="#accounts/${encodeURIComponent(snap.account.id)}"><span class="who-name">${esc(snap.account.label)}</span><span class="who-meta">${esc(title)}</span></a>
           <div class="limit-scale is-${x.status}">
-            ${burn(x, { pace: x.p ? x.p.left : null, row, label: `${limitName(x)}: ${pct(x.b.remaining_percent, 1)} percent left` })}
+            ${burn(x, { pace: x.p ? x.p.left : null, row, staff: true, even: true, label: `${limitName(x)}: ${pct(x.b.remaining_percent, 1)} percent left` })}
             ${burnAxis(x)}
           </div>
           <div class="limit-fig">
@@ -1576,8 +1664,9 @@ function viewLimits(r) {
       <div><h1>Limits</h1><p>${lead}</p></div>
       <div class="legend" aria-hidden="true">
         <span><svg class="key" viewBox="0 0 26 8"><path class="rec" d="M1,4H25"/></svg> what was left</span>
+        <span><svg class="hatch-key"><rect width="100%" height="100%"/></svg> drawn down</span>
         <span><svg class="key" viewBox="0 0 26 8"><path class="est" d="M1,4H25"/></svg> estimated, before drawdown was recording</span>
-        <span><i class="keydot"></i> now</span>
+        <span><i class="now-key"></i> now</span>
         <span><svg class="key" viewBox="0 0 26 8"><path class="proj" d="M1,4H25"/></svg> your pace carried forward</span>
         <span><svg class="key" viewBox="0 0 26 8"><path class="even" d="M1,4H25"/></svg> an even pace</span>
       </div>
@@ -1727,8 +1816,11 @@ function monthRuler(r) {
   const p = r.totals.projection, dim = p.days_in_month || 30, today = p.day_of_month || 1;
   const dues = (p.upcoming_renewals || []).map(x => ({ ...x, day: Math.min(x.renewal_day, dim) })).sort((a, b) => a.day - b.day);
   const dueDays = new Set(dues.map(d => d.day));
+  // One graduation a day on the axis, the fifths longer; the days gone by darker. Today is the
+  // water-level mark resting on the axis.
   let s = '';
-  for (let d = 1; d <= dim; d++) s += `<i class="${d === 1 || d % 5 === 0 ? 'maj' : ''}${d <= today ? ' on' : ''}${d === today ? ' now' : ''}${dueDays.has(d) ? ' due maj' : ''}"></i>`;
+  for (let d = 1; d <= dim; d++) s += `<i class="${d === 1 || d % 5 === 0 ? 'maj' : ''}${d <= today ? ' on' : ''}${d === today ? ' now' : ''}${dueDays.has(d) ? ' due' : ''}"></i>`;
+  s += `<b class="lvl" style="left:calc(${((today - 1) / (dim - 1) * 100).toFixed(2)}% + ${(0.5 - (today - 1) / (dim - 1)).toFixed(3)}px)"></b>`;
   // Flags: stack when two renewal days sit close together.
   const lanes = [];
   const flags = dues.map(x => {
@@ -1737,7 +1829,7 @@ function monthRuler(r) {
     while (lanes[lane] != null && start - lanes[lane] < 16) lane++;
     lanes[lane] = start;
     const past = x.day < today;
-    return `<div class="flag${past ? ' is-past' : ''}${flip ? ' flip' : ''}" style="left:${pos.toFixed(2)}%;--lift:${lane * 48}px">
+    return `<div class="flag${past ? ' is-past' : ''}${flip ? ' flip' : ''}" data-flip="${flip ? 1 : 0}" style="left:${pos.toFixed(2)}%;--lift:${lane * 48}px">
       <strong>${usd(x.amount_usd)}</strong>${esc(x.label)}, the ${ordinal(x.renewal_day)}</div>`;
   }).join('');
   const marks = [...new Set([1, 5, 10, 15, 20, 25, dim, today])].filter(d => d === today || Math.abs(d - today) > 1).map(d => `<span class="${d === today ? 'now' : ''}${d === dim ? ' end' : ''}" style="left:${((d - 1) / (dim - 1) * 100).toFixed(2)}%">${d === today ? 'today, the ' + ordinal(d) : d}</span>`).join('');
@@ -1901,7 +1993,7 @@ function viewBudget(r) {
     </div>
     ${spendBlock}
     <section class="block">
-      <div class="block-head"><h2>${esc(monthName)}, day ${p.day_of_month} of ${p.days_in_month}</h2><p>Each mark is a day. Flags show when a subscription renews.</p></div>
+      <div class="block-head"><h2>${esc(monthName)}, day ${p.day_of_month} of ${p.days_in_month}</h2><p>Each tick is a day. Flags show when a subscription renews.</p></div>
       ${monthRuler(r)}
     </section>
     <div class="cols-2">
@@ -2182,7 +2274,7 @@ function recordsBlock(r) {
     const now = recNow(e, R);
     return `<div class="rec">
         <span class="rec-v num" title="${esc(recExact(e))}">${recValue(e)}</span>
-        <div><h3>${esc(e.title || EVENT_TITLES[e.event] || e.event)}</h3><span class="rec-meta">${esc(when)}${provs ? ` · ${esc(provs)}` : ''}</span>${now ? `<span class="rec-now">${esc(now)}</span>` : ''}</div>
+        <div><h3>${esc(e.title || EVENT_TITLES[e.event] || e.event)}</h3><span class="rec-meta">${esc(when)}${provs ? `<span class="provs">${esc(provs)}</span>` : ''}</span>${now ? `<span class="rec-now">${esc(now)}</span>` : ''}</div>
       </div>`;
   }).join('');
   // Nothing set, for one reason: one line, not a list of the same sentence.
@@ -2356,7 +2448,7 @@ function drawMonths() {
 function monthTip(i) {
   const m = monthState?.months[i]; if (!m) return '';
   const rows = USAGE_ORDER.map(p => [p, (m.by_provider || []).find(b => b.id === p)]).filter(([, b]) => b && b.api_rate_usd > 0)
-    .map(([p, b]) => `<dt><i style="background:${p === 'codex' ? 'var(--ground)' : `var(--${p})`}"></i>${seriesName(p, true)}</dt><dd>${usd(b.api_rate_usd, 2)}</dd>`).join('');
+    .map(([p, b]) => `<dt><i style="background:var(--${p})"></i>${seriesName(p, true)}</dt><dd>${usd(b.api_rate_usd, 2)}</dd>`).join('');
   const charged = (m.by_provider || []).some(b => b.id === 'api' && b.api_rate_usd > 0.005);
   return `<h3>${esc(monthLabel(m.month, true))}</h3><dl><dt class="total">${charged ? 'Dollars' : 'At API rates'}</dt><dd class="total">${usd(m.api_rate_usd, 2)}</dd>${rows}<dt>Tokens</dt><dd>${tok(m.total_tokens)}</dd><dt>Turns</dt><dd>${Number(m.turns || 0).toLocaleString()}</dd></dl>`;
 }
@@ -2412,7 +2504,7 @@ function drawDaily() {
 function dailyTip(i) {
   const st = dailyState; if (!st) return '';
   const d = st.u.days[i];
-  const rows = st.series.slice().reverse().filter(s => s.get(d) > 0).map(s => `<dt><i class="s-${s.k}" style="background:${st.typeSplit ? 'currentColor' : s.k === 'codex' ? 'var(--ground)' : `var(--${s.k})`};${st.typeSplit ? `opacity:${({ output: 1, input: 0.68, cache_write: 0.42, cache_read: 0.22 })[s.k]}` : ''}"></i>${s.label}</dt><dd>${st.fmt(s.get(d))}</dd>`).join('');
+  const rows = st.series.slice().reverse().filter(s => s.get(d) > 0).map(s => `<dt><i class="s-${s.k}" style="background:${st.typeSplit ? 'currentColor' : `var(--${s.k})`};${st.typeSplit ? `opacity:${({ output: 1, input: 0.68, cache_write: 0.42, cache_read: 0.22 })[s.k]}` : ''}"></i>${s.label}</dt><dd>${st.fmt(s.get(d))}</dd>`).join('');
   // API accounts' dollars are what they were charged, so they are never called "at API rates".
   const charged = d.api.estimated_api_value_usd || 0;
   const dollars = d.all.estimated_api_value_usd || USAGE_ORDER.reduce((a, p) => a + d[p].estimated_api_value_usd, 0);
@@ -2683,10 +2775,12 @@ function render() {
     return;
   }
   const html = { overview: viewOverview, limits: viewLimits, budget: viewBudget, usage: viewUsage, accounts: viewAccounts }[S.view](r);
-  main.className = S.first && !r.loading ? 'first' : '';
+  // The records draw themselves in on a first view, unless the sounding is up: then its drain is the reveal.
+  main.className = S.first && !r.loading && document.getElementById('loader').hidden ? 'first' : '';
   main.innerHTML = html;
   if (S.view === 'limits') drawHistory();
   if (S.view === 'usage') { drawDaily(); drawMonths(); }
+  fitTicks();
   const stamp = $('#stamp');
   stamp.classList.toggle('is-bad', S.offline);
   stamp.textContent = S.offline ? 'Not connected' : r.loading ? 'Reading accounts…' : `Updated ${clockTime(new Date(r.generated_at))}`;
@@ -2710,101 +2804,79 @@ function route() {
 }
 
 /* ----------------------------------------------------------------- loader */
+// The first reading, as a sounding. While it runs: the accounts listed quiet beside a staff, the
+// level at the datum, and after a few seconds how long it has taken. When it is in: each account
+// ticks to ink with its lowest level, the marker settles at the tightest limit, and the pane
+// drains away. Under a second from the data to the page; with reduced motion, no movement at all.
 const Loader = (() => {
-  const SVG = 'http://www.w3.org/2000/svg';
-  const PROVIDERS = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', api: 'API', local: 'Local' };
-  // Each stroke is three passes of chalk over one line: [share of its length, alpha].
-  // Full pressure where it lands, less as it lifts; the filter turns less alpha into drier chalk.
-  const UPRIGHT = [[1, 0.86], [0.84, 0.57], [0.66, 1]];
-  const STRIKE = [[1, 0.84], [0.8, 0.38], [0.5, 0.6]];   // quicker, so drier
-  const BEAT = 1000;  // the count keeps time with the wait
-  const LEAD = 160;   // the first mark follows the words
-  const MIN = 700;    // never leave before the first mark has landed and rested
-  const EXIT = 640;   // matches ld-pane
-  const CAP = 120;    // stop adding marks at two minutes
+  const NAMES = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', api: 'API', local: 'Local' };
+  const SETTLE = 560;  // the level falls and the list ticks
+  const DRAIN = 380;   // matches ld-drain
   const el = document.getElementById('loader');
   const part = name => el.querySelector('.ld-' + name);
   const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let t0 = 0, count = 0, timer = 0, gate = null, leaving = null;
+  let t0 = 0, clock = 0, leaving = null;
 
-  function node(name, attrs, parent) {
-    const n = document.createElementNS(SVG, name);
-    for (const k in attrs) n.setAttribute(k, attrs[k]);
-    return parent.appendChild(n);
-  }
-  // Seeded, so mark number n is the same imperfect mark every time it is drawn. Returns -1..1.
-  function hand(seed) {
-    return () => {
-      seed = seed + 0x6D2B79F5 | 0;
-      let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
-      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-      return ((t ^ t >>> 14) >>> 0) / 2147483648 - 1;
-    };
-  }
-  // One gate sits on a 24 by 20 field, the logo's geometry: four strokes down, then the strike.
-  // A practised hand: about a degree of lean, a couple of percent of length, a hair of weight.
-  function mark(set) {
-    const i = count % 5, g = (count - i) / 5, r = hand(count * 977 + 13);
-    if (i === 0) {
-      gate = node('svg', { viewBox: '0 0 24 20' }, part('tally'));
-      const filter = gate.appendChild(el.querySelector('#ld-chalk').cloneNode(true));
-      filter.id = 'ld-chalk-' + g;
-      filter.querySelector('feTurbulence').setAttribute('seed', g + 1);
-      node('g', { filter: `url(#ld-chalk-${g})` }, gate);
+  // Graduations every 5, the quarters longer, figures at 0, 50 and 100; the level on top.
+  function staff() {
+    let lines = '', nums = '';
+    for (let v = 0; v <= 100; v += 5) {
+      const y = `${100 - v}%`, maj = v % 25 === 0;
+      lines += `<line class="${maj ? '' : 'min'}" x1="${maj ? 0 : 13}" x2="24" y1="${y}" y2="${y}"/>`;
+      if (v % 50 === 0) nums += `<span style="top:${100 - v}%">${v}</span>`;
     }
-    const x = 5 + 4.67 * i + 0.12 * r(), top = 0.3 + 0.2 * r();
-    const d = i < 4
-      ? `M${x} ${top}L${x + 0.3 * r()} ${19.7 + 0.2 * r()}`
-      : `M${0.6 + 0.2 * r()} ${16 + 0.25 * r()}L${23.4 + 0.2 * r()} ${4 + 0.25 * r()}`;
-    for (const [share, alpha] of i < 4 ? UPRIGHT : STRIKE) {
-      const pass = node('path', { d, pathLength: 1, 'stroke-width': 2 + 0.06 * r(), 'stroke-opacity': alpha, 'stroke-dasharray': share + ' 3' }, gate.lastChild);
-      pass.style.setProperty('--ld-from', share + 0.1);
-      pass.setAttribute('class', (i === 4 ? 'ld-strike' : '') + (set ? ' ld-set' : ''));
-    }
-    count++;
+    return `<svg><line x1="24" x2="24" y1="0" y2="100%"/>${lines}</svg>${nums}<div class="ld-level"><b></b></div>`;
   }
-
-  // Count by the clock, so a throttled tab catches up without replaying strokes.
-  function tick() {
-    const due = Math.min(CAP, Math.floor((performance.now() - t0 - LEAD) / BEAT) + 1);
-    const behind = due - count > 1;
-    while (count < due) mark(behind);
-    if (count >= CAP) return;
-    timer = setTimeout(tick, t0 + LEAD + count * BEAT - performance.now());
+  function elapsed() {
+    const s = Math.floor((performance.now() - t0) / 1000);
+    part('time').textContent = s >= 3 ? ` ${s} seconds so far.` : '';
   }
 
   function show(accounts = []) {
     if (!el.hidden) return;
-    const n = accounts.length;
-    part('head').textContent = n ? `Reading ${n} account${n === 1 ? '' : 's'}` : 'Reading your accounts';
-    const who = part('who');
-    who.replaceChildren();
-    for (const key of new Set([...Object.keys(PROVIDERS), ...accounts.map(a => a.provider)])) {
-      const labels = accounts.filter(a => a.provider === key).map(a => a.label);
-      if (!labels.length) continue;
-      who.appendChild(document.createElement('dt')).textContent = PROVIDERS[key] || key;
-      who.appendChild(document.createElement('dd')).textContent = labels.join(', ');
-    }
-    part('tally').replaceChildren();
-    count = 0; t0 = performance.now();
+    const n = accounts.length, order = Object.keys(NAMES);
+    part('head').textContent = n ? `Reading ${plural(n, 'account')}` : 'Reading your accounts';
+    const list = accounts.slice().sort((a, b) => (order.indexOf(a.provider) + 1 || 9) - (order.indexOf(b.provider) + 1 || 9));
+    part('list').innerHTML = list.map((a, i) => `<li data-id="${esc(a.id)}" style="--i:${i}"><span>${esc(NAMES[a.provider] || a.provider)}</span><span>${esc(a.label)}</span><b></b></li>`).join('');
+    part('staff').innerHTML = staff();
+    el.style.setProperty('--lv', 100);
+    el.style.setProperty('--step', `${Math.min(30, Math.round(360 / Math.max(1, n)))}ms`);
+    t0 = performance.now();
+    part('time').textContent = '';
+    clock = setInterval(elapsed, 1000);
     el.hidden = false;
-    if (still()) for (let i = 0; i < 5; i++) mark(true);   // one struck gate, and no counting
-    else timer = setTimeout(tick, LEAD);
   }
 
-  function done() {
+  function done(r) {
     if (el.hidden) return Promise.resolve();
     return leaving ||= new Promise(resolve => {
+      clearInterval(clock);
+      const limits = r ? allLimits(r) : [];
+      const tone = st => st === 'spent' || st === 'crit' ? 'is-crit' : st === 'warn' ? 'is-warn' : '';
+      if (r) {
+        for (const li of part('list').children) {
+          const mine = limits.filter(x => x.snap.account.id === li.dataset.id).sort((a, b) => a.b.remaining_percent - b.b.remaining_percent);
+          if (mine.length) { const b = li.lastElementChild; b.textContent = `${pct(mine[0].b.remaining_percent)}%`; b.className = tone(mine[0].status); }
+        }
+      }
+      const worst = limits.slice().sort((a, b) => a.b.remaining_percent - b.b.remaining_percent)[0];
+      el.classList.add('is-settling');
+      void el.offsetWidth;   // start the fall from the datum
+      if (r) for (const li of part('list').children) li.classList.add('is-read');
+      if (worst) {
+        el.style.setProperty('--lv', Math.max(0, Math.min(100, worst.b.remaining_percent)).toFixed(1));
+        const t = tone(worst.status); if (t) part('level').classList.add(t);
+      }
+      const quiet = still();
       setTimeout(() => {
-        clearTimeout(timer);
         el.classList.add('is-out');
         setTimeout(() => {
           el.hidden = true;
-          el.classList.remove('is-out');
+          el.classList.remove('is-out', 'is-settling');
           leaving = null;
           resolve();
-        }, still() ? 160 : EXIT);
-      }, Math.max(0, MIN - (performance.now() - t0)));
+        }, quiet ? 160 : DRAIN);
+      }, quiet ? 240 : SETTLE);
     });
   }
 
@@ -2827,15 +2899,15 @@ async function loadData() {
   } catch (e) {
     S.offline = true;
   }
-  // The first scan can take a while: count the wait in chalk, then hand over in one sweep.
+  // The first scan can take a while: show the sounding, then let the page through.
   const waiting = !S.offline && !!S.report?.loading && S.first;
   if (waiting && !loaderUp) {
     loaderUp = true;
     const cfg = await getJson('/api/config').catch(() => null);
-    Loader.show((cfg?.accounts || []).filter(a => a.enabled !== false).map(a => ({ label: a.label, provider: a.provider })));
+    Loader.show((cfg?.accounts || []).filter(a => a.enabled !== false).map(a => ({ id: a.id, label: a.label, provider: a.provider })));
   }
   render();
-  if (loaderUp && !waiting) { loaderUp = false; Loader.done(); }
+  if (loaderUp && !waiting) { loaderUp = false; Loader.done(S.offline ? null : S.report); }
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(loadData, S.report?.loading ? 1500 : 60000);
 }
@@ -3038,7 +3110,7 @@ document.addEventListener('keydown', e => {
 document.addEventListener('focusout', e => { if (e.target.id === 'daily-chart') hotDay(null); if (e.target.id === 'month-chart') hotMonth(null); });
 addEventListener('hashchange', route);
 let resizeTimer = null;
-addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S.view === 'limits') drawHistory(); if (S.view === 'usage') { drawDaily(); drawMonths(); } }, 120); });
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S.view === 'limits') drawHistory(); if (S.view === 'usage') { drawDaily(); drawMonths(); } fitTicks(); }, 120); });
 
 // Keep countdowns honest between data refreshes.
 setInterval(() => {

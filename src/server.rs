@@ -17,18 +17,17 @@ use tokio::sync::RwLock;
 
 const UI_HTML: &str = include_str!("ui.html");
 
-// Typefaces for the dashboard (Sofia Sans, SIL OFL 1.1 — see src/fonts/OFL.txt). Embedded so the
-// dashboard stays a single offline binary and never calls out to a font CDN.
+// Typefaces for the dashboard (IBM Plex Mono, IBM Plex Sans and Saira Semi Condensed, all SIL OFL
+// 1.1 — see src/fonts/OFL.txt). Embedded so the dashboard stays a single offline binary and never
+// calls out to a font CDN.
 const FONTS: &[(&str, &[u8])] = &[
-    ("sofia-sans.woff2", include_bytes!("fonts/sofia-sans.woff2")),
-    (
-        "sofia-sans-condensed.woff2",
-        include_bytes!("fonts/sofia-sans-condensed.woff2"),
-    ),
-    (
-        "sofia-sans-extra-condensed.woff2",
-        include_bytes!("fonts/sofia-sans-extra-condensed.woff2"),
-    ),
+    ("plex-mono-400.woff2", include_bytes!("fonts/plex-mono-400.woff2")),
+    ("plex-mono-500.woff2", include_bytes!("fonts/plex-mono-500.woff2")),
+    ("plex-mono-600.woff2", include_bytes!("fonts/plex-mono-600.woff2")),
+    ("plex-sans-400.woff2", include_bytes!("fonts/plex-sans-400.woff2")),
+    ("plex-sans-500.woff2", include_bytes!("fonts/plex-sans-500.woff2")),
+    ("saira-sc-600.woff2", include_bytes!("fonts/saira-sc-600.woff2")),
+    ("saira-sc-700.woff2", include_bytes!("fonts/saira-sc-700.woff2")),
 ];
 
 #[derive(Debug, Clone, Serialize)]

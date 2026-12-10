@@ -119,6 +119,8 @@ drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --l
 | `drawdown alerts [--limit 20]` / `drawdown alerts test` | Recent alerts (`--json`), or send one sample desktop notification to check they reach you |
 | `drawdown projects [--days 30] [--json]` | Usage by project folder: tokens, turns, estimated cost at API rates, share, last active, and the split by tool and account |
 | `drawdown sessions [--days 7] [--project NAME] [--limit 50] [--json]` | The most expensive sessions: tool, account, project, first and last turn, turns, tokens, estimated cost at API rates, main model |
+| `drawdown records [--json]` | Your personal records over the whole ledger, with today's figure and where it ranks (see [Personal records](#personal-records)) |
+| `drawdown share [--handle NAME] [--event ID]... [--board URL] [--dry-run] [--yes] [--delete]` | Send your records to a public record board you name, after printing exactly what is sent and asking; `--delete` takes them off again (see [docs/sharing.md](docs/sharing.md)) |
 
 ## The dashboard is local, and stays that way
 
@@ -129,6 +131,32 @@ drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --l
 - anything that changes state must carry the dashboard's origin, so a script or another web page cannot post to the port.
 
 If you pass `--host` to listen on another address, the first rule is dropped and anyone who can reach that address can read your usage. drawdown has no sign-in of its own, so only do that on a network you trust.
+
+## What leaves your machine
+
+drawdown reads your usage through each provider's own CLI, which talks to its provider as it always does, and from the logs those CLIs keep on disk. Apart from that, drawdown's own code opens no connection beyond this machine, with one exception that you start yourself: `drawdown share`, which sends your personal records to a public record board you name. It prints exactly what it will send, asks before sending, and sends with your system `curl`. The payload holds a handle, the drawdown version and, per record, a number, two dates, the providers behind it and a count of turns; never a project, path, email, account, session, model or machine name. There is no telemetry, no update check and no built-in board. Details: [docs/sharing.md](docs/sharing.md).
+
+## Personal records
+
+`drawdown records` lists your personal bests over everything in the usage ledger, in local days:
+
+```
+Personal records  local days, from the ledger's first turn on 3 Mar 2026
+
+  Most output in a day                                  4,812,300 tokens   Tue 17 Nov 2026            Claude, Codex · 3,904 turns
+  Most output in seven days                            21,450,118 tokens   12–18 Nov 2026             Claude, Codex · 15,220 turns
+  Most output in a month                               58,003,442 tokens   November 2026              Antigravity, Claude, Codex · 41,876 turns
+  Biggest day at API rates                                       $412.37   Tue 17 Nov 2026            Claude, Codex · 3,904 turns
+  Biggest single session                                3,120,954 tokens   15–16 Nov 2026             Claude · 2,511 turns
+  Most turns in a session                                    2,980 turns   2–3 Dec 2026               Codex
+  Longest streak                                                 26 days   9 Nov – 4 Dec 2026         Antigravity, Claude, Codex · 52,317 turns
+  Best return on a plan                                         none yet
+    It needs a finished calendar month in which drawdown knew every subscription's price throughout: ...
+
+Today so far  1,204,551 tokens output, your 9th biggest day; $96.10 at API rates, your 12th biggest day; a streak of 1 day
+```
+
+Output tokens include reasoning. A session is one session id, however many days it spans and under however many accounts it appears. Ties go to the record set first. A record the data cannot support yet, such as the best return on a plan (it needs a finished month with every plan's price known) or the most of a weekly limit used (four weekly windows in a row), is listed as "none yet" with what it needs, never as zero. Models run on your own hardware get a record of their own and never count toward the others. Every rule is in [docs/records.md](docs/records.md); the same figures are in each reading's `records` field. The turns older than two days are summed once and kept in a small cache, so records add about 10 to 15 ms to a reading.
 
 ## Dollar figures are estimates
 
@@ -225,7 +253,9 @@ The item reads your accounts every `poll_interval_seconds`, as `serve` does. Whe
 drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.local/share/tally` exists and the `drawdown` folder beside it does not, drawdown keeps using the old folder, and the old `TALLY_CONFIG_DIR` / `TALLY_DATA_DIR` variables still work. To move over, rename the folders yourself. Claude profiles wired to the old binary keep reporting until you run `drawdown setup claude --apply`, which points them at the new one.
 
 - **Config**: `~/.config/drawdown/config.json` (override with `--config` or `DRAWDOWN_CONFIG_DIR`)
-- **History**: `~/.local/share/drawdown/history.jsonl` (append-only snapshots for dashboard charts)
+- **History**: `~/.local/share/drawdown/history.jsonl` (append-only snapshots for dashboard charts; from December 2026 each also records the subscriptions' monthly price, for the best-return record)
+- **Records cache**: `~/.local/share/drawdown/records_cache.json` (the ledger's turns older than two days, summed by day and session, with a check that is repeated at every reading) and `records_prices.json` (the subscription price over time, read from the history). Both are rebuilt if deleted.
+- **Record board token**: `~/.local/share/drawdown/share_token.json` (mode 0600), written only by `drawdown share`: the token that proves a board handle is yours
 - **Claude live hook cache**: `~/.local/share/drawdown/claude_live/<account_id>.json`
 - **Window record**: `~/.local/share/drawdown/windows.jsonl` (one line per limit window that has reset; `windows_state.json` holds the windows still running)
 - **Alerts**: `~/.local/share/drawdown/alerts.jsonl` (every alert raised) and `alerts_state.json` (what has already fired)
@@ -236,7 +266,7 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for what is planned (right-sizing advisor, leak guard alerts, API connectors, activity heatmap, and Homebrew + `drawdown share`). The scan cache, `drawdown next`, the pace forecast, per-project spend, the menu bar and `drawdown line` that it lists are already built.
+See [ROADMAP.md](ROADMAP.md) for what is planned (right-sizing advisor, leak guard alerts, API connectors, activity heatmap, and Homebrew + `drawdown share`). The scan cache, `drawdown next`, the pace forecast, per-project spend, the menu bar, `drawdown line` and the `drawdown share` client that it lists are already built; no public board is running yet.
 
 ## One Claude profile, several logins
 

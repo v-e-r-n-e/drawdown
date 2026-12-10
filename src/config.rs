@@ -19,6 +19,9 @@ pub struct DrawdownConfig {
     /// Desktop alerts: optional, and left out of the file while it holds the defaults.
     #[serde(default, skip_serializing_if = "crate::alerts::AlertSettings::is_default")]
     pub alerts: crate::alerts::AlertSettings,
+    /// `drawdown share`: the handle and board last used. Left out of the file until it is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<crate::share::ShareSettings>,
 }
 
 fn default_version() -> u32 {
@@ -41,6 +44,7 @@ impl Default for DrawdownConfig {
             currency: "USD".to_string(),
             accounts: default_accounts(),
             alerts: Default::default(),
+            share: None,
         }
     }
 }
@@ -252,6 +256,7 @@ pub fn append_history(report: &DrawdownReport) -> Result<()> {
         estimated_api_value_30d_usd: report.totals.estimated_api_value_30d_usd,
         bucket_remaining,
         bucket_resets,
+        subscription_usd: crate::records::subscription_usd(report),
     };
 
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;

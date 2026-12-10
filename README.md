@@ -112,6 +112,9 @@ drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --l
 | `drawdown run <account_id> [args...]` | Launch that account's CLI with its isolated `CLAUDE_CONFIG_DIR` / `CODEX_HOME` |
 | `drawdown setup [all\|agy\|codex\|claude]` | Check OAuth status and optionally wire Claude `statusLine` (`--apply`) |
 | `drawdown accounts list\|add\|remove\|set-credits` | Manage subscriptions, cards, credits, and multi-account profiles |
+| `drawdown next [--provider claude\|codex\|agy]` | Suggest which account to use next, ranked by where each will stand at its reset, with the command to start it. A suggestion only: drawdown never switches accounts for you (`--json`) |
+| `drawdown waste [--days 30]` | How much of each limit expired unused at its reset, how long limits sat at zero, and an estimated dollar value of unused weekly capacity (`--json`) |
+| `drawdown alerts [--limit 20]` / `drawdown alerts test` | Recent alerts (`--json`), or send one sample desktop notification to check they reach you |
 
 ## The dashboard is local, and stays that way
 
@@ -127,6 +130,34 @@ If you pass `--host` to listen on another address, the first rule is dropped and
 
 "At API rates" figures multiply your token counts by a price table built into drawdown (`src/pricing.rs`), last checked against the providers' published prices on 9 December 2026; the dashboard shows that date. A model released after it is priced by the nearest rule for its family until the table is updated, and the higher rate some providers charge for very long prompts is not applied. Token counts come straight from each CLI's own logs.
 
+## Alerts, unused quota, and which account next
+
+Every reading that `drawdown serve`, `tui`, `watch` or `next` takes also does three things, all from data drawdown already has:
+
+- **Alerts.** A desktop notification (macOS: `osascript`; Linux: `notify-send` if installed) when a limit is on course to run out well before it resets (`running_out`), falls below 25% and 10% (`low`), hits zero (`spent`), resets after being low (`refilled`), is a weekly window resetting within a day with much of it unused (`expiring_unused`), may be billing extra usage (`extra_usage`, below), or a subscription renews within 3 days (`renewal`). Each fires once per limit per window. When drawdown first sees a limit it only mentions that it is spent or running out. Every alert is logged to `alerts.jsonl`; `drawdown alerts` lists them.
+- **Extra usage.** drawdown cannot see your bill, but it can see the symptom: a limit at zero while the account's token count keeps rising in the same window, or a live credit or extra-usage balance going down. It says the account *may* be billing extra usage. It does not count tokens on other models while only a model-specific limit is spent, readings either side of a change of login in a shared Claude profile, or the one turn in flight when a limit ran out.
+- **The window record.** When a limit resets, drawdown records how much of it was left (capacity that expired unused) and how long it sat at zero, in `windows.jsonl`. Windows that had already begun when drawdown first saw them are marked as such, a reset inferred from the readings either side of a refill says how far off it can be, and a figure the readings cannot support is left out. The dollar value of unused capacity is an estimate: the account's monthly price spread over its weeks, times the share of its main weekly limit left at each reset. Model-specific and 5-hour limits are never added to it, and an account without a price gets no dollar figure.
+
+Alerts are on by default. To change them, add an `alerts` section to `config.json` (every field is optional):
+
+```json
+"alerts": {
+  "enabled": true,
+  "desktop": true,
+  "quiet_hours": { "start": "22:00", "end": "08:00" },
+  "low": true, "spent": true, "running_out": true, "refilled": true,
+  "expiring_unused": true, "extra_usage": true, "renewal": true,
+  "low_at": [25, 10],
+  "running_out_early_pct": 10,
+  "expiring_within_hours": 24,
+  "expiring_min_left_pct": 40,
+  "renewal_days": 3,
+  "extra_usage_min_turns": 2
+}
+```
+
+Alerts raised in quiet hours (local time) are logged but not shown. On macOS, notifications sent through `osascript` are listed under Script Editor in System Settings > Notifications; run `drawdown alerts test` to check they appear.
+
 ## Data Locations
 
 drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.local/share/tally` exists and the `drawdown` folder beside it does not, drawdown keeps using the old folder, and the old `TALLY_CONFIG_DIR` / `TALLY_DATA_DIR` variables still work. To move over, rename the folders yourself. Claude profiles wired to the old binary keep reporting until you run `drawdown setup claude --apply`, which points them at the new one.
@@ -134,6 +165,8 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 - **Config**: `~/.config/drawdown/config.json` (override with `--config` or `DRAWDOWN_CONFIG_DIR`)
 - **History**: `~/.local/share/drawdown/history.jsonl` (append-only snapshots for dashboard charts)
 - **Claude live hook cache**: `~/.local/share/drawdown/claude_live/<account_id>.json`
+- **Window record**: `~/.local/share/drawdown/windows.jsonl` (one line per limit window that has reset; `windows_state.json` holds the windows still running)
+- **Alerts**: `~/.local/share/drawdown/alerts.jsonl` (every alert raised) and `alerts_state.json` (what has already fired)
 
 ## Roadmap
 

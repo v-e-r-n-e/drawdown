@@ -76,8 +76,10 @@ fn is_executable(path: &Path) -> bool {
 /// that belongs after each reading (history, alerts, the snapshot other commands read) is added
 /// in this one place.
 pub async fn collect_and_record(accounts: &[AccountConfig], config_path: &Path) -> DrawdownReport {
-    let report = collect_all(accounts, config_path).await;
+    let mut report = collect_all(accounts, config_path).await;
     let _ = crate::config::append_history(&report);
+    // Window record, alerts and their feed. Never fails a reading.
+    crate::signals::record(&mut report, config_path);
     report
 }
 
@@ -114,13 +116,19 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
     let today = Utc::now().date_naive();
     let totals = compute_totals_on_date(&mut snapshots, today);
 
-    DrawdownReport {
+    let mut report = DrawdownReport {
         generated_at: Utc::now().to_rfc3339(),
         config_path: config_path.display().to_string(),
         totals,
         accounts: snapshots,
         claude_shared_profile,
-    }
+        waste: None,
+        routing: None,
+        alerts: Vec::new(),
+    };
+    // Routing, the waste summary and recent alerts (read-only).
+    crate::signals::annotate(&mut report);
+    report
 }
 
 fn merge_token_metrics(dst: &mut TokenMetrics, src: &TokenMetrics) {

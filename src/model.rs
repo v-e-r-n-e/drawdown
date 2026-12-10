@@ -481,6 +481,15 @@ pub struct DrawdownReport {
     /// Present when Claude Code's default profile (`~/.claude`) is shared by several logins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_shared_profile: Option<ClaudeSharedProfile>,
+    /// Closed limit windows and how much of each expired unused (`drawdown waste`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waste: Option<crate::windows::WasteSummary>,
+    /// Which account to use next (`drawdown next`). A suggestion only: drawdown never switches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<crate::route::Routing>,
+    /// Recent alerts, newest first (`drawdown alerts`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerts: Vec<crate::alerts::AlertRecord>,
 }
 
 /// Claude Code's default profile, when no tracked account owns it outright. People who log in and
@@ -515,4 +524,8 @@ pub struct HistoryPoint {
     pub estimated_api_value_30d_usd: f64,
     /// Map of "<account_id>:<bucket_id>" -> remaining_percent
     pub bucket_remaining: BTreeMap<String, f64>,
+    /// Map of "<account_id>:<bucket_id>" -> when that limit resets (RFC 3339), for the limits whose
+    /// provider said, so past windows are exact rather than inferred. Absent before December 2026.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bucket_resets: BTreeMap<String, String>,
 }

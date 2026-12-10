@@ -120,6 +120,8 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
 
     // Usage by project and session, and the ledger's history; empty when the ledger is off.
     let breakdown = crate::ledger::report_breakdown(&snapshots);
+    // Personal records over the whole ledger; absent when the ledger is off.
+    let records = crate::records::for_report(&snapshots);
 
     let mut report = DrawdownReport {
         generated_at: Utc::now().to_rfc3339(),
@@ -131,6 +133,7 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
         routing: None,
         alerts: Vec::new(),
         breakdown,
+        records,
     };
     // Routing, the waste summary and recent alerts (read-only).
     crate::signals::annotate(&mut report);

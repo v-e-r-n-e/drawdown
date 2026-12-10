@@ -2517,6 +2517,129 @@ pub fn report_breakdown(snapshots: &[AccountSnapshot]) -> UsageBreakdown {
     .unwrap_or_default()
 }
 
+/* ---------------------------------------------- read-only queries for records */
+// Used by `src/records.rs`. Nothing in this block writes to the ledger.
+
+/// One turn's figures, as `Ledger::each_turn` hands them out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnFigures {
+    /// Microseconds since the epoch
+    pub ts: i64,
+    pub model_id: i64,
+    pub session_id: Option<i64>,
+    pub input: u64,
+    /// Billed output; reasoning and thinking are part of it for every provider the ledger reads
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// The one-hour part of `cache_write`, at most `cache_write`
+    pub cache_write_1h: u64,
+}
+
+/// Dollars at API rates for these counts of one model, by the ledger's own pricing rule.
+pub fn api_rate_usd(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64, cache_write_1h: u64) -> f64 {
+    Sums {
+        turns: 0,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h: cache_write_1h.min(cache_write),
+        reasoning: 0,
+    }
+    .usd(model)
+}
+
+impl Ledger {
+    /// Runs `f` inside one read transaction, so every query in it sees the same ledger even
+    /// while another process writes to it. Nothing is written.
+    pub fn snapshot<T>(&self, f: impl FnOnce(&Ledger) -> Result<T>) -> Result<T> {
+        let tx = self.conn.unchecked_transaction()?;
+        let out = f(self);
+        tx.rollback()?;
+        out
+    }
+
+    /// When this ledger was created and its schema version. A ledger started afresh has a new pair.
+    pub fn identity(&self) -> Result<(String, i64)> {
+        let created: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'created_at'", [], |r| r.get(0))
+            .optional()?;
+        let schema: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok((created.unwrap_or_default(), schema))
+    }
+
+    /// Every log folder by id, with its provider id ("claude", "codex", ...).
+    pub fn root_providers(&self) -> Result<Vec<(i64, String)>> {
+        Ok(self.roots()?.into_iter().map(|(id, p, _)| (id, p)).collect())
+    }
+
+    /// Model display names by id.
+    pub fn model_names_by_id(&self) -> Result<HashMap<i64, String>> {
+        self.model_names()
+    }
+
+    /// A check on the turns of one log folder logged before `before` (microseconds): how many
+    /// there are, and the sum of each column `each_turn` hands out (times split into seconds and
+    /// microseconds so the sums cannot overflow). A change to any one turn changes it.
+    pub fn turns_check(&self, root_id: i64, before: i64) -> Result<[i64; 10]> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(output), 0), COALESCE(SUM(input), 0),
+                        COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_write), 0),
+                        COALESCE(SUM(cache_write_1h), 0), COALESCE(SUM(model_id), 0),
+                        COALESCE(SUM(COALESCE(session_id, 0)), 0), COALESCE(SUM(ts / 1000000), 0),
+                        COALESCE(SUM(ts % 1000000), 0)
+                 FROM turns WHERE root_id = ?1 AND ts < ?2",
+            )?
+            .query_row(params![root_id, before], |r| {
+                let mut out = [0i64; 10];
+                for (i, v) in out.iter_mut().enumerate() {
+                    *v = r.get(i)?;
+                }
+                Ok(out)
+            })?)
+    }
+
+    /// Calls `f` with each turn of one log folder at or after `from` and before `to`
+    /// (microseconds), oldest first.
+    pub fn each_turn(&self, root_id: i64, from: i64, to: i64, mut f: impl FnMut(&TurnFigures)) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT ts, model_id, session_id, {TURN_COLUMNS} FROM turns
+             WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3 ORDER BY ts"
+        ))?;
+        let mut rows = stmt.query(params![root_id, from, to])?;
+        while let Some(r) = rows.next()? {
+            let s = Sums::turn(r, 3)?;
+            f(&TurnFigures {
+                ts: r.get(0)?,
+                model_id: r.get(1)?,
+                session_id: r.get(2)?,
+                input: s.input,
+                output: s.output,
+                cache_read: s.cache_read,
+                cache_write: s.cache_write,
+                cache_write_1h: s.cache_write_1h,
+            });
+        }
+        Ok(())
+    }
+
+    /// How many turns of one log folder fall at or after `from` and before `to` (microseconds).
+    pub fn count_turns(&self, provider: Provider, root: &Path, from: i64, to: i64) -> Result<u64> {
+        let Some(root_id) = self.root_id(provider, root)? else {
+            return Ok(0);
+        };
+        let n: i64 = self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM turns WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3")?
+            .query_row(params![root_id, from, to], |r| r.get(0))?;
+        Ok(uint(n))
+    }
+}
+
 /* ------------------------------------------------------------------ the CLI */
 
 #[derive(clap::Subcommand, Debug)]

@@ -494,6 +494,10 @@ pub struct DrawdownReport {
     /// keys `projects`, `sessions` and `ledger`; all three are absent when the ledger is off.
     #[serde(flatten)]
     pub breakdown: UsageBreakdown,
+    /// Personal records over the whole ledger (`drawdown records`, rules in docs/records.md).
+    /// Absent when the ledger is off or cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records: Option<crate::records::Records>,
 }
 
 /// Usage the totals do not break down, read from the usage ledger (`src/ledger.rs`).
@@ -622,4 +626,8 @@ pub struct HistoryPoint {
     /// provider said, so past windows are exact rather than inferred. Absent before December 2026.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bucket_resets: BTreeMap<String, String>,
+    /// Monthly price of the Claude, Codex and Antigravity subscriptions at this reading, when every
+    /// one of them has a known price (the `return_month` record needs it). Absent before December 2026.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_usd: Option<f64>,
 }

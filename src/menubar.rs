@@ -14,7 +14,7 @@
 
 use crate::config::load_last_report;
 use crate::insight::{
-    all_limits, countdown, local, now_ms, parse_ms, pct, provider_name, real_accounts, reset_text,
+    all_limits, countdown, headline_limit, local, now_ms, parse_ms, pct, provider_name, real_accounts, reset_text,
     state_of, verdict, when, win_rank, Limit, PaceKind, Status, PROVIDER_ORDER,
 };
 use crate::line::{limit_label, tightest};
@@ -275,11 +275,16 @@ pub fn build_model(v: &View, now: i64) -> MenuModel {
     MenuModel { bar, rows }
 }
 
-/// The row for the routing suggestion ("Use next: <account>"), shown above the reading status.
-/// The suggestion is not on the report yet; once it is, build its row here (a `Command` row with
-/// its own action, or a `Note`) and the menu shows it.
-fn use_next_row(_report: Option<&DrawdownReport>) -> Option<Row> {
-    None
+/// The routing suggestion (`drawdown next`), shown above the reading status: the account with
+/// the most room for the time left, across every provider. A suggestion only.
+fn use_next_row(report: Option<&DrawdownReport>) -> Option<Row> {
+    let routing = report?.routing.as_ref()?;
+    let best = routing.ranked.iter().find(|c| Some(&c.account_id) == routing.best.as_ref())?;
+    Some(Row::text(
+        RowKind::Note,
+        format!("Most room: {} ({}% left). {}", best.label, pct(best.binding.remaining_pct), best.command),
+        None,
+    ))
 }
 
 fn bar(report: Option<&DrawdownReport>, now: i64) -> Bar {
@@ -288,18 +293,20 @@ fn bar(report: Option<&DrawdownReport>, now: i64) -> Bar {
         return bar;
     };
     let limits = all_limits(report, None, now);
-    let Some(worst) = tightest(&limits) else {
+    // What is left where the work is going: of each provider's headline limit, the tightest.
+    // A model-specific limit or an idle account running out shows in the menu, not up here.
+    let heads: Vec<&Limit> = PROVIDER_ORDER.iter().filter_map(|p| headline_limit(report, &limits, *p)).collect();
+    let Some(worst) = tightest(heads) else {
         return bar;
     };
     let left = worst.b.remaining_percent;
     bar.level = level_of(left, worst.status);
     bar.attention = worst.status != Status::Ok;
-    // Calm while every limit is fine (the icon still shows how far the tightest has fallen); the
-    // number only once one needs attention, with a word so it reads without colour.
+    // Always the number; a word beside it once it needs attention, so it reads without colour.
     bar.title = match worst.status {
         Status::Spent => "Spent".into(),
         Status::Crit | Status::Warn => format!("{}% low", pct(left)),
-        Status::Ok => "OK".into(),
+        Status::Ok => format!("{}%", pct(left)),
     };
     bar
 }
@@ -1263,11 +1270,29 @@ mod tests {
 
         let fine = report(vec![account("claude-a", "claude", "Personal", vec![bucket("5h", "Claude", "5h", 62.0, Some(190))])]);
         let m = build_model(&view(Some(&fine)), NOW);
-        assert_eq!((m.bar.title.as_str(), m.bar.level, m.bar.attention), ("OK", 3, false));
+        assert_eq!((m.bar.title.as_str(), m.bar.level, m.bar.attention), ("62%", 3, false));
 
         let spent = report(vec![account("claude-a", "claude", "Personal", vec![bucket("5h", "Claude", "5h", 0.0, Some(65))])]);
         let m = build_model(&view(Some(&spent)), NOW);
         assert_eq!((m.bar.title.as_str(), m.bar.level, m.bar.attention), ("Spent", 0, true));
+    }
+
+    #[test]
+    fn a_spent_model_limit_or_an_idle_account_does_not_take_over_the_bar() {
+        // The account has room for every model; only its premium-model allowance is gone.
+        let r = report(vec![account(
+            "claude-a",
+            "claude",
+            "Personal",
+            vec![
+                bucket("claude-7d", "Claude", "weekly", 40.0, Some(3 * 24 * 60)),
+                bucket("claude-7d-fable", "Fable", "weekly", 0.0, Some(3 * 24 * 60)),
+            ],
+        )]);
+        let m = build_model(&view(Some(&r)), NOW);
+        assert_eq!(m.bar.title, "40%");
+        // The spent limit is still in the menu, marked.
+        assert!(m.rows.iter().any(|row| row.kind == RowKind::Limit && row.cells[0] == "!" && row.cells[3] == "0%"));
     }
 
     #[test]

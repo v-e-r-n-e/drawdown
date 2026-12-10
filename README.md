@@ -236,7 +236,7 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for what is planned (incremental scan cache, `drawdown next` smart account router, per-repo spend & cache efficiency, right-sizing advisor, menu bar / `drawdown line`, leak guard alerts, API connectors, activity heatmap, and Homebrew + `drawdown share`). The pace forecast it lists third is already in both dashboards.
+See [ROADMAP.md](ROADMAP.md) for what is planned (right-sizing advisor, leak guard alerts, API connectors, activity heatmap, and Homebrew + `drawdown share`). The scan cache, `drawdown next`, the pace forecast, per-project spend, the menu bar and `drawdown line` that it lists are already built.
 
 ## One Claude profile, several logins
 

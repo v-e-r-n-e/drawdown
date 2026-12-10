@@ -196,11 +196,7 @@ fn guess_meta(key: &str, accounts: &BTreeMap<String, AccountMeta>) -> LimitMeta 
     let provider = accounts.get(account).map(|a| a.provider).or_else(|| {
         Provider::from_str_loose(account.split('-').next().unwrap_or(""))
     });
-    let all_models = match provider {
-        Some(Provider::Claude) => b == "claude-5h" || b == "claude-7d",
-        Some(Provider::Codex) => true,
-        _ => false,
-    };
+    let all_models = provider.is_some_and(|p| crate::insight::covers_all_models(p, &b));
     // The model family is what is left of the id without the provider and the window:
     // "claude-7d-fable" -> "Fable", "gemini-5h" -> "Gemini".
     let group = if all_models {

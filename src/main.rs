@@ -17,7 +17,7 @@ mod windows;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use config::{append_history, expand_tilde, load_config, save_config, slugify, DrawdownConfig};
+use config::{expand_tilde, load_config, save_config, slugify, DrawdownConfig};
 use model::{AccountConfig, BillingCycle, CreditBalance, Provider};
 use providers::{claude, codex, collect_all, collect_and_record, resolve_binary};
 use std::collections::BTreeMap;
@@ -466,10 +466,11 @@ async fn run_status(
     no_history: bool,
 ) -> Result<()> {
     let (cfg, path, _) = load_config(custom_cfg)?;
-    let report = collect_all(&cfg.accounts, &path).await;
-    if !no_history {
-        let _ = append_history(&report);
-    }
+    let report = if no_history {
+        collect_all(&cfg.accounts, &path).await
+    } else {
+        collect_and_record(&cfg.accounts, &path).await
+    };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

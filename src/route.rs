@@ -353,7 +353,7 @@ pub fn render(r: &Routing, color: bool, now: i64) -> String {
     }
     if !r.ranked.is_empty() {
         out.push_str(&format!(
-            "\n{dim}  {:<3}{:<22}{:<9}{:<26}{:>5}  {:<20} {}{reset}\n",
+            "\n{dim}  {:<3}{:<22}{:<13}{:<26}{:>5}  {:<20} {}{reset}\n",
             "#", "ACCOUNT", "PROVIDER", "LIMIT THAT BINDS", "LEFT", "RESETS", "AT RESET"
         ));
         for (i, ch) in r.ranked.iter().enumerate() {
@@ -383,7 +383,7 @@ pub fn render(r: &Routing, color: bool, now: i64) -> String {
             };
             let row_style = if i == 0 && ch.usable { bold } else { "" };
             out.push_str(&format!(
-                "  {row_style}{:<3}{:<22}{:<9}{:<26}{:>4}%{reset}  {:<20} {}\n",
+                "  {row_style}{:<3}{:<22}{:<13}{:<26}{:>4}%{reset}  {:<20} {}\n",
                 i + 1,
                 truncate(&ch.label, 21),
                 provider_name(ch.provider),

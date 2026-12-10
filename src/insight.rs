@@ -200,6 +200,48 @@ pub fn all_limits<'a>(report: &'a DrawdownReport, filter: Option<Provider>, now:
     out
 }
 
+/// Whether a limit covers every model on its account. A limit for one model family (a premium
+/// model's weekly allowance, say) sits inside it and can run out while the account still works.
+pub fn covers_all_models(provider: Provider, bucket_id: &str) -> bool {
+    match provider {
+        Provider::Claude => bucket_id == "claude-5h" || bucket_id == "claude-7d",
+        Provider::Codex => true,
+        // One limit per model family and none over all of them.
+        Provider::Agy => false,
+    }
+}
+
+/// The account a provider's work is going to now: the login signed in to the shared Claude
+/// profile when that is known, otherwise the account with the most tokens today, and failing
+/// that the first one with a live limit.
+pub fn account_in_use(report: &DrawdownReport, provider: Provider) -> Option<&AccountSnapshot> {
+    let live: Vec<&AccountSnapshot> =
+        real_accounts(report, Some(provider)).into_iter().filter(|s| !s.buckets.is_empty()).collect();
+    let active = report.claude_shared_profile.as_ref().and_then(|sp| sp.active_account_id.as_deref());
+    if let Some(snap) = active.and_then(|id| live.iter().find(|s| s.account.id == id)) {
+        return Some(snap);
+    }
+    let busiest = live.iter().max_by_key(|s| s.usage.today.total_tokens).copied();
+    busiest.filter(|s| s.usage.today.total_tokens > 0).or_else(|| live.first().copied())
+}
+
+/// The one limit that says how much room a provider has right now: on the account in use, the
+/// tightest limit that covers every model (or the tightest of any, where none does). Another
+/// account or a single model family running out belongs in the detail, not in a one-glance
+/// figure.
+pub fn headline_limit<'a, 'b>(
+    report: &DrawdownReport,
+    limits: &'b [Limit<'a>],
+    provider: Provider,
+) -> Option<&'b Limit<'a>> {
+    let account = account_in_use(report, provider)?;
+    let mine: Vec<&Limit> = limits.iter().filter(|x| x.snap.account.id == account.account.id).collect();
+    let whole: Vec<&Limit> = mine.iter().copied().filter(|x| covers_all_models(provider, &x.b.id)).collect();
+    let pool = if whole.is_empty() { mine } else { whole };
+    pool.into_iter()
+        .min_by(|a, b| a.status.cmp(&b.status).then(a.b.remaining_percent.total_cmp(&b.b.remaining_percent)))
+}
+
 pub fn is_live(snap: &AccountSnapshot) -> bool {
     matches!(snap.auth_status, AuthStatus::LiveOauth | AuthStatus::LocalAndHook)
 }

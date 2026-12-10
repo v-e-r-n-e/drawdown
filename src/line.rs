@@ -4,7 +4,7 @@
 
 use crate::config::load_last_report;
 use crate::insight::{
-    all_limits, countdown, now_ms, pct, provider_name, win_name, Limit, PaceKind, Status,
+    all_limits, countdown, headline_limit, now_ms, pct, provider_name, win_name, Limit, PaceKind, Status,
     PROVIDER_ORDER,
 };
 use crate::model::{DrawdownReport, Provider};
@@ -73,7 +73,8 @@ impl LineState {
     }
 }
 
-/// A provider's tightest limit.
+/// The limit that speaks for a provider: on the account in use, the tightest one that covers
+/// every model.
 #[derive(Debug, Clone, Serialize)]
 pub struct LineLimit {
     pub provider: Provider,
@@ -106,7 +107,8 @@ pub struct LineOutput {
     pub read_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub age_seconds: Option<u64>,
-    /// Each provider's tightest limit, in the dashboards' provider order. Present when stale too.
+    /// One limit per provider (see `LineLimit`), in the dashboards' provider order. Present when
+    /// stale too.
     pub limits: Vec<LineLimit>,
     #[serde(skip)]
     compact: bool,
@@ -215,7 +217,8 @@ pub fn summarize(
         let limits = all_limits(report, filter, now);
         out.limits = PROVIDER_ORDER
             .iter()
-            .filter_map(|p| tightest(limits.iter().filter(|x| x.snap.account.provider == *p)))
+            .filter(|p| filter.is_none_or(|f| f == **p))
+            .filter_map(|p| headline_limit(report, &limits, *p))
             .map(|x| line_limit(x, now))
             .collect();
         out.read_at = Some(report.generated_at.clone());

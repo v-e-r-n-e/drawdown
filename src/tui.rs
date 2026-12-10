@@ -2,13 +2,15 @@
 //! and limit logic, burndown charts drawn in braille, and no boxes. Every view is built as a list
 //! of styled lines for the current width, so the body scrolls and narrow terminals still work.
 
+use crate::alerts::{AlertRecord, AlertSettings};
 use crate::config::{load_config, load_history_thinned};
 use crate::display::format_tokens;
 use crate::insight::*;
 use crate::model::{
-    AccountSnapshot, DailyUsagePoint, DrawdownReport, HistoryPoint, Provider,
+    AccountSnapshot, DailyUsagePoint, DrawdownReport, HistoryPoint, LedgerTotals, Provider,
 };
 use crate::providers::collect_and_record;
+use crate::windows::{WasteSummary, WasteTotals, WindowRecord};
 use anyhow::Result;
 use chrono::{DateTime, Local};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -138,6 +140,8 @@ struct App {
     report: Option<DrawdownReport>,
     /// History readings with their timestamps already parsed to milliseconds.
     history: Vec<(i64, HistoryPoint)>,
+    /// The `alerts` section of the config, as read with the last reading.
+    alert_settings: AlertSettings,
     view: View,
     filter: Option<Provider>,
     scroll: usize,
@@ -159,7 +163,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-type Refresh = (DrawdownReport, Vec<(i64, HistoryPoint)>);
+type Refresh = (DrawdownReport, Vec<(i64, HistoryPoint)>, AlertSettings);
 
 pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<()> {
     // Fail before taking over the screen if the config cannot be read.
@@ -177,6 +181,7 @@ pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<
     let mut app = App {
         report: None,
         history: Vec::new(),
+        alert_settings: AlertSettings::default(),
         view: View::Overview,
         filter: None,
         scroll: 0,
@@ -194,9 +199,10 @@ pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<
     spawn_refresh(custom_cfg.clone(), tx.clone(), &mut app);
 
     loop {
-        while let Ok((report, history)) = rx.try_recv() {
+        while let Ok((report, history, alert_settings)) = rx.try_recv() {
             app.report = Some(report);
             app.history = history;
+            app.alert_settings = alert_settings;
             app.refreshing = false;
             app.last_refresh = Instant::now();
             app.updated = Some(Local::now());
@@ -280,7 +286,7 @@ fn spawn_refresh(custom_cfg: Option<PathBuf>, tx: mpsc::Sender<Refresh>, app: &m
                 .into_iter()
                 .filter_map(|h| parse_ms(&h.ts).map(|t| (t, h)))
                 .collect();
-            let _ = tx.send((report, history)).await;
+            let _ = tx.send((report, history, cfg.alerts)).await;
         }
     });
 }
@@ -584,33 +590,37 @@ fn burn_axis(x: &Limit, w: usize) -> String {
     cells.into_iter().collect()
 }
 
-/// Tokens per day as columns.
-fn day_chart(days: &[DailyUsagePoint], w: usize, h: usize, pal: &Pal) -> Vec<L> {
-    const STEPS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let gutter = 8;
-    let room = w.saturating_sub(gutter);
-    if days.is_empty() || room < days.len() {
-        return vec![Line::from(sp("No usage recorded yet.", pal.fg(pal.ink3)))];
-    }
-    let (bar, gap) = if room >= days.len() * 4 {
+/// The gutter left of a column chart, where the tallest column is labelled.
+const GUTTER: usize = 8;
+
+/// How wide each column and the space after it can be for `n` columns in `room` cells, at most
+/// three wide: the day chart's rule.
+fn column_fit(n: usize, room: usize) -> (usize, usize) {
+    if room >= n * 4 {
         (3, 1)
-    } else if room >= days.len() * 3 {
+    } else if room >= n * 3 {
         (2, 1)
-    } else if room >= days.len() * 2 {
+    } else if room >= n * 2 {
         (1, 1)
     } else {
         (1, 0)
-    };
-    let max = days.iter().map(|d| d.total_tokens).max().unwrap_or(0).max(1);
+    }
+}
+
+/// Token counts as columns of eighth blocks, `h` rows tall, after a gutter that labels the
+/// tallest, and the axis under them. The drawing the day and month charts share.
+fn columns(values: &[u64], bar: usize, gap: usize, h: usize, pal: &Pal) -> Vec<L> {
+    const STEPS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let max = values.iter().copied().max().unwrap_or(0).max(1);
     let mut out = Vec::new();
     for r in 0..h {
         let k = h - 1 - r;
         let label = if r == 0 { format_tokens(max) } else { String::new() };
-        let mut row = RowB::new().cell_r(&label, gutter - 2, pal.fg(pal.ink3)).gap(2);
+        let mut row = RowB::new().cell_r(&label, GUTTER - 2, pal.fg(pal.ink3)).gap(2);
         let mut cells = String::new();
-        for d in days {
-            let level = (d.total_tokens as f64 / max as f64 * (h * 8) as f64).round() as usize;
-            let level = if d.total_tokens > 0 { level.max(1) } else { 0 };
+        for &v in values {
+            let level = (v as f64 / max as f64 * (h * 8) as f64).round() as usize;
+            let level = if v > 0 { level.max(1) } else { 0 };
             let fill = level.saturating_sub(k * 8).min(8);
             for _ in 0..bar {
                 cells.push(STEPS[fill]);
@@ -622,8 +632,22 @@ fn day_chart(days: &[DailyUsagePoint], w: usize, h: usize, pal: &Pal) -> Vec<L> 
         row = row.put(cells, pal.fg(pal.ink));
         out.push(row.line());
     }
+    let span = values.len() * (bar + gap);
+    out.push(RowB::new().gap(GUTTER).put("─".repeat(span), pal.fg(pal.rule)).line());
+    out
+}
+
+/// Tokens per day as columns.
+fn day_chart(days: &[DailyUsagePoint], w: usize, h: usize, pal: &Pal) -> Vec<L> {
+    let gutter = GUTTER;
+    let room = w.saturating_sub(gutter);
+    if days.is_empty() || room < days.len() {
+        return vec![Line::from(sp("No usage recorded yet.", pal.fg(pal.ink3)))];
+    }
+    let (bar, gap) = column_fit(days.len(), room);
+    let values: Vec<u64> = days.iter().map(|d| d.total_tokens).collect();
+    let mut out = columns(&values, bar, gap, h, pal);
     let span = days.len() * (bar + gap);
-    out.push(RowB::new().gap(gutter).put("─".repeat(span), pal.fg(pal.rule)).line());
     let short = |d: &str| {
         chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
             .map(|n| n.format("%b %-d").to_string())
@@ -670,12 +694,17 @@ fn overview(app: &App, w: usize) -> Vec<L> {
     };
     let now = now_ms();
     let v = verdict(app.report.as_ref(), app.filter, now);
+    let next = next_lines(report, &v.sub, app.filter);
     let mut out = vec![blank()];
     for l in wrap(&v.head, w) {
         out.push(Line::from(sp(l, pal.bold(pal.tone(v.tone)))));
     }
-    for l in wrap(&v.sub, w.min(92)) {
+    for l in wrap(&next.sub, w.min(92)) {
         out.push(Line::from(sp(l, pal.fg(pal.ink2))));
+    }
+    // The command in the brighter ink, as the Accounts view shows it.
+    for (text, cmd) in &next.lines {
+        out.extend(sentence_with_command(text, cmd, w.min(92), pal.fg(pal.ink2), pal.fg(pal.ink)));
     }
     if let Some(aside) = v.aside {
         for l in wrap(&aside, w.min(92)) {
@@ -688,8 +717,224 @@ fn overview(app: &App, w: usize) -> Vec<L> {
     }
     out.extend(section("Limits", "What is left in each window, and when it refills.", w, pal));
     out.extend(board(app, report, w, now));
+    out.extend(recent_alerts(app, report, w, now));
     out.extend(trio(app, report, w));
     out
+}
+
+/// What the Overview says under the verdict about which account to use next.
+#[derive(Debug, PartialEq)]
+struct Next {
+    /// The verdict's second line, less any suggestion moved out of it.
+    sub: String,
+    /// Sentences, each with the command it ends in (empty when it ends in none).
+    lines: Vec<(String, String)>,
+}
+
+/// Splits a sentence that ends in ": drawdown run <id>" into the words, colon kept, and the command.
+fn split_command(text: &str) -> (String, String) {
+    match text.rfind(": drawdown run ") {
+        Some(i) => (text[..=i].to_string(), text[i + 2..].to_string()),
+        None => (text.to_string(), String::new()),
+    }
+}
+
+/// The verdict's suggestion of another account on the same provider ("Work has at least 71%
+/// left: drawdown run claude-2"), split off the end of its second line: the line without it, and
+/// the account and the suggestion.
+fn split_swap(sub: &str, report: &DrawdownReport) -> (String, Option<(String, String)>) {
+    const RUN: &str = ": drawdown run ";
+    let whole = (sub.to_string(), None);
+    let Some(i) = sub.rfind(RUN) else {
+        return whole;
+    };
+    let id = &sub[i + RUN.len()..];
+    let Some(snap) = report.accounts.iter().find(|s| s.account.id == id) else {
+        return whole;
+    };
+    let Some(start) = sub[..i].rfind(&format!(" {} has at least ", snap.account.label)) else {
+        return whole;
+    };
+    (sub[..start].to_string(), Some((id.to_string(), sub[start + 1..].to_string())))
+}
+
+fn provider_of(report: &DrawdownReport, account_id: &str) -> Option<Provider> {
+    report
+        .accounts
+        .iter()
+        .find(|s| s.account.id == account_id)
+        .map(|s| s.account.provider)
+        .or_else(|| Provider::from_str_loose(account_id.split('-').next().unwrap_or("")))
+}
+
+/// The routing suggestion for the Overview, worded against the verdict: the verdict may already
+/// suggest an account on the troubled limit's provider, so the two are told apart ("Within
+/// Claude", "Overall") when they differ and the suggestion is not repeated when they agree. With a
+/// provider shown alone the suggestion stays within it.
+fn next_lines(report: &DrawdownReport, sub: &str, filter: Option<Provider>) -> Next {
+    let (lead, swap) = split_swap(sub, report);
+    let pool: Vec<&crate::route::Choice> = report
+        .routing
+        .as_ref()
+        .map(|r| r.ranked.iter().filter(|c| filter.is_none_or(|p| c.provider == p)).collect())
+        .unwrap_or_default();
+    let pick = pool.first().copied().filter(|c| c.usable);
+    let scope = match filter {
+        None => "Overall".to_string(),
+        Some(p) => format!("Within {}", provider_name(p)),
+    };
+    let pick_line = |c: &crate::route::Choice| {
+        let out = c.binding.runs_out_at.as_deref().and_then(parse_ms);
+        let text = match out {
+            Some(o) => format!(
+                "{scope}, {} has the most room for the time left, though at this pace it runs out {}:",
+                c.label,
+                when(o)
+            ),
+            None => format!("{scope}, {} has the most room for the time left:", c.label),
+        };
+        (text, c.command.clone())
+    };
+    let mut lines = Vec::new();
+    match swap {
+        Some((id, text)) => match pick {
+            Some(c) if c.account_id != id && filter.is_none() => {
+                let (words, cmd) = split_command(&text);
+                let within = provider_of(report, &id).map(provider_name).unwrap_or("its provider");
+                lines.push((format!("Within {within}, {words}"), cmd));
+                lines.push(pick_line(c));
+            }
+            _ => lines.push(split_command(&text)),
+        },
+        // With one account there is nothing to choose between.
+        None if pool.len() >= 2 => match pick {
+            Some(c) => lines.push(pick_line(c)),
+            None => {
+                let first_back = pool.iter().find_map(|c| {
+                    c.back_at.as_deref().and_then(parse_ms).map(|t| format!(" {} is back first, {}.", c.label, when(t)))
+                });
+                let who = filter.map(|p| format!("No {} account", provider_name(p))).unwrap_or("No account".into());
+                lines.push((format!("{who} has room right now.{}", first_back.unwrap_or_default()), String::new()));
+            }
+        },
+        None => {}
+    }
+    Next { sub: lead, lines }
+}
+
+/// A sentence that ends in a command, wrapped to `w`, with the command kept whole on one line.
+fn sentence_with_command(text: &str, cmd: &str, w: usize, style: Style, cmd_style: Style) -> Vec<L> {
+    let mut lines = wrap(text, w);
+    let last = lines.pop().unwrap_or_default();
+    let mut out: Vec<L> = lines.into_iter().map(|l| Line::from(sp(l, style))).collect();
+    if cmd.is_empty() {
+        out.push(Line::from(sp(last, style)));
+    } else if width(&last) + 1 + width(cmd) <= w {
+        out.push(RowB::new().put(last, style).gap(1).put(cmd.to_string(), cmd_style).line());
+    } else {
+        out.push(Line::from(sp(last, style)));
+        out.push(Line::from(sp(cmd.to_string(), cmd_style)));
+    }
+    out
+}
+
+/// As many of the first sentences of `text` as fit in `w` whole, so no figure is cut short;
+/// nothing when not even the first fits.
+fn sentences_fit(text: &str, w: usize) -> String {
+    let mut out = String::new();
+    for part in text.split_inclusive(". ") {
+        let next = format!("{out}{part}");
+        if width(next.trim_end()) > w {
+            break;
+        }
+        out = next;
+    }
+    out.trim_end().to_string()
+}
+
+/// "17:01" today, "Wed 17:01" in the last six days, "17 Nov" before that.
+fn short_time(ms: i64, now: i64) -> String {
+    let d = local(ms);
+    let days = (local(now).date_naive() - d.date_naive()).num_days();
+    if days == 0 {
+        d.format("%H:%M").to_string()
+    } else if (1..=6).contains(&days) {
+        d.format("%a %H:%M").to_string()
+    } else {
+        d.format("%-d %b").to_string()
+    }
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+/// Alerts of the last 24 hours on the providers shown, newest first.
+fn alerts_today(report: &DrawdownReport, filter: Option<Provider>, now: i64) -> Vec<&AlertRecord> {
+    let mut list: Vec<(i64, &AlertRecord)> = report
+        .alerts
+        .iter()
+        .filter_map(|a| parse_ms(&a.at).map(|t| (t, a)))
+        .filter(|(t, _)| *t > now - 24 * HOUR_MS)
+        .filter(|(_, a)| filter.is_none_or(|p| provider_of(report, &a.account_id) == Some(p)))
+        .collect();
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().map(|(_, a)| a).collect()
+}
+
+/// Under the limits board, the alerts of the last day, set out in the board's own columns: when,
+/// what kind, and what it said. Nothing at all when there are none.
+fn recent_alerts(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
+    const SHOW: usize = 4;
+    let pal = &app.pal;
+    let list = alerts_today(report, app.filter, now);
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let (nw, gw) = board_cols(&all_limits(report, app.filter, now), w);
+    let wide = w >= 72;
+    let lead = if wide { nw + gw + 3 } else { 11 };
+    let caption = "The last 24 hours, newest first.";
+    let mut head = RowB::new().put("Recent alerts", pal.bold(pal.ink)).gap(3);
+    if wide {
+        head = head.to(lead);
+    }
+    if head.w + width(caption) <= w {
+        head = head.put(caption, pal.fg(pal.ink3));
+    }
+    let mut out = vec![head.line(), hairline(w, pal)];
+    for a in list.iter().take(SHOW) {
+        let at = parse_ms(&a.at).map(|t| short_time(t, now)).unwrap_or_default();
+        let mut row = if wide {
+            RowB::new().cell(&at, nw, pal.fg(pal.ink3)).cell(a.kind.label(), gw, pal.fg(pal.ink2)).gap(3)
+        } else {
+            RowB::new().cell(&at, lead, pal.fg(pal.ink3))
+        };
+        // A title that does not fit carries on under itself rather than lose a figure.
+        let mut title = wrap(&a.title, w.saturating_sub(lead)).into_iter();
+        row = row.put(title.next().unwrap_or_default(), pal.fg(pal.ink));
+        let rest: Vec<String> = title.collect();
+        let body = if rest.is_empty() && wide { sentences_fit(&a.body, w.saturating_sub(row.w + 2)) } else { String::new() };
+        if !body.is_empty() {
+            row = row.put(". ", pal.fg(pal.ink3)).put(body, pal.fg(pal.ink3));
+        }
+        out.push(row.line());
+        for l in rest {
+            out.push(RowB::new().gap(lead).put(l, pal.fg(pal.ink)).line());
+        }
+    }
+    if list.len() > SHOW {
+        let more = format!("{} more: drawdown alerts", list.len() - SHOW);
+        out.push(RowB::new().gap(lead).put(clip(&more, w.saturating_sub(lead)), pal.fg(pal.ink3)).line());
+    }
+    out.push(blank());
+    out
+}
+
+/// The board's account and group columns, which the alerts under it line up with.
+fn board_cols(limits: &[Limit], w: usize) -> (usize, usize) {
+    let nw = if w >= 110 { 24 } else { 16 };
+    let longest = limits.iter().map(|x| width(&x.group)).max().unwrap_or(0).max(10);
+    let gw = (longest + 2).min(if w >= 110 { 26 } else { 12 });
+    (nw, gw)
 }
 
 /// Every account's limits as meters, grouped by provider, one column per window.
@@ -698,9 +943,7 @@ fn board(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
     let limits = all_limits(report, app.filter, now);
     let accounts = real_accounts(report, app.filter);
     let active = report.claude_shared_profile.as_ref().and_then(|sp| sp.active_account_id.clone());
-    let nw = if w >= 110 { 24 } else { 16 };
-    let longest = limits.iter().map(|x| width(&x.group)).max().unwrap_or(0).max(10);
-    let gw = (longest + 2).min(if w >= 110 { 26 } else { 12 });
+    let (nw, gw) = board_cols(&limits, w);
     let gap = 3;
     let mut out = Vec::new();
 
@@ -852,21 +1095,29 @@ fn trio(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
         "No session logs found yet.".into()
     };
 
-    let facts = [
+    let facts = vec![
         ("This month", usd(p.projected_monthly_spend_usd), month),
         ("Value, last 30 days", value_num, value_note),
         ("Tokens, last 30 days", format_tokens(m.total_tokens), usage_note),
     ];
+    let mut out = vec![Line::from(sp("━".repeat(w), pal.fg(pal.ink)))];
+    out.extend(fact_blocks(facts, w, pal));
+    out
+}
+
+/// Three facts side by side, each a label, a figure and a note; stacked when narrow. A fact with
+/// no figure shows its note alone.
+fn fact_blocks(facts: Vec<(&str, String, String)>, w: usize, pal: &Pal) -> Vec<L> {
     let narrow = w < 96;
     let gap = 4;
     let cw = if narrow { w } else { (w - 2 * gap) / 3 };
     let blocks: Vec<Vec<RowB>> = facts
         .into_iter()
         .map(|(label, num, note)| {
-            let mut rows = vec![
-                RowB::new().cell(label, cw, pal.fg(pal.ink3)),
-                RowB::new().cell(&num, cw, pal.bold(pal.ink)),
-            ];
+            let mut rows = vec![RowB::new().cell(label, cw, pal.fg(pal.ink3))];
+            if !num.is_empty() {
+                rows.push(RowB::new().cell(&num, cw, pal.bold(pal.ink)));
+            }
             for l in wrap(&note, cw.min(64)) {
                 rows.push(RowB::new().cell(&l, cw, pal.fg(pal.ink2)));
             }
@@ -874,7 +1125,7 @@ fn trio(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
         })
         .collect();
 
-    let mut out = vec![Line::from(sp("━".repeat(w), pal.fg(pal.ink)))];
+    let mut out = Vec::new();
     if narrow {
         for block in blocks {
             out.extend(block.into_iter().map(RowB::line));
@@ -963,6 +1214,280 @@ fn limits_view(app: &App, w: usize) -> Vec<L> {
                 .collect();
             out.extend(beside(blocks, cw, gap));
         }
+    }
+    out.extend(past_windows(app, report, w, now));
+    out
+}
+
+/// "5h 56m", "at least 5h 56m", or "none", as `drawdown waste` writes time at zero.
+fn zero_text(hours: f64, at_least: bool) -> String {
+    if hours <= 0.0 {
+        return "none".into();
+    }
+    let t = countdown((hours * HOUR_MS as f64).round() as i64);
+    if at_least {
+        format!("at least {t}")
+    } else {
+        t
+    }
+}
+
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// The 30-day totals for the accounts shown, with how many of them have a dollar figure and how
+/// many there are: the summary's own totals when every account is shown, otherwise added up from
+/// the accounts of the one provider.
+fn waste_totals(s: &WasteSummary, filter: Option<Provider>) -> (WasteTotals, usize, usize) {
+    let accounts: Vec<_> = s.accounts.iter().filter(|a| filter.is_none_or(|p| a.provider == p)).collect();
+    let priced = accounts.iter().filter(|a| a.totals.est_unused_usd.is_some()).count();
+    if filter.is_none() {
+        return (s.overall.clone(), priced, accounts.len());
+    }
+    let mut t = WasteTotals::default();
+    let mut unused = 0.0;
+    for a in &accounts {
+        let at = &a.totals;
+        t.weekly_windows += at.weekly_windows;
+        unused += at.avg_unused_weekly_pct.unwrap_or(0.0) * at.weekly_windows as f64;
+        t.hours_at_zero += at.hours_at_zero;
+        t.model_hours_at_zero += at.model_hours_at_zero;
+        t.hours_at_zero_at_least |= at.hours_at_zero_at_least;
+        if let Some(e) = at.est_unused_usd {
+            t.est_unused_usd = Some(t.est_unused_usd.unwrap_or(0.0) + e);
+        }
+    }
+    t.avg_unused_weekly_pct = (t.weekly_windows > 0).then(|| unused / t.weekly_windows as f64);
+    (t, priced, accounts.len())
+}
+
+/// The three figures over the record of past windows: what the weekly limits had left when they
+/// reset, time at zero, and what the unused weekly capacity was worth. A figure the record cannot
+/// support yet is left out and the note says why.
+fn waste_facts(t: &WasteTotals, priced: usize, accounts: usize) -> Vec<(&'static str, String, String)> {
+    let unused = match t.avg_unused_weekly_pct {
+        Some(avg) => (
+            format!("{}%", pct(avg)),
+            format!(
+                "Of each account's weekly limit on all models, averaged over {}.",
+                plural(t.weekly_windows as usize, "reset", "resets")
+            ),
+        ),
+        None => (String::new(), "No weekly limit on all models has reset with enough readings yet.".into()),
+    };
+    let at_least = t.hours_at_zero_at_least;
+    let mut zero_note = if t.hours_at_zero > 0.0 {
+        "A limit on all models sat at zero, so its account could not be used.".to_string()
+    } else {
+        "No limit on all models reached zero.".to_string()
+    };
+    if t.model_hours_at_zero > 0.0 {
+        zero_note.push_str(&format!(
+            " A limit on one model family sat at zero for {} while its account still worked.",
+            zero_text(t.model_hours_at_zero, at_least)
+        ));
+    }
+    let zero = capitalised(&zero_text(t.hours_at_zero, at_least && t.hours_at_zero > 0.0));
+    let value = match t.est_unused_usd {
+        Some(e) => {
+            let mut note = "Each plan's monthly price spread over its weeks, times the share of its weekly limit left at each reset.".to_string();
+            if priced < accounts {
+                note.push_str(&format!(" From {priced} of {accounts} accounts; drawdown waste says why."));
+            }
+            (format!("About {}", usd(e.round())), note)
+        }
+        None => (
+            String::new(),
+            "No weekly limit on all models has reset on an account with a monthly price yet. drawdown waste says why.".into(),
+        ),
+    };
+    vec![
+        ("Left unused at reset", unused.0, unused.1),
+        ("Time at zero", if t.hours_at_zero > 0.0 { zero } else { "None".into() }, zero_note),
+        ("Unused weekly capacity, estimated", value.0, value.1),
+    ]
+}
+
+/// The limit's name within its account: "Fable weekly on Home" is "Fable weekly", "Home weekly"
+/// is "Weekly".
+fn short_limit_name(name: &str, label: &str) -> String {
+    if let Some(rest) = name.strip_suffix(&format!(" on {label}")) {
+        return rest.to_string();
+    }
+    match name.strip_prefix(&format!("{label} ")) {
+        Some(rest) => capitalised(rest),
+        None => name.to_string(),
+    }
+}
+
+/// One entry in a limit's row of past windows.
+enum Past<'a> {
+    /// The window still running, at zero since `since`.
+    Dry { since: i64, before_readings: bool },
+    Closed(&'a WindowRecord),
+}
+
+/// What a past window's figure cannot say by itself: how long it sat at zero, or why it is
+/// missing or partial.
+fn past_note(p: &Past, now: i64) -> String {
+    match p {
+        Past::Dry { since, before_readings: true } => format!("at least {} at zero", countdown(now - since)),
+        Past::Dry { since, .. } => format!("{} at zero so far", countdown(now - since)),
+        Past::Closed(w) => match (w.ran_dry, w.hours_at_zero) {
+            (Some(true), Some(h)) => format!("{} at zero", zero_text(h, w.hours_at_zero_at_least)),
+            (Some(true), None) => "reached zero".into(),
+            _ if w.unused_pct.is_none() => "no reading near reset".into(),
+            _ if w.started_mid_window => "from mid-window".into(),
+            _ => String::new(),
+        },
+    }
+}
+
+/// Past windows' cells have a meter, the figure (5), two spaces and when it reset (9).
+const PAST_FIXED: usize = 16;
+
+/// How many past windows fit in `room` beside each other, `gap` apart, and how wide their meters
+/// can be (6 to 12).
+fn past_fit(most: usize, room: usize, gap: usize) -> (usize, usize) {
+    for n in (1..=most.max(1)).rev() {
+        let need = n * (PAST_FIXED + 6) + (n - 1) * gap;
+        if need <= room {
+            let meter = ((room - (n - 1) * gap) / n - PAST_FIXED).min(12);
+            return (n, meter);
+        }
+    }
+    (1, 6)
+}
+
+/// After the burndown charts: what each limit had left at its recent resets and how long it sat at
+/// zero, from the record of past windows, under the 30-day figures.
+fn past_windows(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
+    let pal = &app.pal;
+    let mut out = section(
+        "Past windows",
+        "What each limit had left when it reset, over the last 30 days.",
+        w,
+        pal,
+    );
+    let empty = |mut out: Vec<L>| {
+        out.push(Line::from(sp(
+            "No window has reset since drawdown began recording. Each one is recorded as it resets.",
+            pal.fg(pal.ink3),
+        )));
+        out.push(blank());
+        out
+    };
+    let Some(waste) = report.waste.as_ref() else {
+        return empty(out);
+    };
+
+    // The limits with something to show, by provider and account.
+    let mut groups: Vec<(Provider, Vec<(String, Vec<(String, Vec<Past>)>)>)> = Vec::new();
+    for prov in PROVIDER_ORDER.into_iter().filter(|p| app.filter.is_none_or(|f| f == *p)) {
+        let mut accounts = Vec::new();
+        for a in waste.accounts.iter().filter(|a| a.provider == prov) {
+            let mut limits = Vec::new();
+            for l in waste.limits.iter().filter(|l| l.account_id == a.account_id) {
+                let mut cells: Vec<Past> = Vec::new();
+                if let Some(z) = l.at_zero_since.as_deref().and_then(parse_ms) {
+                    cells.push(Past::Dry { since: z, before_readings: l.at_zero_before_readings });
+                }
+                cells.extend(l.windows.iter().map(Past::Closed));
+                if !cells.is_empty() {
+                    limits.push((short_limit_name(&l.name, &a.label), cells));
+                }
+            }
+            if !limits.is_empty() {
+                accounts.push((a.label.clone(), limits));
+            }
+        }
+        if !accounts.is_empty() {
+            groups.push((prov, accounts));
+        }
+    }
+    if groups.is_empty() {
+        return empty(out);
+    }
+
+    let (totals, priced, n_accounts) = waste_totals(waste, app.filter);
+    out.extend(fact_blocks(waste_facts(&totals, priced, n_accounts), w, pal));
+
+    // Below 96 columns each account's name takes a line of its own, so the limits keep theirs
+    // whole and two windows still fit beside them.
+    let wide = w >= 96;
+    let nw = if w >= 110 { 24 } else { 16 };
+    let longest = groups
+        .iter()
+        .flat_map(|(_, a)| a.iter().flat_map(|(_, l)| l.iter().map(|(n, _)| width(n))))
+        .max()
+        .unwrap_or(0);
+    let gw = (longest + 2).clamp(12, if w >= 110 { 26 } else if wide { 14 } else { 16 });
+    let lead = if wide { nw + gw } else { gw };
+    let gap = 3;
+    let most = groups
+        .iter()
+        .flat_map(|(_, a)| a.iter().flat_map(|(_, l)| l.iter().map(|(_, c)| c.len())))
+        .max()
+        .unwrap_or(1);
+    let (n, mw) = past_fit(most, w.saturating_sub(lead), gap);
+    let cellw = mw + PAST_FIXED;
+
+    for (prov, accounts) in groups {
+        let caption = "Left at each reset, newest first";
+        let mut head = RowB::new().cell(provider_name(prov), lead, pal.bold(pal.ink));
+        if head.w + width(caption) <= w {
+            head = head.put(caption, pal.fg(pal.ink3));
+        }
+        out.push(head.line());
+        out.push(hairline(w, pal));
+        for (label, limits) in accounts {
+            if !wide {
+                out.push(Line::from(sp(label.clone(), pal.bold(pal.ink))));
+            }
+            for (i, (short, cells)) in limits.iter().enumerate() {
+                let mut row = RowB::new();
+                if wide {
+                    let name = if i == 0 { label.as_str() } else { "" };
+                    row = row.cell(name, nw - 1, pal.bold(pal.ink)).gap(1);
+                }
+                row = row.cell(short, gw - 2, pal.fg(pal.ink2)).gap(2);
+                let mut notes = RowB::new().gap(lead);
+                let mut any_note = false;
+                for (k, p) in cells.iter().take(n).enumerate() {
+                    if k > 0 {
+                        row = row.gap(gap);
+                        notes = notes.to(row.w);
+                    }
+                    let (frac, figure, tone, at) = match p {
+                        Past::Dry { .. } => (Some(0.0), "0%".to_string(), pal.crit, "not reset".to_string()),
+                        Past::Closed(win) => (
+                            win.unused_pct.map(|u| u / 100.0),
+                            win.unused_pct.map(|u| format!("{}%", pct(u))).unwrap_or_default(),
+                            pal.ink,
+                            parse_ms(&win.reset_at).map(|t| short_time(t, now)).unwrap_or_default(),
+                        ),
+                    };
+                    row = row
+                        .extend(meter(frac.unwrap_or(0.0), mw, pal.ink, pal))
+                        .cell_r(&figure, 5, pal.bold(tone))
+                        .gap(2)
+                        .cell(&at, 9, pal.fg(pal.ink3));
+                    let note = past_note(p, now);
+                    if !note.is_empty() {
+                        // A note may run on into the space before the next window.
+                        any_note = true;
+                        notes = notes.put(clip(&note, cellw + gap - 1), pal.fg(pal.ink3));
+                    }
+                }
+                out.push(row.line());
+                if any_note {
+                    out.push(notes.line());
+                }
+            }
+        }
+        out.push(blank());
     }
     out
 }
@@ -1215,6 +1740,479 @@ fn usage_view(app: &App, w: usize) -> Vec<L> {
         );
     }
     out.push(blank());
+    let now = now_ms();
+    out.extend(by_project(app, report, w, now));
+    out.extend(by_session(app, report, w, now));
+    out.extend(by_month(app, report, w));
+    out
+}
+
+/// A table's first column, which takes what room is left between `min` and `max`, and the rest,
+/// each a width (with the space before it) and a rank: 0 is the last to go as the width shrinks.
+/// Returns the first column's width and which of the others are kept. A column goes only after
+/// every column ranked below it has gone.
+fn table_fit(w: usize, min: usize, max: usize, cols: &[(usize, usize)]) -> (usize, Vec<bool>) {
+    let mut order: Vec<usize> = (0..cols.len()).collect();
+    order.sort_by_key(|&i| cols[i].1);
+    let mut keep = vec![false; cols.len()];
+    let mut used = 0;
+    for i in order {
+        if min + used + cols[i].0 > w {
+            break;
+        }
+        used += cols[i].0;
+        keep[i] = true;
+    }
+    (w.saturating_sub(used).clamp(min, max.max(min)), keep)
+}
+
+/// The narrowest and widest a table's name column may be. When every column fits at its natural
+/// width the names take the same width as the tables above it, so the figures line up down the
+/// view; otherwise they take what their longest needs, and on a narrow terminal give that up
+/// before a figure goes.
+fn name_span(w: usize, longest: usize, mw: usize, rest: usize) -> (usize, usize) {
+    let fit = (longest + 2).clamp(14, mw);
+    if mw + rest <= w {
+        (mw, mw)
+    } else if w >= 96 {
+        (fit, fit)
+    } else {
+        (fit.min(18), fit)
+    }
+}
+
+/// As many names as fit in `w`, then "+2" for the rest.
+fn names_fit(names: &[String], w: usize) -> String {
+    for k in (1..=names.len()).rev() {
+        let more = names.len() - k;
+        let mut s = names[..k].join(", ");
+        if more > 0 {
+            s.push_str(&format!(" +{more}"));
+        }
+        if width(&s) <= w {
+            return s;
+        }
+    }
+    match names.len() {
+        0 => String::new(),
+        1 => clip(&names[0], w),
+        n => {
+            let more = format!(" +{}", n - 1);
+            clip(&names[0], w.saturating_sub(width(&more))) + &more
+        }
+    }
+}
+
+fn share_text(share: f64) -> String {
+    if share > 0.0 && share < 0.5 {
+        "<1%".to_string()
+    } else {
+        format!("{share:.0}%")
+    }
+}
+
+/// The line under a table cut to its top rows: how many more, and the command that lists them.
+fn more_line(more: usize, one: &str, many: &str, cmd: &str, w: usize, pal: &Pal) -> Vec<L> {
+    if more == 0 {
+        return Vec::new();
+    }
+    let dim = pal.fg(pal.ink3);
+    sentence_with_command(&more_text(more, one, many), cmd, w, dim, dim)
+}
+
+fn more_text(more: usize, one: &str, many: &str) -> String {
+    format!("{more} more {}. All of them:", if more == 1 { one } else { many })
+}
+
+/// One project as the Usage view lists it, for every provider or for the one shown.
+#[derive(Debug, Clone, PartialEq)]
+struct ProjectRow {
+    name: String,
+    tokens: u64,
+    turns: u64,
+    usd: f64,
+    share: f64,
+    /// Only when every provider is shown: the project's last turn on any of them.
+    last: Option<i64>,
+    accounts: Vec<String>,
+}
+
+/// The projects to list, most expensive first. With one provider shown, each project's figures are
+/// that provider's part of it and the shares are of that provider's total.
+fn project_rows(report: &DrawdownReport, filter: Option<Provider>) -> Vec<ProjectRow> {
+    let projects = &report.breakdown.projects;
+    let Some(f) = filter else {
+        return projects
+            .iter()
+            .map(|p| ProjectRow {
+                name: p.name.clone(),
+                tokens: p.total_tokens,
+                turns: p.turns,
+                usd: p.api_rate_usd,
+                share: p.share_pct,
+                last: parse_ms(&p.last_active),
+                accounts: p.by_account.iter().map(|a| a.label.clone()).collect(),
+            })
+            .collect();
+    };
+    let mut rows: Vec<ProjectRow> = projects
+        .iter()
+        .filter_map(|p| {
+            let part = p.by_provider.iter().find(|s| Provider::from_str_loose(&s.id) == Some(f))?;
+            (part.turns > 0 || part.total_tokens > 0).then(|| ProjectRow {
+                name: p.name.clone(),
+                tokens: part.total_tokens,
+                turns: part.turns,
+                usd: part.api_rate_usd,
+                share: 0.0,
+                last: None,
+                accounts: p
+                    .by_account
+                    .iter()
+                    .filter(|a| provider_of(report, &a.id) == Some(f))
+                    .map(|a| a.label.clone())
+                    .collect(),
+            })
+        })
+        .collect();
+    let total: f64 = rows.iter().map(|r| r.usd).sum();
+    for r in &mut rows {
+        r.share = if total > 0.0 { r.usd / total * 100.0 } else { 0.0 };
+    }
+    rows.sort_by(|a, b| b.usd.total_cmp(&a.usd));
+    rows
+}
+
+/// Rows a table shows before it says how many more there are.
+const TOP: usize = 12;
+
+fn by_project(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
+    let pal = &app.pal;
+    let head = pal.fg(pal.ink3);
+    let mut out = section("By project", "The last 30 days, most expensive at API rates first.", w, pal);
+    let rows = project_rows(report, app.filter);
+    if rows.is_empty() {
+        out.push(Line::from(sp("No usage recorded in a project folder in the last 30 days.", head)));
+        out.push(blank());
+        return out;
+    }
+    let shown = &rows[..rows.len().min(TOP)];
+    let with_last = app.filter.is_none();
+    let mw = (w / 3).clamp(18, 36);
+    // Tokens, At API rates, Turns and Share line up with the tables above; then a share meter,
+    // when the project was last active, and which accounts ran it.
+    let cols = [
+        (12, 1),
+        (14, 0),
+        (10, 5),
+        (8, 2),
+        (2 + 14, 6),
+        (if with_last { 3 + 11 } else { 0 }, if with_last { 3 } else { 99 }),
+        (3 + 16, 4),
+    ];
+    let longest = shown.iter().map(|r| width(&r.name)).max().unwrap_or(0);
+    let accounts = shown.iter().map(|r| width(&r.accounts.join(", "))).max().unwrap_or(0).min(48);
+    let natural: usize = cols[..6].iter().map(|c| c.0).sum::<usize>() + 3 + accounts;
+    let (lo, hi) = name_span(w, longest, mw, natural);
+    let (nw, keep) = table_fit(w, lo, hi, &cols);
+    let accw = w.saturating_sub(nw + cols.iter().zip(&keep).take(6).filter(|(_, k)| **k).map(|(c, _)| c.0).sum::<usize>() + 3);
+    let mut h = RowB::new().cell("Project", nw, head);
+    for (i, (text, right)) in [
+        ("Tokens", true),
+        ("At API rates", true),
+        ("Turns", true),
+        ("Share", true),
+        ("", false),
+        ("Last active", false),
+        ("Accounts", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !keep[i] || cols[i].0 == 0 {
+            continue;
+        }
+        h = match (i, right) {
+            (4, _) => h.gap(cols[4].0),
+            (_, true) => h.cell_r(text, cols[i].0, head),
+            (6, _) => h.gap(3).cell(text, accw, head),
+            _ => h.gap(3).cell(text, cols[i].0 - 3, head),
+        };
+    }
+    out.push(h.line());
+    out.push(hairline(w, pal));
+    for r in shown {
+        let mut row = RowB::new().cell(&r.name, nw, pal.bold(pal.ink));
+        if keep[0] {
+            row = row.cell_r(&format_tokens(r.tokens), 12, pal.fg(pal.ink));
+        }
+        if keep[1] {
+            row = row.cell_r(&usd(r.usd), 14, pal.fg(pal.ink));
+        }
+        if keep[2] {
+            row = row.cell_r(&commas(r.turns), 10, pal.fg(pal.ink2));
+        }
+        if keep[3] {
+            row = row.cell_r(&share_text(r.share), 8, pal.fg(pal.ink2));
+        }
+        if keep[4] {
+            row = row.gap(2).extend(meter(r.share / 100.0, 14, pal.ink, pal));
+        }
+        if keep[5] && with_last {
+            let last = r.last.map(|t| short_time(t, now)).unwrap_or_default();
+            row = row.gap(3).cell(&last, 11, pal.fg(pal.ink2));
+        }
+        if keep[6] {
+            row = row.gap(3).put(names_fit(&r.accounts, accw), pal.fg(pal.ink3));
+        }
+        out.push(row.line());
+    }
+    out.extend(more_line(rows.len() - shown.len(), "project", "projects", "drawdown projects", w, pal));
+    out.push(blank());
+    out
+}
+
+fn by_session(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
+    let pal = &app.pal;
+    let head = pal.fg(pal.ink3);
+    let mut out = section("Sessions", "The last 7 days, most expensive at API rates first.", w, pal);
+    let rows: Vec<&crate::model::SessionUsage> = report
+        .breakdown
+        .sessions
+        .iter()
+        .filter(|s| app.filter.is_none_or(|p| p == s.provider))
+        .collect();
+    if rows.is_empty() {
+        out.push(Line::from(sp("No sessions recorded in the last 7 days.", head)));
+        out.push(blank());
+        return out;
+    }
+    let shown = &rows[..rows.len().min(TOP)];
+    let mw = (w / 3).clamp(18, 36);
+    let accw = shown.iter().map(|s| width(&s.account_label)).max().unwrap_or(0).clamp(8, 24);
+    let cols = [(12, 1), (14, 0), (10, 5), (3 + 10, 2), (3 + accw, 3), (3 + 16, 4)];
+    let longest = shown.iter().map(|s| width(&s.project)).max().unwrap_or(0);
+    let models = shown.iter().map(|s| width(&s.model)).max().unwrap_or(0).min(32);
+    let natural: usize = cols[..5].iter().map(|c| c.0).sum::<usize>() + 3 + models;
+    let (lo, hi) = name_span(w, longest, mw, natural);
+    let (nw, keep) = table_fit(w, lo, hi, &cols);
+    let modelw = w.saturating_sub(nw + cols.iter().zip(&keep).take(5).filter(|(_, k)| **k).map(|(c, _)| c.0).sum::<usize>() + 3);
+    let mut h = RowB::new().cell("Project", nw, head);
+    let heads = ["Tokens", "At API rates", "Turns", "Last turn", "Account", "Model"];
+    for (i, text) in heads.into_iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        h = match i {
+            0..=2 => h.cell_r(text, cols[i].0, head),
+            5 => h.gap(3).cell(text, modelw, head),
+            _ => h.gap(3).cell(text, cols[i].0 - 3, head),
+        };
+    }
+    out.push(h.line());
+    out.push(hairline(w, pal));
+    for s in shown {
+        let mut row = RowB::new().cell(&s.project, nw, pal.bold(pal.ink));
+        if keep[0] {
+            row = row.cell_r(&format_tokens(s.total_tokens), 12, pal.fg(pal.ink));
+        }
+        if keep[1] {
+            row = row.cell_r(&usd(s.api_rate_usd), 14, pal.fg(pal.ink));
+        }
+        if keep[2] {
+            row = row.cell_r(&commas(s.turns), 10, pal.fg(pal.ink2));
+        }
+        if keep[3] {
+            let last = parse_ms(&s.last_at).map(|t| short_time(t, now)).unwrap_or_default();
+            row = row.gap(3).cell(&last, 10, pal.fg(pal.ink2));
+        }
+        if keep[4] {
+            row = row.gap(3).cell(&s.account_label, accw, pal.fg(pal.ink2));
+        }
+        if keep[5] {
+            row = row.gap(3).cell(&s.model, modelw, pal.fg(pal.ink3));
+        }
+        out.push(row.line());
+    }
+    out.extend(more_line(rows.len() - shown.len(), "session", "sessions", "drawdown sessions", w, pal));
+    out.push(blank());
+    out
+}
+
+/// One calendar month of the ledger, for every provider or for the one shown.
+#[derive(Debug, Clone, PartialEq)]
+struct MonthRow {
+    /// "2026-02"
+    month: String,
+    tokens: u64,
+    turns: u64,
+    usd: f64,
+}
+
+/// Every month from the ledger's first to its last, months without a turn included, so the chart's
+/// columns are evenly spaced in time. With one provider shown, its part of each month, starting
+/// from its first month.
+fn month_rows(ledger: &LedgerTotals, filter: Option<Provider>) -> Vec<MonthRow> {
+    let found: Vec<MonthRow> = ledger
+        .by_month
+        .iter()
+        .map(|m| match filter {
+            None => MonthRow { month: m.month.clone(), tokens: m.total_tokens, turns: m.turns, usd: m.api_rate_usd },
+            Some(f) => {
+                let part = m.by_provider.iter().find(|s| Provider::from_str_loose(&s.id) == Some(f));
+                MonthRow {
+                    month: m.month.clone(),
+                    tokens: part.map_or(0, |s| s.total_tokens),
+                    turns: part.map_or(0, |s| s.turns),
+                    usd: part.map_or(0.0, |s| s.api_rate_usd),
+                }
+            }
+        })
+        .skip_while(|m| m.turns == 0 && m.tokens == 0)
+        .collect();
+    let parse = |m: &str| chrono::NaiveDate::parse_from_str(&format!("{m}-01"), "%Y-%m-%d").ok();
+    let (Some(first), Some(last)) = (
+        found.first().and_then(|m| parse(&m.month)),
+        found.last().and_then(|m| parse(&m.month)),
+    ) else {
+        return found;
+    };
+    let mut out = Vec::new();
+    let mut d = first;
+    while d <= last && out.len() < 1200 {
+        let key = d.format("%Y-%m").to_string();
+        out.push(found.iter().find(|m| m.month == key).cloned().unwrap_or(MonthRow {
+            month: key,
+            tokens: 0,
+            turns: 0,
+            usd: 0.0,
+        }));
+        d = d.checked_add_months(chrono::Months::new(1)).unwrap_or(last + chrono::Days::new(1));
+    }
+    out
+}
+
+/// "Feb" for a month, "Feb 2026" for the first one shown and for each January.
+fn month_label(month: &str, first: bool) -> String {
+    let Ok(d) = chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d") else {
+        return month.to_string();
+    };
+    if first || month.ends_with("-01") {
+        d.format("%b %Y").to_string()
+    } else {
+        d.format("%b").to_string()
+    }
+}
+
+fn by_month(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
+    let pal = &app.pal;
+    let months = report.breakdown.ledger.as_ref().map(|l| month_rows(l, app.filter)).unwrap_or_default();
+    let first = months.first().map(|m| month_label(&m.month, true)).unwrap_or_default();
+    let caption = if months.is_empty() {
+        "Tokens per month, kept after the logs are gone.".to_string()
+    } else {
+        format!("Tokens per month since {first}, kept after the logs are gone.")
+    };
+    let mut out = section("By month", &caption, w, pal);
+    if months.len() < 2 {
+        let text = match months.first() {
+            Some(m) => format!(
+                "Only {} so far: {} tokens, {} at API rates. Earlier months appear here as they pass.",
+                month_label(&m.month, true),
+                format_tokens(m.tokens),
+                usd(m.usd)
+            ),
+            None => "No usage recorded yet.".to_string(),
+        };
+        for l in wrap(&text, w) {
+            out.push(Line::from(sp(l, pal.fg(pal.ink3))));
+        }
+        out.push(blank());
+        return out;
+    }
+
+    let tokens: u64 = months.iter().map(|m| m.tokens).sum();
+    let turns: u64 = months.iter().map(|m| m.turns).sum();
+    let dollars: f64 = months.iter().map(|m| m.usd).sum();
+    out.push(Line::from(sp(format!("{} tokens", format_tokens(tokens)), pal.bold(pal.ink))));
+    let note = format!("{} at API rates over {} turns. The last column is this month so far.", usd(dollars), commas(turns));
+    for l in wrap(&note, w) {
+        out.push(Line::from(sp(l, pal.fg(pal.ink2))));
+    }
+    out.push(blank());
+
+    let n = months.len();
+    let room = w.saturating_sub(GUTTER);
+    let values: Vec<u64> = months.iter().map(|m| m.tokens).collect();
+    // Wide enough to label every column with its month and figures; otherwise the day chart's
+    // columns with the first and last month under them, and the figures in a table.
+    let cell = (room / n).min(12);
+    if cell >= 9 {
+        // About as heavy as the day chart's columns, with each month's figures under its own.
+        let bar = (cell - 2) / 2;
+        out.extend(columns(&values, bar, cell - bar, 6, pal));
+        for (k, style) in [(0, pal.fg(pal.ink3)), (1, pal.fg(pal.ink)), (2, pal.fg(pal.ink2))] {
+            let mut row = RowB::new().gap(GUTTER);
+            for (i, m) in months.iter().enumerate() {
+                let text = match k {
+                    // The caption has the first month's year when the column is too narrow for it.
+                    0 => month_label(&m.month, i == 0 && cell >= 10),
+                    1 if m.turns > 0 => format_tokens(m.tokens),
+                    2 if m.turns > 0 => usd(m.usd),
+                    _ => String::new(),
+                };
+                row = row.to(GUTTER + i * cell).cell(&text, cell, style);
+            }
+            out.push(row.line());
+        }
+        out.push(blank());
+        return out;
+    }
+
+    if room < n {
+        out.push(Line::from(sp("Make this window wider to see the months as a chart.", pal.fg(pal.ink3))));
+    } else {
+        let (bar, gap) = column_fit(n, room);
+        out.extend(columns(&values, bar, gap, 6, pal));
+        let span = n * (bar + gap);
+        let (a, b) = (month_label(&months[0].month, true), month_label(&months[n - 1].month, false));
+        out.push(
+            RowB::new()
+                .gap(GUTTER)
+                .put(a, pal.fg(pal.ink3))
+                .to(GUTTER + span.saturating_sub(width(&b)))
+                .put(b, pal.fg(pal.ink3))
+                .line(),
+        );
+    }
+    out.push(blank());
+    let head = pal.fg(pal.ink3);
+    let cols = [(12, 0), (14, 1), (10, 2)];
+    let (nw, keep) = table_fit(w, 10, 18, &cols);
+    let mut h = RowB::new().cell("Month", nw, head);
+    for (i, text) in ["Tokens", "At API rates", "Turns"].into_iter().enumerate() {
+        if keep[i] {
+            h = h.cell_r(text, cols[i].0, head);
+        }
+    }
+    out.push(h.line());
+    out.push(hairline(w, pal));
+    let start = n.saturating_sub(TOP);
+    for (i, m) in months.iter().enumerate().skip(start) {
+        let mut row = RowB::new().cell(&month_label(&m.month, i == start), nw, pal.bold(pal.ink));
+        let figures = [format_tokens(m.tokens), usd(m.usd), commas(m.turns)];
+        for (k, f) in figures.iter().enumerate() {
+            if keep[k] {
+                let f = if m.turns > 0 { f.as_str() } else { "" };
+                row = row.cell_r(f, cols[k].0, pal.fg(if k == 2 { pal.ink2 } else { pal.ink }));
+            }
+        }
+        out.push(row.line());
+    }
+    if start > 0 {
+        out.push(Line::from(sp(format!("{} earlier, in the chart above.", plural(start, "month", "months")), head)));
+    }
+    out.push(blank());
     out
 }
 
@@ -1295,6 +2293,75 @@ fn accounts_view(app: &App, w: usize) -> Vec<L> {
             out.push(blank());
         }
     }
+    out.extend(alerts_block(app, report, w));
+    out
+}
+
+/// How alerts are set, in the Accounts view's label-and-value lines: whether they are on, what
+/// raises one, and where to change that. Read-only: the settings live in the config file.
+fn alert_lines(s: &AlertSettings, config_path: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if !s.enabled {
+        out.push(("Status", "Off. None are raised or logged.".to_string()));
+    } else {
+        let mut state = if s.desktop {
+            "On. Each is shown as a desktop notification and logged.".to_string()
+        } else {
+            "On, but only logged: desktop notifications are off.".to_string()
+        };
+        if let (true, Some(q)) = (s.desktop, &s.quiet_hours) {
+            state.push_str(&format!(" From {} to {} they are logged, not shown.", q.start, q.end));
+        }
+        out.push(("Status", state));
+        let low = {
+            let mut at: Vec<f64> = s.low_at.clone();
+            at.sort_by(|a, b| b.total_cmp(a));
+            let at: Vec<String> = at.iter().map(|v| format!("{}%", pct(*v))).collect();
+            match at.len() {
+                0 => "low".to_string(),
+                1 => format!("low at {}", at[0]),
+                n => format!("low at {} and {}", at[..n - 1].join(", "), at[n - 1]),
+            }
+        };
+        let kinds = [
+            (s.running_out, "running out early".to_string()),
+            (s.low, low),
+            (s.spent, "spent".to_string()),
+            (s.refilled, "refilled".to_string()),
+            (s.expiring_unused, "a weekly limit about to reset mostly unused".to_string()),
+            (s.extra_usage, "possible extra usage".to_string()),
+            (s.renewal, format!("renewals {} ahead", plural(s.renewal_days.max(0) as usize, "day", "days"))),
+        ];
+        let on: Vec<String> = kinds.iter().filter(|(on, _)| *on).map(|(_, t)| t.clone()).collect();
+        let raised = if on.is_empty() { "Nothing: every kind is switched off.".to_string() } else { capitalised(&on.join(", ")) + "." };
+        out.push(("Raised for", raised));
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let path = match config_path.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() => format!("~{rest}"),
+        _ => config_path.to_string(),
+    };
+    out.push(("Change them", format!("Add an \"alerts\" section to {path}. Every field is optional; the README lists them.")));
+    out.push(("See them", "drawdown alerts lists the latest. drawdown alerts test sends a sample.".to_string()));
+    out
+}
+
+fn alerts_block(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
+    let pal = &app.pal;
+    let lw = 14;
+    let mut out = section("Alerts", "Notices about your limits and renewals. Set in the config file.", w, pal);
+    for (name, value) in alert_lines(&app.alert_settings, &report.config_path) {
+        for (i, l) in wrap(&value, w.saturating_sub(lw)).into_iter().enumerate() {
+            let colour = if name == "See them" || name == "Status" { pal.ink } else { pal.ink2 };
+            out.push(
+                RowB::new()
+                    .cell(if i == 0 { name } else { "" }, lw, pal.fg(pal.ink3))
+                    .put(l, pal.fg(colour))
+                    .line(),
+            );
+        }
+    }
+    out.push(blank());
     out
 }
 
@@ -1473,5 +2540,459 @@ mod tests {
         assert_eq!(ordinal(22), "22nd");
         assert_eq!(clip("Antigravity", 6), "Antig…");
         assert_eq!(wrap("one two three", 8), vec!["one two", "three"]);
+    }
+
+    /* ------------------------------------------------- the sections added for the new data */
+
+    use crate::alerts::AlertKind;
+    use crate::model::{MonthUsage, ProjectUsage, UsageSlice};
+    use crate::route::tests::{account, bucket as rbucket, report, H, NOW};
+    use crate::windows::AccountWaste;
+
+    fn text(lines: &[L]) -> Vec<String> {
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    fn pal() -> Pal {
+        Pal::detect()
+    }
+
+    #[test]
+    fn columns_go_least_important_first_and_names_keep_their_room() {
+        // (width, rank): tokens, dollars, turns, share
+        let cols = [(12, 1), (14, 0), (10, 3), (8, 2)];
+        assert_eq!(table_fit(120, 20, 36, &cols), (36, vec![true, true, true, true]));
+        // 20 + 14 + 12 + 8 = 54: turns goes first.
+        assert_eq!(table_fit(60, 20, 36, &cols), (26, vec![true, true, false, true]));
+        // Then share, then tokens; dollars stay longest.
+        assert_eq!(table_fit(50, 20, 36, &cols), (24, vec![true, true, false, false]));
+        assert_eq!(table_fit(36, 20, 36, &cols), (22, vec![false, true, false, false]));
+        // A narrower, less important column does not jump the queue.
+        assert_eq!(table_fit(47, 20, 36, &[(14, 0), (20, 1), (5, 2)]), (33, vec![true, false, false]));
+
+        // Wide enough for every column: the names line up with the tables above.
+        assert_eq!(name_span(164, 25, 36, 120), (36, 36));
+        // Not wide enough: names take what the longest needs.
+        assert_eq!(name_span(114, 25, 36, 100), (27, 27));
+        // Narrow: names give way to the figures, but not below 18.
+        assert_eq!(name_span(78, 25, 26, 100), (18, 26));
+        assert_eq!(name_span(48, 6, 18, 100), (14, 14));
+    }
+
+    #[test]
+    fn rows_beyond_the_top_say_how_many_and_where_the_rest_are() {
+        assert_eq!(more_text(105, "project", "projects"), "105 more projects. All of them:");
+        assert_eq!(more_text(1, "session", "sessions"), "1 more session. All of them:");
+        let p = pal();
+        assert!(more_line(0, "project", "projects", "drawdown projects", 80, &p).is_empty());
+        // The command is never cut: it moves to its own line instead.
+        let narrow = text(&more_line(105, "project", "projects", "drawdown projects", 40, &p));
+        assert_eq!(narrow, vec!["105 more projects. All of them:", "drawdown projects"]);
+        let wide = text(&more_line(105, "project", "projects", "drawdown projects", 80, &p));
+        assert_eq!(wide, vec!["105 more projects. All of them: drawdown projects"]);
+    }
+
+    #[test]
+    fn account_names_fit_whole_then_count_the_rest() {
+        let names: Vec<String> = ["Shared Claude usage pool", "Work", "Codex Plus"].map(String::from).to_vec();
+        assert_eq!(names_fit(&names, 60), "Shared Claude usage pool, Work, Codex Plus");
+        assert_eq!(names_fit(&names, 40), "Shared Claude usage pool, Work +1");
+        assert_eq!(names_fit(&names, 27), "Shared Claude usage pool +2");
+        assert_eq!(names_fit(&names, 16), "Shared Claud… +2");
+        assert_eq!(names_fit(&[], 16), "");
+    }
+
+    #[test]
+    fn alert_bodies_keep_whole_sentences_or_none() {
+        let body = "At this pace it runs out on Fri at 02:27, 4d 11h before it resets. 24% left now.";
+        assert_eq!(sentences_fit(body, 200), body);
+        assert_eq!(sentences_fit(body, 70), "At this pace it runs out on Fri at 02:27, 4d 11h before it resets.");
+        assert_eq!(sentences_fit(body, 40), "");
+    }
+
+    fn short_report() -> DrawdownReport {
+        // C1 is nearly spent; C2, on the same provider, has room and resets in six hours; X1 on
+        // Codex resets in an hour untouched, so routing prefers it.
+        let mut r = report(vec![
+            account("c1", Provider::Claude, vec![rbucket("claude-7d", "Claude", "weekly", 5.0, Some(48 * H))]),
+            account("c2", Provider::Claude, vec![rbucket("claude-7d", "Claude", "weekly", 60.0, Some(6 * H))]),
+            account("x1", Provider::Codex, vec![rbucket("codex-primary", "Codex", "weekly", 100.0, Some(H))]),
+        ]);
+        r.routing = Some(crate::route::plan(&r, None, NOW));
+        r
+    }
+
+    #[test]
+    fn the_routing_line_is_told_apart_from_the_verdicts_swap() {
+        let r = short_report();
+        let v = verdict(Some(&r), None, NOW);
+        assert!(v.sub.ends_with(" C2 has at least 60% left: drawdown run c2"), "{}", v.sub);
+        let next = next_lines(&r, &v.sub, None);
+        assert!(!next.sub.contains("drawdown run"), "{}", next.sub);
+        assert_eq!(
+            next.lines,
+            vec![
+                ("Within Claude, C2 has at least 60% left:".to_string(), "drawdown run c2".to_string()),
+                ("Overall, X1 has the most room for the time left:".to_string(), "drawdown run x1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_routing_line_is_not_repeated_when_it_agrees_with_the_verdict() {
+        let mut r = report(vec![
+            account("c1", Provider::Claude, vec![rbucket("claude-7d", "Claude", "weekly", 5.0, Some(48 * H))]),
+            account("c2", Provider::Claude, vec![rbucket("claude-7d", "Claude", "weekly", 60.0, Some(6 * H))]),
+        ]);
+        r.routing = Some(crate::route::plan(&r, None, NOW));
+        let v = verdict(Some(&r), None, NOW);
+        let next = next_lines(&r, &v.sub, None);
+        assert_eq!(next.lines, vec![("C2 has at least 60% left:".to_string(), "drawdown run c2".to_string())]);
+    }
+
+    #[test]
+    fn the_routing_line_without_a_swap_and_with_one_provider_shown() {
+        let mut r = report(vec![
+            account("c1", Provider::Claude, vec![rbucket("claude-7d", "Claude", "weekly", 90.0, Some(140 * H))]),
+            account("x1", Provider::Codex, vec![rbucket("codex-primary", "Codex", "weekly", 100.0, Some(H))]),
+        ]);
+        r.routing = Some(crate::route::plan(&r, None, NOW));
+        let next = next_lines(&r, "The tightest limit is C1 weekly at 90%.", None);
+        assert_eq!(next.sub, "The tightest limit is C1 weekly at 90%.");
+        assert_eq!(
+            next.lines,
+            vec![("Overall, X1 has the most room for the time left:".to_string(), "drawdown run x1".to_string())]
+        );
+        // One Claude account: nothing to choose between.
+        assert!(next_lines(&r, "", Some(Provider::Claude)).lines.is_empty());
+        // No routing in the report: nothing said.
+        r.routing = None;
+        assert!(next_lines(&r, "", None).lines.is_empty());
+    }
+
+    #[test]
+    fn split_command_keeps_the_colon_with_the_words() {
+        assert_eq!(
+            split_command("Work has at least 71% left: drawdown run claude-2"),
+            ("Work has at least 71% left:".to_string(), "drawdown run claude-2".to_string())
+        );
+        assert_eq!(split_command("No account has room."), ("No account has room.".to_string(), String::new()));
+    }
+
+    fn alert(at: i64, account: &str) -> AlertRecord {
+        AlertRecord {
+            at: Utc.timestamp_millis_opt(at).single().unwrap().to_rfc3339(),
+            kind: AlertKind::Low,
+            account_id: account.into(),
+            bucket_id: None,
+            title: "t".into(),
+            body: "b".into(),
+            remaining_pct: None,
+            resets_at: None,
+            shown: true,
+            held: None,
+        }
+    }
+
+    #[test]
+    fn recent_alerts_are_the_last_day_newest_first_and_follow_the_filter() {
+        let mut r = short_report();
+        r.alerts = vec![alert(NOW - 30 * H, "c1"), alert(NOW - 2 * H, "c1"), alert(NOW - H, "x1")];
+        let all = alerts_today(&r, None, NOW);
+        assert_eq!(all.iter().map(|a| a.account_id.as_str()).collect::<Vec<_>>(), vec!["x1", "c1"]);
+        let claude = alerts_today(&r, Some(Provider::Claude), NOW);
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].account_id, "c1");
+        // None in the last day: the Overview shows nothing at all.
+        r.alerts = vec![alert(NOW - 30 * H, "c1")];
+        assert!(alerts_today(&r, None, NOW).is_empty());
+    }
+
+    #[test]
+    fn short_times_get_longer_with_age() {
+        let noon = Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).single().unwrap().timestamp_millis();
+        assert_eq!(short_time(noon - 3 * H, noon), "09:00");
+        assert_eq!(short_time(noon - 48 * H, noon), "Tue 12:00");
+        assert_eq!(short_time(noon - 10 * 24 * H, noon), "30 Nov");
+    }
+
+    fn window(unused: Option<f64>, dry: Option<f64>, at_least: bool, mid: bool) -> WindowRecord {
+        WindowRecord {
+            account_id: "a".into(),
+            bucket_id: "claude-7d".into(),
+            window: Some("weekly".into()),
+            all_models: true,
+            start_at: None,
+            reset_at: "2026-12-09T23:00:00Z".into(),
+            reset_exact: true,
+            reset_within_min: None,
+            unused_pct: unused,
+            last_reading_min_before_reset: 1.0,
+            ran_dry: if dry.is_some() { Some(true) } else { unused.map(|_| false) },
+            zero_at: None,
+            hours_at_zero: dry,
+            hours_at_zero_at_least: at_least,
+            readings: 10,
+            first_reading_at: "2026-12-09T17:00:00Z".into(),
+            coverage_pct: Some(3.5),
+            started_mid_window: mid,
+        }
+    }
+
+    #[test]
+    fn past_windows_say_what_the_readings_cannot_vouch_for() {
+        let n = |w: WindowRecord| past_note(&Past::Closed(&w), NOW);
+        assert_eq!(n(window(Some(0.0), Some(5.92), true, true)), "at least 5h 55m at zero");
+        assert_eq!(n(window(Some(0.0), Some(2.5), false, false)), "2h 30m at zero");
+        assert_eq!(n(window(None, None, false, false)), "no reading near reset");
+        assert_eq!(n(window(Some(49.0), None, false, true)), "from mid-window");
+        assert_eq!(n(window(Some(49.0), None, false, false)), "");
+        let dry = Past::Dry { since: NOW - 25 * H, before_readings: true };
+        assert_eq!(past_note(&dry, NOW), "at least 1d 1h at zero");
+        let dry = Past::Dry { since: NOW - 3 * H, before_readings: false };
+        assert_eq!(past_note(&dry, NOW), "3h 00m at zero so far");
+
+        assert_eq!(short_limit_name("Fable weekly on Home", "Home"), "Fable weekly");
+        assert_eq!(short_limit_name("Home weekly", "Home"), "Weekly");
+        assert_eq!(short_limit_name("Gemini 5-hour on Studio / Antigravity", "Studio / Antigravity"), "Gemini 5-hour");
+
+        // As many windows as fit, meters 6 to 12 wide.
+        assert_eq!(past_fit(3, 117, 3), (3, 12));
+        assert_eq!(past_fit(3, 48, 3), (2, 6));
+        assert_eq!(past_fit(3, 30, 3), (1, 12));
+        assert_eq!(past_fit(1, 10, 3), (1, 6));
+    }
+
+    fn waste_account(id: &str, provider: Provider, t: WasteTotals) -> AccountWaste {
+        AccountWaste {
+            account_id: id.into(),
+            label: id.to_uppercase(),
+            provider,
+            monthly_price_usd: Some(200.0),
+            totals: t,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn waste_totals_add_up_one_providers_accounts() {
+        let a = WasteTotals {
+            weekly_windows: 1,
+            avg_unused_weekly_pct: Some(40.0),
+            hours_at_zero: 2.0,
+            model_hours_at_zero: 0.0,
+            hours_at_zero_at_least: false,
+            est_unused_usd: Some(18.46),
+        };
+        let b = WasteTotals {
+            weekly_windows: 3,
+            avg_unused_weekly_pct: Some(20.0),
+            hours_at_zero: 1.0,
+            model_hours_at_zero: 5.0,
+            hours_at_zero_at_least: true,
+            est_unused_usd: Some(27.69),
+        };
+        let s = WasteSummary {
+            days: 30,
+            since: String::new(),
+            overall: WasteTotals { weekly_windows: 9, ..Default::default() },
+            accounts: vec![
+                waste_account("a", Provider::Claude, a),
+                waste_account("b", Provider::Claude, b),
+                waste_account("x", Provider::Codex, WasteTotals::default()),
+            ],
+            limits: vec![],
+            method: String::new(),
+        };
+        // Every account shown: the summary's own totals.
+        let (all, priced, n) = waste_totals(&s, None);
+        assert_eq!((all.weekly_windows, priced, n), (9, 2, 3));
+        let (t, priced, n) = waste_totals(&s, Some(Provider::Claude));
+        assert_eq!((t.weekly_windows, priced, n), (4, 2, 2));
+        // Weighted by resets: (40 + 3 × 20) / 4.
+        assert_eq!(t.avg_unused_weekly_pct, Some(25.0));
+        assert_eq!((t.hours_at_zero, t.model_hours_at_zero, t.hours_at_zero_at_least), (3.0, 5.0, true));
+        assert!((t.est_unused_usd.unwrap() - 46.15).abs() < 1e-9);
+        let (t, priced, _) = waste_totals(&s, Some(Provider::Codex));
+        assert_eq!((t.avg_unused_weekly_pct, t.est_unused_usd, priced), (None, None, 0));
+    }
+
+    #[test]
+    fn waste_figures_are_left_out_rather_than_shown_as_zero() {
+        let facts = waste_facts(&WasteTotals::default(), 0, 3);
+        assert_eq!(facts[0].1, "");
+        assert!(facts[0].2.starts_with("No weekly limit on all models has reset"));
+        assert_eq!(facts[1].1, "None");
+        assert_eq!(facts[1].2, "No limit on all models reached zero.");
+        assert_eq!(facts[2].1, "");
+
+        let t = WasteTotals {
+            weekly_windows: 1,
+            avg_unused_weekly_pct: Some(49.0),
+            hours_at_zero: 0.0,
+            model_hours_at_zero: 29.89,
+            hours_at_zero_at_least: true,
+            est_unused_usd: Some(22.62),
+        };
+        let facts = waste_facts(&t, 1, 5);
+        assert_eq!(facts[0].1, "49%");
+        assert!(facts[0].2.ends_with("averaged over 1 reset."));
+        assert!(facts[1].2.contains("sat at zero for at least 1d 5h while its account still worked"));
+        assert_eq!(facts[2].0, "Unused weekly capacity, estimated");
+        assert_eq!(facts[2].1, "About $23");
+        assert!(facts[2].2.ends_with("From 1 of 5 accounts; drawdown waste says why."));
+    }
+
+    fn slice(id: &str, tokens: u64, usd: f64) -> UsageSlice {
+        UsageSlice { id: id.into(), label: id.into(), total_tokens: tokens, turns: tokens / 10, api_rate_usd: usd }
+    }
+
+    #[test]
+    fn projects_under_a_filter_show_that_providers_part() {
+        let mut r = short_report();
+        r.breakdown.projects = vec![
+            ProjectUsage {
+                name: "big".into(),
+                total_tokens: 1000,
+                turns: 100,
+                api_rate_usd: 90.0,
+                share_pct: 90.0,
+                last_active: "2026-12-09T23:00:00Z".into(),
+                by_provider: vec![slice("claude", 900, 80.0), slice("codex", 100, 10.0)],
+                by_account: vec![slice("c1", 900, 80.0), slice("x1", 100, 10.0)],
+                ..Default::default()
+            },
+            ProjectUsage {
+                name: "small".into(),
+                total_tokens: 100,
+                turns: 10,
+                api_rate_usd: 10.0,
+                share_pct: 10.0,
+                last_active: "2026-12-08T23:00:00Z".into(),
+                by_provider: vec![slice("codex", 100, 10.0)],
+                by_account: vec![slice("x1", 100, 10.0)],
+                ..Default::default()
+            },
+        ];
+        let all = project_rows(&r, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].share, 90.0);
+        assert!(all[0].last.is_some());
+        assert_eq!(all[0].accounts, vec!["c1", "x1"]);
+
+        let codex = project_rows(&r, Some(Provider::Codex));
+        assert_eq!(codex.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["big", "small"]);
+        assert_eq!((codex[0].tokens, codex[0].usd, codex[0].share), (100, 10.0, 50.0));
+        assert_eq!(codex[0].accounts, vec!["x1"]);
+        // The project's last turn may have been on another provider, so it is not shown.
+        assert_eq!(codex[0].last, None);
+        assert_eq!(project_rows(&r, Some(Provider::Agy)), vec![]);
+    }
+
+    fn month(m: &str, parts: Vec<UsageSlice>) -> MonthUsage {
+        MonthUsage {
+            month: m.into(),
+            total_tokens: parts.iter().map(|s| s.total_tokens).sum(),
+            turns: parts.iter().map(|s| s.turns).sum(),
+            api_rate_usd: parts.iter().map(|s| s.api_rate_usd).sum(),
+            by_provider: parts,
+        }
+    }
+
+    #[test]
+    fn months_run_without_gaps_from_the_first_with_usage() {
+        let ledger = LedgerTotals {
+            by_month: vec![
+                month("2026-11", vec![slice("codex", 100, 1.0)]),
+                month("2027-01", vec![slice("claude", 300, 3.0)]),
+                month("2027-02", vec![slice("claude", 200, 2.0), slice("codex", 50, 0.5)]),
+            ],
+            ..Default::default()
+        };
+        let all = month_rows(&ledger, None);
+        assert_eq!(
+            all.iter().map(|m| (m.month.as_str(), m.tokens)).collect::<Vec<_>>(),
+            vec![("2026-11", 100), ("2026-12", 0), ("2027-01", 300), ("2027-02", 250)]
+        );
+        // Claude's history starts at its first month.
+        let claude = month_rows(&ledger, Some(Provider::Claude));
+        assert_eq!(claude.iter().map(|m| (m.month.as_str(), m.tokens)).collect::<Vec<_>>(), vec![("2027-01", 300), ("2027-02", 200)]);
+        assert!(month_rows(&LedgerTotals::default(), None).is_empty());
+
+        assert_eq!(month_label("2026-11", true), "Nov 2026");
+        assert_eq!(month_label("2026-12", false), "Dec");
+        assert_eq!(month_label("2027-01", false), "Jan 2027");
+    }
+
+    #[test]
+    fn thin_data_gets_one_calm_line_not_a_table() {
+        let p = pal();
+        let r = report(vec![]);
+        let app = App {
+            report: Some(r),
+            history: Vec::new(),
+            alert_settings: AlertSettings::default(),
+            view: View::Usage,
+            filter: None,
+            scroll: 0,
+            show_help: false,
+            refreshing: false,
+            last_refresh: Instant::now(),
+            updated: None,
+            interval_secs: 60,
+            tick: 0,
+            pal: p,
+        };
+        let r = app.report.as_ref().unwrap();
+        for (lines, says) in [
+            (by_project(&app, r, 100, NOW), "No usage recorded in a project folder in the last 30 days."),
+            (by_session(&app, r, 100, NOW), "No sessions recorded in the last 7 days."),
+            (by_month(&app, r, 100), "No usage recorded yet."),
+            (past_windows(&app, r, 100, NOW), "No window has reset since drawdown began recording."),
+        ] {
+            let t = text(&lines);
+            // Rule, title, blank, the line, blank: no heading row, no hairline, no dashes.
+            assert_eq!(t.len(), 5, "{t:?}");
+            assert!(t[3].starts_with(says), "{t:?}");
+            assert!(!t.iter().any(|l| l.contains('—') || l.starts_with('─')), "{t:?}");
+        }
+        assert!(recent_alerts(&app, r, 100, NOW).is_empty());
+
+        // One month in the ledger: a sentence, not a chart of one column.
+        let mut r1 = report(vec![]);
+        r1.breakdown.ledger = Some(LedgerTotals {
+            by_month: vec![month("2026-12", vec![slice("claude", 2_000_000, 1.5)])],
+            ..Default::default()
+        });
+        let t = text(&by_month(&app, &r1, 100));
+        assert_eq!(t.len(), 5, "{t:?}");
+        assert_eq!(t[3], "Only Dec 2026 so far: 2.00M tokens, $1.50 at API rates. Earlier months appear here as they pass.");
+    }
+
+    #[test]
+    fn alert_settings_read_back_in_plain_words() {
+        let on = alert_lines(&AlertSettings::default(), "/home/u/.config/drawdown/config.json");
+        assert_eq!(on[0], ("Status", "On. Each is shown as a desktop notification and logged.".to_string()));
+        assert!(on[1].1.starts_with("Running out early, low at 25% and 10%, spent,"));
+        assert!(on[1].1.ends_with("renewals 3 days ahead."));
+        assert_eq!(on[2].0, "Change them");
+
+        let quiet = AlertSettings {
+            quiet_hours: Some(crate::alerts::QuietHours { start: "22:00".into(), end: "08:00".into() }),
+            refilled: false,
+            renewal: false,
+            ..AlertSettings::default()
+        };
+        let l = alert_lines(&quiet, "c");
+        assert!(l[0].1.ends_with("From 22:00 to 08:00 they are logged, not shown."));
+        assert!(!l[1].1.contains("refilled") && !l[1].1.contains("renewals"));
+
+        let logged = AlertSettings { desktop: false, ..AlertSettings::default() };
+        assert_eq!(alert_lines(&logged, "c")[0].1, "On, but only logged: desktop notifications are off.");
+
+        let off = AlertSettings { enabled: false, ..AlertSettings::default() };
+        let l = alert_lines(&off, "c");
+        assert_eq!(l[0], ("Status", "Off. None are raised or logged.".to_string()));
+        assert_eq!(l.len(), 3);
     }
 }

@@ -296,6 +296,98 @@ pub fn load_history_thinned(days: i64) -> Vec<HistoryPoint> {
     kept.into_iter().map(|(_, pt)| pt).collect()
 }
 
+/* ------------------------------------------------------------- last reading */
+// The whole report from the most recent reading, saved by `collect_and_record` after every one, so
+// `drawdown line`, the menu bar and scripts can answer at once without collecting.
+
+pub fn last_report_path() -> PathBuf {
+    data_dir().join("last_report.json")
+}
+
+/// The saved report and how long ago it was written.
+pub struct LastReport {
+    pub report: DrawdownReport,
+    pub written_at: std::time::SystemTime,
+    pub age: std::time::Duration,
+}
+
+/// Saves the report atomically: a reader finds the previous file or this one, never a mix.
+pub fn save_last_report(report: &DrawdownReport) -> Result<()> {
+    save_last_report_to(&last_report_path(), report)
+}
+
+pub fn load_last_report() -> Option<LastReport> {
+    load_last_report_from(&last_report_path())
+}
+
+/// When the saved report was last written, without reading it. (The menu bar polls this, and it
+/// is macOS only.)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn last_report_written_at() -> Option<std::time::SystemTime> {
+    fs::metadata(last_report_path()).ok()?.modified().ok()
+}
+
+fn save_last_report_to(path: &Path, report: &DrawdownReport) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // A temporary name no other writer uses, so two pollers saving at once cannot mix their bytes.
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}-{seq}.tmp", std::process::id()));
+    let written = fs::write(&tmp, serde_json::to_vec(report)?).and_then(|_| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("Failed to save the last reading to {}", path.display()))
+}
+
+fn load_last_report_from(path: &Path) -> Option<LastReport> {
+    let written_at = fs::metadata(path).ok()?.modified().ok()?;
+    let report = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let age = std::time::SystemTime::now().duration_since(written_at).unwrap_or_default();
+    Some(LastReport { report, written_at, age })
+}
+
+#[cfg(test)]
+mod last_report_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_reading_is_saved_whole_and_read_back_with_its_age() {
+        let dir = std::env::temp_dir().join(format!("drawdown-last-report-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("last_report.json");
+        assert!(load_last_report_from(&path).is_none());
+
+        // Built from JSON so fields added to the report later take their defaults here.
+        let totals = crate::providers::compute_totals_on_date(
+            &mut [],
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+        );
+        let report: DrawdownReport = serde_json::from_value(serde_json::json!({
+            "generated_at": "2026-12-10T09:00:00Z",
+            "config_path": "/home/u/.config/drawdown/config.json",
+            "totals": totals,
+            "accounts": [],
+        }))
+        .unwrap();
+        save_last_report_to(&path, &report).unwrap();
+        save_last_report_to(&path, &report).unwrap();
+        let back = load_last_report_from(&path).unwrap();
+        assert_eq!(back.report.generated_at, "2026-12-10T09:00:00Z");
+        assert!(back.age < std::time::Duration::from_secs(60));
+        // Only the report is left behind: no temporary files.
+        let names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("last_report.json")]);
+
+        // A file cut short is treated as missing rather than read as nonsense.
+        fs::write(&path, b"{\"generated_at\":").unwrap();
+        assert!(load_last_report_from(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 pub fn slugify(input: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;

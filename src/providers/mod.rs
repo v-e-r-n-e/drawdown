@@ -78,6 +78,8 @@ fn is_executable(path: &Path) -> bool {
 pub async fn collect_and_record(accounts: &[AccountConfig], config_path: &Path) -> DrawdownReport {
     let report = collect_all(accounts, config_path).await;
     let _ = crate::config::append_history(&report);
+    // The snapshot `drawdown line` and the menu bar read instead of collecting.
+    let _ = crate::config::save_last_report(&report);
     report
 }
 

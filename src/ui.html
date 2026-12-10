@@ -275,6 +275,8 @@
 
   .logo { width: 1em; height: 1em; flex: none; fill: currentColor; vertical-align: -0.14em; }
   .logo.claude { color: var(--claude); } .logo.agy { color: var(--agy); }
+  /* API and local accounts have no maker's mark: a square of their chart colour stands in. */
+  .logo.api { color: var(--api); } .logo.local { color: var(--local); }
   td .logo, .linkish .logo { margin-right: 9px; font-size: 1.05em; }
 
   .group { margin-top: clamp(26px, 3vw, 40px); }
@@ -386,6 +388,7 @@
   td.nw { white-space: nowrap; }
   td.neg { color: var(--crit); }
   tr.sum td { font-weight: 700; border-top: 1px solid var(--rule-2); border-bottom: 3px double var(--rule-2); }
+  tr.sum td small { font-weight: 400; }
   tr.band td { padding-top: 26px; font: 700 20px/1 var(--cond); border-bottom-color: var(--rule-2); }
   tr.band .chip { display: inline-block; margin-right: 9px; }
   th button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
@@ -501,6 +504,20 @@
   .note strong { color: var(--ink); font-weight: 600; }
   .show-more { margin-top: 16px; font-size: 15px; font-weight: 600; }
 
+  /* Records: a personal record book. Each record is the record board's figure, the mark large and
+     right-aligned so the marks line up, with what it is and when beside it. Two to a row. */
+  .records { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--gap); border-top: 1px solid var(--rule-2); }
+  .rec { display: grid; grid-template-columns: minmax(176px, max-content) minmax(0, 1fr); column-gap: 24px; align-items: baseline; padding: 22px 0 20px; border-bottom: 1px solid var(--rule); }
+  .rec-v { font: 700 46px/0.84 var(--xcond); text-align: right; white-space: nowrap; }
+  .rec-v small { font-size: 0.6em; font-weight: 600; margin-left: 2px; }
+.rec-v small.x { font-size: 0.78em; margin-left: 1px; }
+  .rec h3 { font: 600 17px/1.25 var(--text); }
+  .rec-meta { display: block; margin-top: 3px; font-size: 14.5px; line-height: 1.35; color: var(--ink-2); }
+  .rec-now { display: block; margin-top: 7px; font-size: 14.5px; line-height: 1.35; font-weight: 600; }
+  .rec-none { margin-top: 6px; }
+  .rec-none .alert-line > div { font-weight: 600; color: var(--ink-2); }
+  .rec-none .alert-line p { font-size: 14.5px; }
+
   /* ---------- Budget ---------- */
   .month { margin-top: 8px; }
   .flags { position: relative; height: var(--flags, 64px); }
@@ -549,6 +566,10 @@
   .msg { padding-left: 14px; border-left: 3px solid var(--rule-2); color: var(--ink-2); text-wrap: pretty; }
   .msg.is-warn { border-left-color: var(--warn); color: var(--ink); }
   .msg code { white-space: normal; }
+  /* What the provider itself says, on an API or local account's row: one line under the name. */
+  .acct-says { margin: -6px 0 0; padding: 0 0 16px 22px; font-size: 15px; line-height: 1.45; color: var(--ink-2); max-width: 96ch; text-wrap: pretty; }
+  .acct-says strong { color: var(--ink); font-weight: 600; }
+  td code.path { white-space: normal; overflow-wrap: anywhere; }
   .steps { counter-reset: step; display: grid; gap: 18px; max-width: 820px; padding: 0; margin: 0; list-style: none; }
   .steps li { counter-increment: step; display: grid; grid-template-columns: 34px 1fr; }
   .steps li::before { content: counter(step); font: 700 26px/1 var(--xcond); color: var(--ink-2); }
@@ -610,6 +631,7 @@
     .acct-row > .acct-state { grid-column: 1; padding-left: 22px; }
     .acct-row > .acct-actions { grid-column: 2; grid-row: 1; }
     .acct-more { grid-template-columns: 1fr; }
+    .records { grid-template-columns: 1fr; }
   }
   @media (max-width: 760px) {
     .group-head, .acct-block { grid-template-columns: 1fr; row-gap: 14px; }
@@ -619,6 +641,9 @@
     .win-label { display: block; font-size: 14px; color: var(--ink-2); margin-bottom: 6px; grid-column: 1 / -1; }
     .cell-none { display: none; }
     .alert-line { grid-template-columns: 1fr; row-gap: 2px; }
+    .rec { grid-template-columns: 1fr; row-gap: 12px; padding: 20px 0 18px; }
+    .rec-v { text-align: left; font-size: 42px; }
+    .acct-says { padding-left: 22px; }
     .resets li { grid-template-columns: 136px minmax(0, 1fr) 42px; column-gap: 12px; }
     .fields { grid-template-columns: 1fr; }
     .stamp { display: none; }
@@ -907,7 +932,46 @@ const PROVIDERS = {
 // log sources in the config, so they join only the usage, budget, history and accounts views.
 const PROVIDER_ORDER = ['claude', 'codex', 'agy'];
 const USAGE_ORDER = [...PROVIDER_ORDER, 'api', 'local'];
+// A provider's name on a chart of dollars: an API account's dollars are what it was charged.
+function seriesName(p, dollars) { return dollars && p === 'api' ? 'API, as charged' : PROVIDERS[p]?.name || p; }
 function isMetered(snap) { return snap.account.provider === 'api' || snap.account.provider === 'local'; }
+const isApi = s => s.account.provider === 'api';
+const isLocal = s => s.account.provider === 'local';
+// Turns from the log sources that no account claims sit on this account (an `api` one, with no dollars).
+const UNCLAIMED_ID = 'unassigned-usage';
+const isUnclaimed = s => s.account.id === UNCLAIMED_ID;
+const SERVICES = { openrouter: 'OpenRouter', fireworks: 'Fireworks', venice: 'Venice' };
+// Who `reported` figures come from: "OpenRouter", or "the server" for a metrics URL.
+function reportedBy(rep, start) {
+  const s = rep?.source;
+  if (s === 'metrics') return start ? 'The server' : 'the server';
+  return SERVICES[s] || (s ? cap(s) : start ? 'The provider' : 'the provider');
+}
+// What an API account's dollars rest on, in the order drawdown prices a turn:
+// "$41.20 charged, $3.10 at list price, 12 turns with no price".
+function basisText(c) {
+  if (!c) return '';
+  return [
+    c.logged_turns > 0 ? `${usd(c.logged_usd, 2)} charged` : '',
+    c.configured_turns > 0 ? `${usd(c.configured_usd, 2)} at the price you set` : '',
+    c.list_turns > 0 ? `${usd(c.list_usd, 2)} at list price` : '',
+    c.unpriced_turns > 0 ? `${plural(c.unpriced_turns, 'turn')} with no price` : '',
+  ].filter(Boolean).join(', ');
+}
+// Dollars API accounts were charged in one usage period, out of a total that also holds
+// subscription usage at API rates.
+function chargedIn(snaps, period) {
+  return snaps.filter(s => isApi(s) && !isUnclaimed(s)).reduce((a, s) => a + (s.usage?.[period]?.estimated_api_value_usd || 0), 0);
+}
+// A usage figure's dollars, each kind named: "$1,733 at API rates, $41.20 charged". Local models
+// and unclaimed turns add none, so a figure that is only theirs has no dollars at all.
+function moneyText(total, charged, digits) {
+  const d = v => usd(v, digits ?? (v < 100 ? 2 : 0)), rates = total - charged;
+  return [rates > 0.005 ? `${d(rates)} at API rates` : '', charged > 0.005 ? `${d(charged)} charged` : ''].filter(Boolean).join(', ');
+}
+function andList(xs) { return xs.length < 2 ? (xs[0] || '') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`; }
+// A path with the home folder as ~.
+function homeless(p) { return String(p || '').replace(/^\/(?:Users|home)\/[^/]+/, '~'); }
 const TYPES = [
   ['output', 'Output', 'output_tokens'],
   ['input', 'Input', 'input_tokens'],
@@ -1063,7 +1127,10 @@ function allLimits(r) {
   }
   return out;
 }
-function logo(prov) { return `<svg class="logo ${prov}" aria-hidden="true"><use href="#logo-${prov}"/></svg>`; }
+function logo(prov) {
+  if (!PROVIDER_ORDER.includes(prov)) return `<svg class="logo ${esc(prov)}" viewBox="0 0 24 24" aria-hidden="true"><rect x="7.5" y="7.5" width="9" height="9"/></svg>`;
+  return `<svg class="logo ${prov}" aria-hidden="true"><use href="#logo-${prov}"/></svg>`;
+}
 // Claude Code's default profile, when several logins take turns in it (see claude_shared_profile).
 function shared(r) { return (r || S.report)?.claude_shared_profile || null; }
 function isPool(snap, r) { const sp = shared(r); return !!sp && !!sp.unassigned_account_id && snap.account.id === sp.unassigned_account_id; }
@@ -1080,6 +1147,11 @@ function byProvider(accounts, order = PROVIDER_ORDER) {
   return order.map(p => [p, accounts.filter(s => s.account.provider === p)]).filter(([, list]) => list.length);
 }
 function stateOf(snap) {
+  if (isMetered(snap)) {
+    const n = snap.usage?.last_30d?.turns || 0;
+    return n > 0 ? ['In use', 'ok', `Counted from the log sources at every reading: ${plural(n, 'turn')} in the last 30 days.`]
+      : ['No recent use', 'idle', 'No turn in the log sources has matched it in the last 30 days.'];
+  }
   switch (snap.auth_status) {
     case 'live_oauth': return ['Live', 'ok', 'Limits are read straight from the provider.'];
     case 'local_and_hook': return ['Live', 'ok', 'Limits come from this profile\'s own CLI: after each turn, and on request when it is idle.'];
@@ -1190,11 +1262,15 @@ function verdict(r) {
       : { head: 'Nothing to track yet.', sub: 'Connect an account and drawdown starts tracking its limits, usage and cost.', actions: true };
   }
   const limits = allLimits(r);
-  const silent = real(r).filter(s => !(s.buckets || []).length);
+  // API and local accounts have no limits, so they are never "silent".
+  const plans = real(r).filter(s => !isMetered(s));
+  const silent = plans.filter(s => !(s.buckets || []).length);
   const aside = silent.length
     ? `<p class="aside"><a href="#accounts">${plural(silent.length, 'account has', 'accounts have')} no live reading</a>, so ${silent.length === 1 ? 'it is' : 'they are'} not counted here.</p>` : '';
+  const record = recordToday(r);
   if (!limits.length) {
-    return { head: 'No live limits yet.', sub: `${plural(real(r).length, 'account is', 'accounts are')} set up, but none has reported a limit. <a href="#accounts">See what each one needs</a>.` };
+    if (!plans.length) return { head: 'No limits to watch.', sub: 'API and local accounts are billed per token or run on your own hardware, so they have no limits. <a href="#usage">Their usage is under Usage</a>.', record };
+    return { head: 'No live limits yet.', sub: `${plural(plans.length, 'account is', 'accounts are')} set up, but none has reported a limit. <a href="#accounts">See what each one needs</a>.`, record };
   }
   const order = { spent: 0, crit: 1, warn: 2, ok: 3 };
   const sorted = limits.slice().sort((a, b) => order[a.status] - order[b.status] || a.b.remaining_percent - b.b.remaining_percent);
@@ -1221,13 +1297,13 @@ function verdict(r) {
   const next = route ? route.html : '';
 
   if (worst.status === 'ok') {
-    return { head: 'Plenty of room.', sub: `The tightest limit is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`, aside, next };
+    return { head: 'Plenty of room.', sub: `The tightest limit is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`, aside, next, record };
   }
   const cls = spent.length || limits.some(x => x.status === 'crit') ? 'is-crit' : 'is-warn';
   let head;
   if (spent.length + low.length === 1) {
     head = worst.status === 'spent' ? `${limitName(worst)} is spent.` : `${limitName(worst)} is down to ${pct(worst.b.remaining_percent)}%.`;
-    return { head, cls, sub: `${resets(worst)}${swap}`, aside, next };
+    return { head, cls, sub: `${resets(worst)}${swap}`, aside, next, record };
   }
   const parts = [];
   if (spent.length) parts.push(`${plural(spent.length, 'limit')} spent`);
@@ -1236,7 +1312,7 @@ function verdict(r) {
   const lead = worst.status === 'spent'
     ? `${esc(limitName(worst))} is used up. ${resets(worst)}`
     : `Lowest is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`;
-  return { head: head[0].toUpperCase() + head.slice(1), cls, sub: `${lead}${swap}`, aside, next };
+  return { head: head[0].toUpperCase() + head.slice(1), cls, sub: `${lead}${swap}`, aside, next, record };
 }
 
 // The routing suggestion (`drawdown next`): the account with the most room for the time left,
@@ -1349,22 +1425,48 @@ function recentAlerts(r) {
   </div>`;
 }
 
+// The month's spend in its parts. Subscriptions (and any fixed fee on an API account), each local
+// account's monthly cost, what API accounts charge per token, and metered use on plans. "So far"
+// is the accrued spend; the parts add up to the report's totals by construction.
+function monthSpend(r) {
+  const p = r.totals.projection, ts = r.totals.token_spend;
+  const locals = r.accounts.filter(s => isLocal(s) && s.effective_monthly_cost_usd > 0);
+  const local = { month: locals.reduce((a, s) => a + s.effective_monthly_cost_usd, 0), mtd: locals.reduce((a, s) => a + (s.token_spend?.actual_spend_mtd_usd || 0), 0) };
+  const usage = { month: p.usage_charges_projected_usd || 0, mtd: p.usage_charges_mtd_usd || 0 };
+  const extra = Math.max(0, (p.projected_variable_overage_usd || 0) - usage.month);
+  const subs = { month: Math.max(0, (p.fixed_monthly_subscriptions_usd || 0) - local.month), mtd: Math.max(0, (ts.actual_spend_mtd_usd || 0) - local.mtd - usage.mtd) };
+  return { subs, locals, local, usage, extra, reported: p.usage_charges_reported_usd, basis: p.usage_charges_basis };
+}
+// "$800 in subscriptions, $40 for local models and about $38 in usage charges", or null when the
+// month is subscriptions alone.
+function monthParts(ms) {
+  const parts = [
+    ms.subs.month > 0.005 ? `${usd(ms.subs.month)} in subscriptions` : '',
+    ms.local.month > 0.005 ? `${usd(ms.local.month)} for local models` : '',
+    ms.usage.month > 0.005 ? `about ${usd(ms.usage.month)} in usage charges` : '',
+    ms.extra > 0.005 ? `about ${usd(ms.extra)} of metered use on plans` : '',
+  ].filter(Boolean);
+  return parts.length > 1 || (parts.length === 1 && ms.subs.month <= 0.005) ? andList(parts) : null;
+}
+
 function trioHtml(r) {
   const t = r.totals, p = t.projection, ts = t.token_spend;
   const next = (p.upcoming_renewals || [])[0];
+  const parts = monthParts(monthSpend(r));
   const monthNote = [
-    p.projected_variable_overage_usd > 0.005
-      ? `${usd(p.fixed_monthly_subscriptions_usd)} in subscriptions plus about ${usd(p.projected_variable_overage_usd)} of metered use.`
+    parts ? `${cap(parts)}.`
       : p.fixed_monthly_subscriptions_usd > 0 ? `All of it subscriptions. Day ${p.day_of_month} of ${p.days_in_month}.` : 'No monthly prices are set yet.',
     next ? `Next charge is <strong>${esc(next.label)}, ${usd(next.amount_usd)}</strong>, ${next.days_until === 0 ? 'today' : `in ${plural(next.days_until, 'day')}`}.` : '',
   ].filter(Boolean).join(' ');
 
-  const paid = ts.actual_spend_30d_usd, worth = ts.api_rate_30d_usd;
+  const paid = ts.actual_spend_30d_usd, worth = ts.api_rate_30d_usd, charged = chargedIn(r.accounts, 'last_30d');
   let valueNum, valueNote, neg = false;
   if (paid > 0 && worth > 0) {
     valueNum = timesBig(worth / paid);
     neg = worth < paid;
-    valueNote = `${usd(worth)} of usage at API rates for ${usd(paid)} paid. ` +
+    valueNote = (charged > 0.005
+      ? `${usd(worth - charged)} of usage at API rates and ${usd(charged)} charged on API accounts, for ${usd(paid)} paid. `
+      : `${usd(worth)} of usage at API rates for ${usd(paid)} paid. `) +
       (neg ? `That is <strong>${usd(paid - worth)} more</strong> than paying per token.` : `That is <strong>${usd(worth - paid)} less</strong> than paying per token.`);
   } else if (worth > 0) {
     valueNum = usdShort(worth);
@@ -1402,7 +1504,7 @@ function trioHtml(r) {
       <h3>Tokens<small>last 30 days</small></h3>
       <span class="fact-num">${tok(ts.last_30d.total_tokens)}</span>
       ${spark}
-      <p>${plural(ts.last_30d.turns, 'turn')}. Today so far: ${tok(ts.today.total_tokens)} tokens, ${usd(ts.api_rate_today_usd)} at API rates.${poolNote}</p>
+      <p>${plural(ts.last_30d.turns, 'turn')}. Today so far: ${tok(ts.today.total_tokens)} tokens${(m => m ? ', ' + m : '')(moneyText(ts.api_rate_today_usd, chargedIn(r.accounts, 'today')))}.${poolNote}</p>
       <a class="more" href="#usage">Break usage down</a>
     </div>
     </div>
@@ -1417,7 +1519,7 @@ function viewOverview(r) {
     <button class="btn" data-act="add">Add by hand</button></div>` : '';
   return `<section class="verdict ${v.cls || ''}">
       <h1>${esc(v.head)}</h1>
-      <p>${v.sub}</p>${v.next ? `<p class="aside">${v.next}</p>` : ''}${v.aside || ''}${actions}
+      <p>${v.sub}</p>${v.next ? `<p class="aside">${v.next}</p>` : ''}${v.record ? `<p class="aside">${v.record}</p>` : ''}${v.aside || ''}${actions}
     </section>
     ${r.accounts.length ? boardHtml(r) + trioHtml(r) : ''}`;
 }
@@ -1649,9 +1751,10 @@ function viewBudget(r) {
   const t = r.totals, p = t.projection, ts = t.token_spend;
   const monthName = new Date().toLocaleDateString([], { month: 'long' });
   const renewals = p.upcoming_renewals || [];
+  const ms = monthSpend(r), parts = monthParts(ms);
   const lead = p.projected_monthly_spend_usd > 0
     ? `${monthName} is on course for <strong>${usd(p.projected_monthly_spend_usd)}</strong>` +
-      (p.projected_variable_overage_usd > 0.005 ? `: ${usd(p.fixed_monthly_subscriptions_usd)} fixed and about ${usd(p.projected_variable_overage_usd)} metered.` : ', all of it fixed subscriptions.')
+      (parts ? `: ${parts}.` : p.projected_variable_overage_usd > 0.005 ? `: ${usd(p.fixed_monthly_subscriptions_usd)} fixed and about ${usd(p.projected_variable_overage_usd)} metered.` : ', all of it fixed subscriptions.')
     : 'Set a monthly price on each account and drawdown will project the month.';
 
   const renewRows = renewals.length ? `<div class="table-wrap"><table>
@@ -1674,11 +1777,30 @@ function viewBudget(r) {
     : `<p class="empty">Nothing to split yet.</p>`;
 
   // Paid versus worth, account by account.
-  const valueRows = byProvider(r.accounts, USAGE_ORDER).map(([prov, snaps]) => {
+  // Turns no account claims have neither a price nor a payer, so they are not in this comparison.
+  const valueRows = byProvider(r.accounts.filter(s => !isUnclaimed(s)), USAGE_ORDER).map(([prov, snaps]) => {
     const rows = snaps.map(s => {
       const x = s.token_spend || {}, paid = x.actual_spend_30d_usd || 0, worth = x.api_rate_30d_usd || 0, diff = worth - paid;
       const cyc = s.account.billing_cycle;
       const price = cyc === 'pay_as_you_go' ? 'Metered' : cyc === 'free' ? 'Free' : s.effective_monthly_cost_usd > 0 ? usd(s.effective_monthly_cost_usd) + (s.cost_is_auto ? '<small>from the plan</small>' : '') : '<span class="dim">Not set</span>';
+      const name = `<td class="strong"><a href="#accounts/${encodeURIComponent(s.account.id)}">${esc(s.account.label)}</a><small>${esc(planOf(s))}</small></td>`;
+      // An API account's usage is already priced at what it cost, so it has no return to
+      // compare; a local model has no per-token price at all. Neither gets a dollar it does not have.
+      if (isApi(s)) {
+        const basis = basisText(s.usage?.last_30d?.cost);
+        return `<tr>${name}
+        <td class="n">${price}</td>
+        <td class="n">${usd(paid, 2)}${basis ? `<small>${esc(basis)}</small>` : ''}</td>
+        <td class="n dim">${paid > 0.005 ? 'the same, as charged' : ''}</td><td></td><td></td>
+        <td class="n dim">${x.actual_per_mtok_30d_usd != null ? usd(x.actual_per_mtok_30d_usd, 2) : ''}</td><td></td></tr>`;
+      }
+      if (isLocal(s)) {
+        return `<tr>${name}
+        <td class="n">${price}</td>
+        <td class="n">${usd(paid, 2)}</td>
+        <td class="n dim">no per-token price</td><td></td><td></td>
+        <td class="n dim">${x.actual_per_mtok_30d_usd != null && s.usage?.last_30d?.total_tokens > 0 ? usd(x.actual_per_mtok_30d_usd, 2) : ''}</td><td></td></tr>`;
+      }
       return `<tr>
         <td class="strong"><a href="#accounts/${encodeURIComponent(s.account.id)}">${esc(s.account.label)}</a><small>${esc(planOf(s))}</small></td>
         <td class="n">${price}</td>
@@ -1691,11 +1813,11 @@ function viewBudget(r) {
     }).join('');
     return `<tr class="band"><td colspan="8">${logo(prov)}${esc(PROVIDERS[prov].name)}</td></tr>${rows}`;
   }).join('');
-  const diffAll = ts.savings_30d_usd || 0;
+  const diffAll = ts.savings_30d_usd || 0, charged30 = chargedIn(r.accounts, 'last_30d');
   const valueTable = r.accounts.length ? `<div class="table-wrap"><table>
       <thead><tr><th>Account</th><th class="n">Per month</th><th class="n">Paid, 30 days</th><th class="n">Worth at API rates</th><th class="n">Return</th><th class="n">Difference</th><th class="n">Paid per M tokens</th><th class="n">API per M tokens</th></tr></thead>
       <tbody>${valueRows}
-        <tr class="sum"><td>All accounts</td><td class="n">${usd(t.total_monthly_cost_usd)}</td><td class="n">${usd(ts.actual_spend_30d_usd, 2)}</td><td class="n">${usd(ts.api_rate_30d_usd, 2)}</td>
+        <tr class="sum"><td>All accounts</td><td class="n">${usd(t.total_monthly_cost_usd)}</td><td class="n">${usd(ts.actual_spend_30d_usd, 2)}</td><td class="n">${usd(ts.api_rate_30d_usd, 2)}${charged30 > 0.005 ? `<small>${usd(charged30, 2)} of it charged on API accounts</small>` : ''}</td>
           <td class="n">${ts.actual_spend_30d_usd > 0 && ts.api_rate_30d_usd > 0 ? times(ts.api_rate_30d_usd / ts.actual_spend_30d_usd) : '–'}</td>
           <td class="n ${diffAll < 0 ? 'neg' : ''}">${(diffAll > 0 ? '+' : '') + usd(diffAll, 2)}</td>
           <td class="n">${ts.actual_per_mtok_30d_usd != null ? usd(ts.actual_per_mtok_30d_usd, 2) : '–'}</td><td class="n">${ts.api_per_mtok_30d_usd != null ? usd(ts.api_per_mtok_30d_usd, 2) : '–'}</td></tr>
@@ -1712,6 +1834,11 @@ function viewBudget(r) {
     : 'No usage in the last 7 days, so there is no pace to project from.';
 
   const credits = r.accounts.flatMap(s => (s.credits || []).map(c => ({ s, c })));
+  // A balance an API provider reports for itself sits with the other balances.
+  for (const s of r.accounts) {
+    const rep = s.reported;
+    if (rep && !rep.error && rep.balance_usd != null) credits.push({ s, c: { label: `${reportedBy(rep)} credit`, remaining: rep.balance_usd, unit: 'USD', source: 'reported', fetched_at: rep.fetched_at } });
+  }
   const creditBlock = credits.length ? `<section class="block">
       <div class="block-head"><h2>Balances and credits</h2></div>
       <div class="table-wrap"><table>
@@ -1720,19 +1847,59 @@ function viewBudget(r) {
           const isUsd = String(c.unit).toUpperCase() === 'USD';
           const left = c.unlimited ? 'Unlimited' : isUsd ? usd(c.remaining, 2) : `${Math.round(c.remaining).toLocaleString()} ${esc(c.unit)}`;
           const share = c.total > 0 ? Math.max(0, Math.min(100, c.remaining / c.total * 100)) : null;
+          const source = c.source === 'manual' ? 'Entered by hand' : c.source === 'reported' ? `Reported by ${esc(reportedBy(s.reported))}${c.fetched_at ? `, ${esc(sinceText(c.fetched_at))}` : ''}` : 'Reported live';
           return `<tr><td class="strong">${esc(c.label || 'Credits')}</td><td>${esc(s.account.label)}</td><td class="n strong">${left}</td>
-            <td>${share != null ? `<span class="bar" style="width:calc(100% - 96px)"><i style="width:${share.toFixed(1)}%"></i></span> <span class="sub" style="display:inline">of ${isUsd ? usd(c.total) : Math.round(c.total).toLocaleString()}</span>` : '<span class="dim">–</span>'}</td>
-            <td class="dim">${c.source === 'manual' ? 'Entered by hand' : 'Reported live'}</td></tr>`;
+            <td>${share != null ? `<span class="bar" style="width:calc(100% - 96px)"><i style="width:${share.toFixed(1)}%"></i></span> <span class="sub" style="display:inline">of ${isUsd ? usd(c.total) : Math.round(c.total).toLocaleString()}</span>` : ''}</td>
+            <td class="dim">${source}</td></tr>`;
         }).join('')}</tbody></table></div>
     </section>` : '';
 
+  // The month's spend line by line, once it is more than subscriptions: each local account's
+  // monthly cost, and what API accounts charge per token beside the providers' own figure.
+  const apis = r.accounts.filter(s => isApi(s) && !isUnclaimed(s));
+  let spendBlock = '';
+  // API accounts with nothing charged yet add no line: a row of zeros says nothing.
+  if (ms.locals.length || ms.usage.month > 0.005 || ms.usage.mtd > 0.005) {
+    const total = { mtd: ts.actual_spend_mtd_usd || 0, month: p.projected_monthly_spend_usd || 0 };
+    const share = v => total.month > 0 ? Math.max(0, Math.min(100, v / total.month * 100)) : 0;
+    const line = (name, sub, mtd, month, c, mtdNote) => `<tr>
+        <td class="strong" style="min-width:220px">${name}${sub ? `<small>${sub}</small>` : ''}</td>
+        <td class="n">${usd(mtd, 2)}${mtdNote ? `<small>${mtdNote}</small>` : ''}</td>
+        <td class="n strong">${usd(month, 2)}</td>
+        <td class="share"><span class="bar"><i style="${c ? `--c:var(--${c});` : ''}width:${share(month).toFixed(1)}%"></i></span><span>${pct(share(month), 1)}%</span></td></tr>`;
+    const plans = r.accounts.filter(s => !isMetered(s) && !isPool(s, r) && s.effective_monthly_cost_usd > 0).length;
+    const rows = [];
+    // Metered use on a plan (extra usage, a pay-as-you-go plan) accrues with the plans, so it is
+    // counted on their line.
+    const extra = ms.extra > 0.005 ? `about ${usd(ms.extra)} of it metered use on plans` : '';
+    if (ms.subs.month + ms.extra > 0.005 || ms.subs.mtd > 0.005) rows.push(line('Subscriptions', [plans ? plural(plans, 'plan') : '', extra].filter(Boolean).join(', '), ms.subs.mtd, ms.subs.month + ms.extra));
+    for (const s of ms.locals) rows.push(line(esc(s.account.label), 'Local models, a fixed monthly cost', s.token_spend?.actual_spend_mtd_usd || 0, s.effective_monthly_cost_usd, 'local'));
+    if (ms.usage.month > 0.005 || ms.usage.mtd > 0.005) {
+      const basis = basisText(ms.basis);
+      rows.push(line('Usage charges', `${apis.length ? plural(apis.length, 'API account') : 'Billed per token'}${basis ? `: ${esc(basis)}` : ''}`, ms.usage.mtd, ms.usage.month, 'api'));
+    }
+    const repNote = ms.reported != null && Math.abs(ms.reported - ms.usage.mtd) >= 0.005
+      ? `<p class="note">The providers put this month's usage charges at <strong>${usd(ms.reported, 2)}</strong>, ${usd(Math.abs(ms.reported - ms.usage.mtd), 2)} ${ms.reported > ms.usage.mtd ? 'more' : 'less'} than the logs drawdown reads account for. The totals here count the logs.</p>` : '';
+    spendBlock = `<section class="block" id="spend">
+      <div class="block-head"><h2>What the month is made of</h2><p>Accrued so far, and projected to the end of ${esc(monthName)}${ms.usage.month > 0.005 ? ' with usage charges at this month\'s pace' : ''}.</p></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Part</th><th class="n">So far</th><th class="n">Projected</th><th>Share of the month</th></tr></thead>
+        <tbody>${rows.join('')}
+          <tr class="sum"><td>${esc(monthName)}</td><td class="n">${usd(total.mtd, 2)}</td><td class="n">${usd(total.month, 2)}</td><td></td></tr>
+        </tbody></table></div>${repNote}
+    </section>`;
+  }
+
   return `<div class="view-head"><div><h1>Budget</h1><p>${lead}</p></div></div>
     <div class="figures" style="--n:4">
-      <div class="figure"><h2>Projected for ${esc(monthName)}</h2><span class="big">${usd(p.projected_monthly_spend_usd)}</span><p>${usd(p.fixed_monthly_subscriptions_usd)} fixed, ${usd(p.projected_variable_overage_usd)} metered.</p></div>
-      <div class="figure"><h2>Accrued so far</h2><span class="big">${usd(ts.actual_spend_mtd_usd)}</span><p>Subscriptions spread evenly over the month, plus any metered use to date.</p></div>
+      <div class="figure"><h2>Projected for ${esc(monthName)}</h2><span class="big">${usd(p.projected_monthly_spend_usd)}</span><p>${ms.usage.month > 0.005
+        ? `${usd(p.fixed_monthly_subscriptions_usd)} fixed${ms.extra > 0.005 ? `, ${usd(ms.extra)} metered on plans` : ''} and about ${usd(ms.usage.month)} in usage charges`
+        : `${usd(p.fixed_monthly_subscriptions_usd)} fixed, ${usd(p.projected_variable_overage_usd)} metered`}.</p></div>
+      <div class="figure"><h2>Accrued so far</h2><span class="big">${usd(ts.actual_spend_mtd_usd)}</span><p>${ms.local.month > 0.005 ? 'Subscriptions and local models' : 'Subscriptions'} spread evenly over the month, plus any metered use to date.</p></div>
       <div class="figure"><h2>A year at this rate</h2><span class="big">${usd(p.projected_annual_spend_usd)}</span><p>This month's projection, twelve times over.</p></div>
       <div class="figure"><h2>Usage at this week's pace</h2><span class="big">${usd(p.projected_30d_api_equiv_usd)}</span><p>What 30 days would be worth at API rates${roi != null && p.projected_monthly_spend_usd > 0 ? `, ${times(roi)} the cost` : ''}.</p></div>
     </div>
+    ${spendBlock}
     <section class="block">
       <div class="block-head"><h2>${esc(monthName)}, day ${p.day_of_month} of ${p.days_in_month}</h2><p>Each mark is a day. Flags show when a subscription renews.</p></div>
       ${monthRuler(r)}
@@ -1785,7 +1952,18 @@ function usageData(r) {
     m.per_mtok = m.total_tokens > 0 ? m.api_rate_usd / m.total_tokens * 1e6 : 0;
     m.per_turn = m.turns > 0 ? m.total_tokens / m.turns : 0;
   }
-  return { snaps, periods, days, models, haveTypes: haveDaily };
+  const charged = Object.fromEntries(PERIODS.map(([k]) => [k, chargedIn(snaps, k)]));
+  // Models whose usage is on API or local accounts, to say what their dollars are.
+  const via = (pred, period = 'by_model_30d') => {
+    const out = {};
+    for (const s of snaps.filter(pred)) for (const [model, m] of Object.entries(s.usage?.[period] || {})) out[model] = (out[model] || 0) + (m.estimated_api_value_usd || 0);
+    return out;
+  };
+  const apiModels = via(s => isApi(s) && !isUnclaimed(s));
+  const planModels = new Set(Object.keys(via(s => !isMetered(s))));
+  const localModels = new Set(Object.keys(via(isLocal)));
+  const unclaimedModels = new Set(Object.keys(via(isUnclaimed)));
+  return { snaps, periods, days, models, haveTypes: haveDaily, charged, apiModels, planModels, localModels, unclaimedModels };
 }
 
 function viewUsage(r) {
@@ -1795,15 +1973,18 @@ function viewUsage(r) {
   const options = `<option value="all">All accounts</option>` + r.accounts.map(s => `<option value="${esc(s.account.id)}"${sel.account === s.account.id ? ' selected' : ''}>${esc(s.account.label)}</option>`).join('');
   const figures = PERIODS.map(([k, label]) => {
     const m = u.periods[k] || ZERO();
+    const money = moneyText(m.estimated_api_value_usd, u.charged[k]);
     return `<button class="figure" aria-pressed="${sel.period === k}" data-act="period" data-period="${k}">
       <h2>${label}</h2><span class="big">${tok(m.total_tokens)}</span>
-      <p>${usd(m.estimated_api_value_usd, m.estimated_api_value_usd < 100 ? 2 : 0)} at API rates, ${plural(m.turns, 'turn')}</p></button>`;
+      <p>${money ? `${money}, ` : ''}${plural(m.turns, 'turn')}</p></button>`;
   }).join('');
 
-  const typeSplit = sel.split === 'type';
+  const typeSplit = sel.split === 'type', isUsd = sel.measure === 'usd' && !typeSplit;
+  // Only the series the chart draws: local models have tokens and no dollars.
   const legend = typeSplit
     ? TYPES.map(([k, label]) => `<span><i class="${k}"></i>${label}</span>`).join('')
-    : USAGE_ORDER.filter(p => u.days.some(d => d[p].total_tokens > 0)).map(p => `<span><i class="${p}"></i>${PROVIDERS[p].name}</span>`).join('');
+    : USAGE_ORDER.filter(p => u.days.some(d => (isUsd ? d[p].estimated_api_value_usd : d[p].total_tokens) > 0))
+      .map(p => `<span><i class="${p}"></i>${seriesName(p, isUsd)}</span>`).join('');
 
   const periodLabel = PERIODS.find(([k]) => k === sel.period)[1].toLowerCase();
   const mix = total > 0 ? `<div class="mix" role="img" aria-label="Token mix">${TYPES.map(([k, , field]) => period[field] > 0 ? `<i class="${k}" style="flex:${period[field]}"></i>` : '').join('')}</div>
@@ -1813,7 +1994,10 @@ function viewUsage(r) {
   const notes = [];
   if (fresh > 0) notes.push(`<strong>${pct(period.cache_read_tokens / fresh * 100)}%</strong> of what the models read came from cache, which bills at a fraction of the input rate.`);
   if (period.reasoning_tokens > 0) notes.push(`${tok(period.reasoning_tokens)} of the output was reasoning.`);
-  if (period.turns > 0) notes.push(`That is ${tok(total / period.turns)} tokens and ${usd(period.estimated_api_value_usd / period.turns, 2)} per turn on average.`);
+  // Dollars per turn only when they are all of one kind: API-rate value, with nothing charged in.
+  if (period.turns > 0) notes.push(u.charged[sel.period] > 0.005 || !(period.estimated_api_value_usd > 0)
+    ? `That is ${tok(total / period.turns)} tokens per turn on average.`
+    : `That is ${tok(total / period.turns)} tokens and ${usd(period.estimated_api_value_usd / period.turns, 2)} per turn on average.`);
 
   const cols = [['model', 'Model', ''], ['turns', 'Turns', 'n'], ['total_tokens', 'Tokens', 'n'], ['input_tokens', 'Input', 'n'], ['output_tokens', 'Output', 'n'], ['cache_read_tokens', 'Cache reads', 'n'], ['per_mtok', 'Per M tokens', 'n'], ['api_rate_usd', 'At API rates', 'n'], ['share_of_api_spend_pct', 'Share of value', '']];
   const models = u.models.slice().sort((a, b) => {
@@ -1822,23 +2006,39 @@ function viewUsage(r) {
   });
   const modelTable = models.length ? `<div class="table-wrap"><table>
       <thead><tr>${cols.map(([k, label, cls]) => `<th class="${cls}"${S.sort.key === k ? ` aria-sort="${S.sort.dir < 0 ? 'descending' : 'ascending'}"` : ''}><button data-act="sort" data-key="${k}">${label}</button></th>`).join('')}</tr></thead>
-      <tbody>${models.map(m => `<tr>
-        <td class="strong">${esc(m.model)}</td>
+      <tbody>${models.map(m => {
+        // A model run only on your own hardware has no dollars to show; one run on an API
+        // account shows what it was charged, and says so.
+        const unpriced = (u.localModels.has(m.model) || u.unclaimedModels.has(m.model)) && !u.planModels.has(m.model) && !(m.model in u.apiModels);
+        const onlyLocal = unpriced && !(m.api_rate_usd > 0.005);
+        const charged = u.apiModels[m.model] || 0;
+        const what = onlyLocal ? (u.localModels.has(m.model) ? 'Local models, no per-token price' : 'Unassigned usage, no price')
+          : m.model in u.apiModels ? (u.planModels.has(m.model) ? (charged > 0.005 ? `${usd(charged, 2)} of it charged on API accounts` : '') : 'On API accounts, as charged') : '';
+        return `<tr>
+        <td class="strong">${esc(m.model)}${what ? `<small>${what}</small>` : ''}</td>
         <td class="n">${m.turns.toLocaleString()}</td>
         <td class="n strong">${tok(m.total_tokens)}</td>
         <td class="n dim">${tok(m.input_tokens)}</td>
         <td class="n dim">${tok(m.output_tokens)}</td>
         <td class="n dim">${tok(m.cache_read_tokens)}</td>
-        <td class="n dim">${usd(m.per_mtok, 2)}</td>
-        <td class="n strong">${usd(m.api_rate_usd, 2)}</td>
-        <td class="share"><span class="bar"><i style="width:${Math.min(100, m.share_of_api_spend_pct).toFixed(1)}%"></i></span><span>${pct(m.share_of_api_spend_pct, 1)}%</span></td></tr>`).join('')}</tbody></table></div>`
+        <td class="n dim">${onlyLocal ? '' : usd(m.per_mtok, 2)}</td>
+        <td class="n strong">${onlyLocal ? '' : usd(m.api_rate_usd, 2)}</td>
+        <td class="share">${onlyLocal ? '' : `<span class="bar"><i style="width:${Math.min(100, m.share_of_api_spend_pct).toFixed(1)}%"></i></span><span>${pct(m.share_of_api_spend_pct, 1)}%</span>`}</td></tr>`;
+      }).join('')}</tbody></table></div>`
     : `<p class="empty">No model usage in the last 30 days${sel.account === 'all' ? '' : ' for this account'}.</p>`;
 
   const sp = shared(r);
   const acctTotal = r.accounts.reduce((a, s) => a + (s.usage?.last_30d?.estimated_api_value_usd || 0), 0);
   const acctRows = r.accounts.slice().sort((a, b) => (b.usage?.last_30d?.estimated_api_value_usd || 0) - (a.usage?.last_30d?.estimated_api_value_usd || 0)).map(s => {
     const m = s.usage?.last_30d || ZERO(), share = acctTotal > 0 ? m.estimated_api_value_usd / acctTotal * 100 : 0;
-    const where = s.usage?.source ? '' : `<small>No session logs found${s.account.profile_dir ? ` in ${esc(s.account.profile_dir)}` : ''}</small>`;
+    // API and local accounts are counted from the log sources, not a profile's session logs.
+    const noDollars = isLocal(s) || isUnclaimed(s);
+    const where = isMetered(s)
+      ? (!m.turns ? '<small>No matching turns in the last 30 days</small>'
+        : isUnclaimed(s) ? '<small>Turns no account claims, with no price</small>'
+        : isLocal(s) ? '<small>Your own hardware, no per-token price</small>'
+        : `<small>${esc(basisText(m.cost) || 'As charged')}</small>`)
+      : s.usage?.source ? '' : `<small>No session logs found${s.account.profile_dir ? ` in ${esc(s.account.profile_dir)}` : ''}</small>`;
     return `<tr>
       <td class="strong"><button class="linkish" data-act="usage-account" data-id="${esc(s.account.id)}">${logo(s.account.provider)}${esc(s.account.label)}</button>${isPool(s, r) ? `<small>${esc(sp.path.replace(/^\/Users\/[^/]+/, '~'))}, before drawdown recorded logins</small>` : where}</td>
       <td>${esc(PROVIDERS[s.account.provider]?.name || s.account.provider)}</td>
@@ -1846,8 +2046,8 @@ function viewUsage(r) {
       <td class="n">${tok(s.usage?.last_7d?.total_tokens)}</td>
       <td class="n strong">${tok(m.total_tokens)}</td>
       <td class="n">${m.turns.toLocaleString()}</td>
-      <td class="n strong">${usd(m.estimated_api_value_usd, 2)}</td>
-      <td class="share"><span class="bar"><i style="--c:var(--${s.account.provider});width:${share.toFixed(1)}%"></i></span><span>${pct(share, 1)}%</span></td></tr>`;
+      <td class="n strong">${noDollars ? '' : usd(m.estimated_api_value_usd, 2)}</td>
+      <td class="share">${noDollars ? '' : `<span class="bar"><i style="--c:var(--${s.account.provider});width:${share.toFixed(1)}%"></i></span><span>${pct(share, 1)}%</span>`}</td></tr>`;
   }).join('');
   const acctBlock = sel.account === 'all' && r.accounts.length ? `<section class="block">
       <div class="block-head"><h2>By account</h2><p>Pick an account to see only its days and models.</p></div>
@@ -1857,11 +2057,18 @@ function viewUsage(r) {
     </section>` : '';
 
   const who = sel.account === 'all' ? 'every account' : esc(u.snaps[0]?.account.label || 'this account');
+  const one = sel.account === 'all' ? null : u.snaps[0];
+  const lead = one && isLocal(one) ? `Tokens counted from the log sources for ${who}, a local model: no dollars per token.`
+    : one && isApi(one) ? `Tokens counted from the log sources for ${who}, with what each turn cost.`
+    : `Tokens counted from local session logs for ${who}, priced at API rates so plans can be compared.` +
+      (u.snaps.some(s => isApi(s) && !isUnclaimed(s) && s.usage?.last_30d?.turns > 0) ? ' API accounts show what they were charged.' : '') +
+      (u.snaps.some(s => isLocal(s) && s.usage?.last_30d?.turns > 0) ? ' Local models count tokens only.' : '');
   return `<div class="view-head">
-      <div><h1>Usage</h1><p>Tokens counted from local session logs for ${who}, priced at API rates so plans can be compared.</p></div>
+      <div><h1>Usage</h1><p>${lead}</p></div>
       <div class="view-tools"><label class="control">Show <span class="field" style="display:inline-block;min-width:200px"><select id="usage-account" aria-label="Account">${options}</select></span></label></div>
     </div>
     <div class="figures keep" style="--n:4">${figures}</div>
+    ${recordsBlock(r)}
     <section class="block">
       <div class="block-head"><h2>Day by day</h2>
         <div class="block-tools">
@@ -1893,6 +2100,118 @@ function viewUsage(r) {
     ${monthsBlock(r)}`;
 }
 
+/* ---------------------------------------------------------------- records */
+// Personal bests over the whole ledger (`drawdown records`). Figures and dates read as they do on
+// the record board: 20.36M, $1,768.50, 17.8×, 72.4%, 10 Dec 2026, 12–18 Nov 2026, November 2026.
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const EVENT_TITLES = {
+  output_day: 'Most output in a day', output_week: 'Most output in seven days', output_month: 'Most output in a month',
+  value_day: 'Biggest day at API rates', session_output: 'Biggest single session', session_turns: 'Most turns in a session',
+  streak_days: 'Longest streak', return_month: 'Best return on a plan', quota_used: 'Most of a weekly limit used',
+  local_output_day: 'Most output from your own hardware in a day',
+};
+const RECORD_CLASSES = { 'to-20': 'plans to $20 a month', 'to-100': 'plans to $100 a month', 'to-200': 'plans to $200 a month', 'over-200': 'plans over $200 a month' };
+function ymd(s) { const [y, m, d] = String(s).split('-').map(Number); return { y, m: m - 1, d }; }
+function dateText(s) { const p = ymd(s); return `${p.d} ${MON[p.m]} ${p.y}`; }
+function rangeText(a, b) {
+  if (!b || a === b) return dateText(a);
+  const x = ymd(a), y = ymd(b);
+  if (x.y === y.y && x.m === y.m) return `${x.d}–${y.d} ${MON[y.m]} ${y.y}`;
+  if (x.y === y.y) return `${x.d} ${MON[x.m]} – ${y.d} ${MON[y.m]} ${y.y}`;
+  return `${dateText(a)} – ${dateText(b)}`;
+}
+// A whole month reads as its name; the month in progress, which can hold a record, "so far".
+function recPeriod(e, today) {
+  if ((e.event === 'output_month' || e.event === 'return_month') && e.start.endsWith('-01') && e.start.slice(0, 7) === e.end.slice(0, 7)) {
+    const p = ymd(e.start), last = new Date(p.y, p.m + 1, 0).getDate();
+    return `${MONTH_NAMES[p.m]} ${p.y}${e.end === today && ymd(e.end).d < last ? ', so far' : ''}`;
+  }
+  return rangeText(e.start, e.end);
+}
+function recTokens(n) {
+  n = Number(n || 0);
+  if (n >= 999995000) return [(n / 1e9).toFixed(2), 'B'];
+  if (n >= 999950) return [(n / 1e6).toFixed(2), 'M'];
+  if (n >= 1000) return [(n / 1e3).toFixed(1), 'K'];
+  return [String(Math.round(n)), ''];
+}
+// A record's figure in its unit, set large (html) or in a sentence.
+function recValue(e, v = e.value, html = true) {
+  const n = Number(v || 0), unit = (u, one) => html ? `<small${u === '×' ? ' class="x"' : ''}>${u}</small>` : one ? u.trim() : u;
+  switch (e.unit) {
+    case 'tokens': { const [x, s] = recTokens(n); return x + (s ? unit(s) : ''); }
+    case 'usd': return usd(n, 2);
+    case 'ratio': return n.toFixed(1) + unit('×');
+    case 'percent': return n.toFixed(1).replace(/\.0$/, '') + unit('%');
+    case 'turns': case 'days': return n.toLocaleString() + unit(` ${n === 1 ? e.unit.slice(0, -1) : e.unit}`);
+    default: return n.toLocaleString();
+  }
+}
+// The exact figure and what it rests on, for a title attribute.
+function recExact(e, v = e.value, turns = e.turns) {
+  const n = Number(v || 0), from = turns ? `, from ${plural(turns, 'turn')}` : '';
+  switch (e.unit) {
+    case 'tokens': return `${n.toLocaleString()} output tokens${from}`;
+    case 'usd': return `${usd(n, 2)} at API rates${(e.providers || []).includes('api') ? ', API turns as charged' : ''}${from}`;
+    case 'ratio': return `${n.toFixed(2)} times what the subscriptions cost that month${from}`;
+    case 'percent': return `${n.toFixed(2)}% of the weekly limit used by its reset, on average${from}`;
+    case 'turns': return `${n.toLocaleString()} turns`;
+    case 'days': return `${n.toLocaleString()} days in a row${from}`;
+    default: return n.toLocaleString();
+  }
+}
+// How today stands against a record, or where a running streak has got to.
+function recNow(e, R) {
+  const t = e.today, c = e.current;
+  if (t && t.rank) return t.rank === 1 ? 'Set today, and the day is not over.' : `Today is your ${ordinal(t.rank)} biggest day so far, with ${recValue(e, t.value, false)}.`;
+  if (c && e.event === 'streak_days') {
+    const same = c.start === e.start && c.end === e.end, live = c.end === R.today;
+    if (same) return live ? `Still running: today is day ${c.value}.` : 'Still running, through yesterday.';
+    return `Your current streak is ${plural(c.value, 'day')}${live ? '' : ', through yesterday'}.`;
+  }
+  if (c && e.event === 'quota_used') return c.start === e.start && c.end === e.end ? 'Set by your last four weekly windows.' : `Your last four weekly windows: ${recValue(e, c.value, false)}.`;
+  return '';
+}
+function recordsBlock(r) {
+  const R = r.records; if (!R) return '';
+  const entries = R.entries || [], absent = R.absent || [];
+  const cells = entries.map(e => {
+    const provs = andList((e.providers || []).map(p => PROVIDERS[p]?.name || p));
+    const when = recPeriod(e, R.today) + (e.class && RECORD_CLASSES[e.class] ? `, on ${RECORD_CLASSES[e.class]}` : '');
+    const now = recNow(e, R);
+    return `<div class="rec">
+        <span class="rec-v num" title="${esc(recExact(e))}">${recValue(e)}</span>
+        <div><h3>${esc(e.title || EVENT_TITLES[e.event] || e.event)}</h3><span class="rec-meta">${esc(when)}${provs ? ` · ${esc(provs)}` : ''}</span>${now ? `<span class="rec-now">${esc(now)}</span>` : ''}</div>
+      </div>`;
+  }).join('');
+  // Nothing set, for one reason: one line, not a list of the same sentence.
+  const oneReason = !entries.length && absent.length && absent.every(a => a.reason === absent[0].reason);
+  const none = oneReason ? `<p class="note" style="margin-top:0">None set yet. ${esc(absent[0].reason)}</p>`
+    : absent.length ? `<div class="rec-none">${absent.map(a => `<div class="alert-line"><div>${esc(EVENT_TITLES[a.event] || a.event)}</div><p>Not set yet. ${esc(a.reason)}</p></div>`).join('')}</div>` : '';
+  const share = S.config?.share || {};
+  let board = '';
+  try { board = share.board_url ? new URL(share.board_url).host : ''; } catch (_) {}
+  const shareLine = !entries.length ? ''
+    : share.handle ? `<p class="note">Shared on the record board${board ? ` at ${esc(board)}` : ''} as <strong>${esc(share.handle)}</strong>. ${copyCode('drawdown share')} sends any record you have beaten since.</p>`
+    : `<p class="note">${copyCode('drawdown share --dry-run')} shows what putting these on a public record board would send: each record's figure, dates, providers and turn count, and nothing else.</p>`;
+  return `<section class="block" id="records">
+      <div class="block-head"><h2>Records</h2><p>Personal bests over everything the ledger holds${R.first_day ? `, since ${esc(dateText(R.first_day))}` : ''}, across every account.${entries.length ? ' Point at a figure for the exact count.' : ''}</p></div>
+      ${entries.length ? `<div class="records">${cells}</div>` : ''}
+      ${none}${shareLine}
+    </section>`;
+}
+// One line for the Overview, only when today holds a record or ranks in the top three of a day
+// event: "So far, today is your biggest day yet for output (20.36M tokens)".
+function recordToday(r) {
+  const R = r.records; if (!R) return '';
+  const WHAT = { output_day: 'for output', value_day: 'at API rates', local_output_day: 'for output from your own hardware' };
+  const hits = (R.entries || []).filter(e => WHAT[e.event] && e.today?.rank && e.today.rank <= 3);
+  if (!hits.length) return '';
+  const parts = hits.map(e => `<strong>your ${e.today.rank === 1 ? 'biggest day yet' : `${ordinal(e.today.rank)} biggest day`} ${WHAT[e.event]}</strong> (${esc(recValue(e, e.today.value, false))}${e.unit === 'tokens' ? ' tokens' : ''})`);
+  return `So far, today is ${andList(parts)}. <a href="#usage/records">Your records</a>`;
+}
+
 // A "show all" control under a long table.
 function showMore(key, total, shown, noun) {
   if (total <= shown) return '';
@@ -1904,6 +2223,7 @@ function showMore(key, total, shown, noun) {
 function projectsBlock(r) {
   if (!r.ledger && !(r.projects || []).length) return '';
   const acct = S.usage.account, all = acct === 'all';
+  const acctSnap = all ? null : r.accounts.find(s => s.account.id === acct);
   let list = r.projects || [];
   if (!all) {
     list = list.map(p => { const a = (p.by_account || []).find(x => x.id === acct); return a ? { ...p, total_tokens: a.total_tokens, turns: a.turns, api_rate_usd: a.api_rate_usd } : null; })
@@ -1914,13 +2234,21 @@ function projectsBlock(r) {
   const TOP = 12, rows = S.more.projects ? list : list.slice(0, TOP);
   const body = list.length ? `<div class="table-wrap"><table>
       <thead><tr><th>Project</th><th class="n">Tokens</th><th class="n">Turns</th><th class="n">At API rates</th><th>Share of value</th>${all ? '<th class="n">Last active</th>' : ''}</tr></thead>
-      <tbody>${rows.map(p => `<tr>
+      <tbody>${rows.map(p => {
+        // What API accounts were charged is named apart from value at API rates; a project run
+        // only on local models has no dollars at all.
+        const provs = all ? (p.by_provider || []) : [];
+        const charged = all ? provs.filter(b => b.id === 'api').reduce((a, b) => a + (b.api_rate_usd || 0), 0) : (acctSnap && isApi(acctSnap) ? p.api_rate_usd : 0);
+        const noDollars = !(p.api_rate_usd > 0) && (all ? provs.length > 0 && provs.every(b => b.id === 'local' || b.id === 'unassigned') : !!acctSnap && (isLocal(acctSnap) || isUnclaimed(acctSnap)));
+        const note = charged > 0.005 ? (charged >= p.api_rate_usd - 0.005 ? 'as charged' : `${usd(charged, 2)} of it charged`) : '';
+        return `<tr>
         <td class="strong" style="min-width:180px"><span${p.path ? ` title="${esc(p.path)}"` : ''}>${esc(p.name || 'No folder recorded')}</span>${all ? `<small>${(p.by_account || []).map(a => esc(a.label)).join(', ')}</small>` : ''}</td>
         <td class="n strong">${tok(p.total_tokens)}</td>
         <td class="n">${Number(p.turns || 0).toLocaleString()}</td>
-        <td class="n strong">${usd(p.api_rate_usd, 2)}</td>
-        <td class="share"><span class="bar"><i style="width:${Math.min(100, p.share_pct || 0).toFixed(1)}%"></i></span><span>${pct(p.share_pct, 1)}%</span></td>
-        ${all ? `<td class="n dim">${p.last_active ? esc(cap(shortDay(p.last_active))) : ''}</td>` : ''}</tr>`).join('')}</tbody></table></div>
+        <td class="n strong">${noDollars ? '' : usd(p.api_rate_usd, 2)}${note ? `<small>${note}</small>` : ''}</td>
+        <td class="share">${noDollars ? '' : `<span class="bar"><i style="width:${Math.min(100, p.share_pct || 0).toFixed(1)}%"></i></span><span>${pct(p.share_pct, 1)}%</span>`}</td>
+        ${all ? `<td class="n dim">${p.last_active ? esc(cap(shortDay(p.last_active))) : ''}</td>` : ''}</tr>`;
+      }).join('')}</tbody></table></div>
       ${showMore('projects', list.length, TOP, 'project')}`
     : `<p class="empty">No sessions with a project folder in the last 30 days${all ? '' : ' for this account'}.</p>`;
   return `<section class="block" id="projects">
@@ -1952,11 +2280,11 @@ function sessionsBlock(r) {
         <td class="dim nw">${esc(s.model || '')}</td>
         <td class="n">${Number(s.turns || 0).toLocaleString()}</td>
         <td class="n">${tok(s.total_tokens)}</td>
-        <td class="n strong">${usd(s.api_rate_usd, 2)}</td></tr>`).join('')}</tbody></table></div>
+        <td class="n strong">${s.provider === 'local' || s.account_id === UNCLAIMED_ID ? '' : `${usd(s.api_rate_usd, 2)}${s.provider === 'api' ? '<small>as charged</small>' : ''}`}</td></tr>`).join('')}</tbody></table></div>
       ${showMore('sessions', list.length, TOP, 'session')}`
     : `<p class="empty">No sessions in the last 7 days${all ? '' : ' for this account'}.</p>`;
   return `<section class="block" id="sessions">
-      <div class="block-head"><h2>Most expensive sessions, last 7 days</h2><p>Each row is one session from start to last turn, priced at API rates.</p></div>
+      <div class="block-head"><h2>Most expensive sessions, last 7 days</h2><p>Each row is one session from start to last turn, priced at API rates${list.some(s => s.provider === 'api' && s.account_id !== UNCLAIMED_ID) ? ', or at what it cost on an API account' : ''}.</p></div>
       ${body}
     </section>`;
 }
@@ -1985,7 +2313,9 @@ function monthsBlock(r) {
   const l = r.ledger; if (!l) return '';
   const months = ledgerMonths(r);
   const first = l.first_turn_at ? new Date(l.first_turn_at).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : '';
-  const head = `<div class="block-head"><h2>By month</h2><p>${S.usage.account === 'all' ? 'Every account' : 'Every account, since the ledger keeps months by provider only'}, at API rates${months.length ? `, from ${esc(monthLabel(months[0].month, true))}` : ''}.</p></div>`;
+  // What API accounts were charged, across the ledger, said apart from value at API rates.
+  const charged = (l.by_month || []).reduce((a, m) => a + (m.by_provider || []).filter(b => b.id === 'api').reduce((x, b) => x + (b.api_rate_usd || 0), 0), 0);
+  const head = `<div class="block-head"><h2>By month</h2><p>${S.usage.account === 'all' ? 'Every account' : 'Every account, since the ledger keeps months by provider only'}, at API rates${charged > 0.005 ? ' and API accounts as charged' : ''}${months.length ? `, from ${esc(monthLabel(months[0].month, true))}` : ''}.</p></div>`;
   if (months.length < 2) {
     return `<section class="block" id="months">${head}<p class="empty">${first ? `The ledger begins on ${esc(first)}` : 'The ledger is empty so far'}, so there is no history beyond this month yet. Each month adds a column here.</p></section>`;
   }
@@ -1996,8 +2326,8 @@ function monthsBlock(r) {
   return `<section class="block" id="months">${head}
       <div class="chart" id="month-chart" tabindex="0" aria-label="Usage by month. Use the arrow keys to step through months."></div>
       ${table}
-      <div class="legend-row">${provs.map(p => `<span><i class="${p}"></i>${PROVIDERS[p].name}</span>`).join('')}</div>
-      <p class="note">Since ${esc(first)}: <strong>${tok(l.total_tokens)} tokens</strong> over ${plural(l.turns || 0, 'turn')}, <strong>${usd(l.api_rate_usd)}</strong> at API rates.</p>
+      <div class="legend-row">${provs.map(p => `<span><i class="${p}"></i>${seriesName(p, true)}</span>`).join('')}</div>
+      <p class="note">Since ${esc(first)}: <strong>${tok(l.total_tokens)} tokens</strong> over ${plural(l.turns || 0, 'turn')}, <strong>${usd(l.api_rate_usd - charged)}</strong> at API rates${charged > 0.005 ? ` and <strong>${usd(charged, 2)}</strong> charged on API accounts` : ''}.</p>
     </section>`;
 }
 
@@ -2032,8 +2362,9 @@ function drawMonths() {
 function monthTip(i) {
   const m = monthState?.months[i]; if (!m) return '';
   const rows = USAGE_ORDER.map(p => [p, (m.by_provider || []).find(b => b.id === p)]).filter(([, b]) => b && b.api_rate_usd > 0)
-    .map(([p, b]) => `<dt><i style="background:${p === 'codex' ? 'var(--ground)' : `var(--${p})`}"></i>${PROVIDERS[p].name}</dt><dd>${usd(b.api_rate_usd, 2)}</dd>`).join('');
-  return `<h3>${esc(monthLabel(m.month, true))}</h3><dl><dt class="total">At API rates</dt><dd class="total">${usd(m.api_rate_usd, 2)}</dd>${rows}<dt>Tokens</dt><dd>${tok(m.total_tokens)}</dd><dt>Turns</dt><dd>${Number(m.turns || 0).toLocaleString()}</dd></dl>`;
+    .map(([p, b]) => `<dt><i style="background:${p === 'codex' ? 'var(--ground)' : `var(--${p})`}"></i>${seriesName(p, true)}</dt><dd>${usd(b.api_rate_usd, 2)}</dd>`).join('');
+  const charged = (m.by_provider || []).some(b => b.id === 'api' && b.api_rate_usd > 0.005);
+  return `<h3>${esc(monthLabel(m.month, true))}</h3><dl><dt class="total">${charged ? 'Dollars' : 'At API rates'}</dt><dd class="total">${usd(m.api_rate_usd, 2)}</dd>${rows}<dt>Tokens</dt><dd>${tok(m.total_tokens)}</dd><dt>Turns</dt><dd>${Number(m.turns || 0).toLocaleString()}</dd></dl>`;
 }
 function hotMonth(i, evt) {
   const box = $('#month-chart'); if (!box || !monthState) return;
@@ -2052,7 +2383,7 @@ function drawDaily() {
   const isUsd = sel.measure === 'usd' && !typeSplit;
   const series = typeSplit
     ? TYPES.slice().reverse().map(([k, label, field]) => ({ k, label, get: d => d.all[field] }))
-    : USAGE_ORDER.map(p => ({ k: p, label: PROVIDERS[p].name, get: d => isUsd ? d[p].estimated_api_value_usd : d[p].total_tokens }));
+    : USAGE_ORDER.map(p => ({ k: p, label: seriesName(p, isUsd), get: d => isUsd ? d[p].estimated_api_value_usd : d[p].total_tokens }));
   const fmt = isUsd ? v => usd(v, v < 100 ? 2 : 0) : tok, fmtAxis = isUsd ? usdShort : tok;
   const totals = u.days.map(d => series.reduce((a, s) => a + s.get(d), 0));
   const max = Math.max(0, ...totals);
@@ -2088,8 +2419,12 @@ function dailyTip(i) {
   const st = dailyState; if (!st) return '';
   const d = st.u.days[i];
   const rows = st.series.slice().reverse().filter(s => s.get(d) > 0).map(s => `<dt><i class="s-${s.k}" style="background:${st.typeSplit ? 'currentColor' : s.k === 'codex' ? 'var(--ground)' : `var(--${s.k})`};${st.typeSplit ? `opacity:${({ output: 1, input: 0.68, cache_write: 0.42, cache_read: 0.22 })[s.k]}` : ''}"></i>${s.label}</dt><dd>${st.fmt(s.get(d))}</dd>`).join('');
-  const other = st.isUsd ? `<dt>Tokens</dt><dd>${tok(d.all.total_tokens || st.series.reduce((a, s) => a, 0) || USAGE_ORDER.reduce((a, p) => a + d[p].total_tokens, 0))}</dd>` : `<dt>At API rates</dt><dd>${usd(d.all.estimated_api_value_usd || USAGE_ORDER.reduce((a, p) => a + d[p].estimated_api_value_usd, 0), 2)}</dd>`;
-  return `<h3>${dayLabel(d.date, true)}</h3><dl><dt class="total">${st.isUsd ? 'At API rates' : 'Tokens'}</dt><dd class="total">${st.fmt(st.totals[i])}</dd>${rows}${other}</dl>`;
+  // API accounts' dollars are what they were charged, so they are never called "at API rates".
+  const charged = d.api.estimated_api_value_usd || 0;
+  const dollars = d.all.estimated_api_value_usd || USAGE_ORDER.reduce((a, p) => a + d[p].estimated_api_value_usd, 0);
+  const other = st.isUsd ? `<dt>Tokens</dt><dd>${tok(d.all.total_tokens || USAGE_ORDER.reduce((a, p) => a + d[p].total_tokens, 0))}</dd>`
+    : (dollars - charged > 0.005 ? `<dt>At API rates</dt><dd>${usd(dollars - charged, 2)}</dd>` : '') + (charged > 0.005 ? `<dt>Charged on API</dt><dd>${usd(charged, 2)}</dd>` : '');
+  return `<h3>${dayLabel(d.date, true)}</h3><dl><dt class="total">${st.isUsd ? (charged > 0.005 && !st.typeSplit ? 'Dollars' : 'At API rates') : 'Tokens'}</dt><dd class="total">${st.fmt(st.totals[i])}</dd>${rows}${other}</dl>`;
 }
 function hotDay(i, evt) {
   const box = $('#daily-chart'); if (!box || !dailyState) return;
@@ -2119,11 +2454,13 @@ document.addEventListener('mousemove', e => {
 
 /* --------------------------------------------------------------- accounts */
 // Whether alerts are on, from the settings file's optional "alerts" section. Read-only here.
-const ALERT_KINDS = [['running_out', 'running out'], ['low', 'low'], ['spent', 'used up'], ['refilled', 'refilled'], ['expiring_unused', 'expiring unused'], ['extra_usage', 'extra usage'], ['renewal', 'renewals']];
+const ALERT_KINDS = [['running_out', 'running out'], ['low', 'low'], ['spent', 'used up'], ['refilled', 'refilled'], ['expiring_unused', 'expiring unused'], ['extra_usage', 'extra usage'], ['renewal', 'renewals'], ['low_balance', 'low balances']];
 function alertSettings(r) {
   const a = S.config ? { enabled: true, desktop: true, ...(S.config.alerts || {}) } : null;
   const file = r.config_path ? r.config_path.replace(/^\/(Users|home)\/[^/]+/, '~') : '';
   let state = '', what = '';
+  // A low balance alert exists only for an account given a `low_balance_usd`.
+  const lowSet = r.accounts.some(s => isApi(s) && lowBalanceOf(s.account) != null);
   if (a) {
     const off = ALERT_KINDS.filter(([k]) => a[k] === false).map(([, n]) => n);
     const recent = (r.alerts || []).length;
@@ -2131,7 +2468,7 @@ function alertSettings(r) {
     state = `<span class="state is-${tone[1]}">${tone[0]}</span>`;
     what = !a.enabled ? 'drawdown raises no alerts.'
       : (a.desktop
-        ? 'drawdown sends a desktop notification when a limit runs low, is on course to run out, is used up or refills, when weekly capacity is about to expire unused, when an account may be billing extra usage, and before a renewal.'
+        ? `drawdown sends a desktop notification when a limit runs low, is on course to run out, is used up or refills, when weekly capacity is about to expire unused, when an account may be billing extra usage, ${lowSet ? 'before a renewal, and when a provider reports a balance below the level set on its account' : 'and before a renewal'}.`
         : 'Desktop notifications are off, so alerts are only logged.') +
         (off.length ? ` Turned off: ${esc(off.join(', '))}.` : '') +
         (a.desktop && a.quiet_hours?.start && a.quiet_hours?.end ? ` Between ${esc(a.quiet_hours.start)} and ${esc(a.quiet_hours.end)} they are logged but not shown.` : '') +
@@ -2144,16 +2481,109 @@ function alertSettings(r) {
     </section>`;
 }
 
+// Which turns an API or local account claims, in words.
+function claimText(a) {
+  const rules = a.match ? [].concat(a.match) : [];
+  const one = rule => ['source', 'provider', 'host', 'model'].filter(k => rule && rule[k] != null).map(k => `${k} ${[].concat(rule[k]).join(' or ')}`).join(' and ');
+  const said = rules.map(one).filter(Boolean);
+  if (said.length) return `Turns with ${said.join('; or ')}`;
+  if (a.service) return SERVICES[a.service] ? `Turns sent to ${SERVICES[a.service]}` : `Turns with provider ${a.service}`;
+  return 'No match rule, so it claims no turns';
+}
+// What an API account is priced at when a log gives no cost.
+function priceText(a) {
+  const p = a.price_per_mtok;
+  if (p) {
+    const kinds = [['input', 'input'], ['output', 'output'], ['cache_read', 'cache reads'], ['cache_write', 'cache writes']].filter(([k]) => p[k] != null).map(([k, n]) => `${usd(p[k], 2)} ${n}`);
+    return `The cost each log gives, else ${andList(kinds)} per million tokens`;
+  }
+  if (a.price_like) return `The cost each log gives, else the price of ${a.price_like}`;
+  return 'The cost each log gives, else drawdown\'s price table';
+}
+// When the provider was last asked: "4 min ago".
+function stampText(ts) {
+  const d = new Date(ts); if (isNaN(d)) return '';
+  return `${d.getDate()} ${MON[d.getMonth()]}${d.getFullYear() !== new Date().getFullYear() ? ` ${d.getFullYear()}` : ''}, ${clockTime(d)}`;
+}
+// What the provider (or the model server) says, beside what the logs account for. One calm
+// sentence when it could not be asked.
+function saysText(s) {
+  const rep = s.reported; if (!rep) return '';
+  const who = reportedBy(rep, true), checked = rep.fetched_at ? ` Checked ${esc(ago(rep.fetched_at))}.` : '';
+  if (rep.error) return `${esc(rep.error)}${checked}`;
+  const out = [];
+  const period = rep.spend_period === 'lifetime' ? 'in all' : rep.spend_period === 'since' && rep.spend_since ? `since ${dateText(rep.spend_since)}` : 'this month';
+  const has = [rep.balance_usd != null ? `<strong>${usd(rep.balance_usd, 2)} left</strong>` : '', rep.spend_usd != null ? `<strong>${usd(rep.spend_usd, 2)} spent</strong> ${esc(period)}` : ''].filter(Boolean);
+  if (has.length) out.push(`${esc(who)} reports ${andList(has)}.`);
+  if (rep.spend_usd != null && rep.logs_usd != null) {
+    const un = rep.unattributed_usd;
+    out.push(un > 0.005 ? `The logs drawdown reads account for ${usd(rep.logs_usd, 2)} of it, so <strong>${usd(un, 2)}</strong> was spent by something that writes no log here.`
+      : un != null ? `The logs drawdown reads account for all of it.` : `The logs drawdown reads account for ${usd(rep.logs_usd, 2)}.`);
+  }
+  if (rep.served_tokens != null) {
+    const since = rep.served_since ? ` since ${esc(stampText(rep.served_since))}` : '';
+    out.push(`${esc(out.length ? 'The server' : who)} counted <strong>${tok(rep.served_tokens)} tokens</strong> served${since}.`);
+    if (rep.logs_tokens != null) {
+      const un = rep.unattributed_tokens;
+      out.push(un > 0 ? `The logs drawdown reads account for ${tok(rep.logs_tokens)} of them, so <strong>${tok(un)}</strong> went to clients that write no log here.`
+        : un != null ? 'The logs drawdown reads account for all of them.' : `The logs drawdown reads account for ${tok(rep.logs_tokens)}.`);
+    }
+  }
+  return out.length ? out.join(' ') + checked : '';
+}
+// The account's own low balance alert level, from the report or the settings file.
+function lowBalanceOf(a) {
+  const v = a.low_balance_usd ?? S.config?.accounts?.find(x => x.id === a.id)?.low_balance_usd;
+  return typeof v === 'number' ? v : null;
+}
+
+// The raw log sources: what each held at the last reading, what it left out and why, and the
+// turns no account claims. Read-only: sources are set in the settings file.
+function sourcesBlock(r) {
+  const list = (r.sources || []).filter(src => !(src.name === 'inbox' && !src.files));
+  const un = r.accounts.find(isUnclaimed), u30 = un?.usage?.last_30d;
+  const scan = copyCode('drawdown ingest scan <path>');
+  const head = `<div class="block-head"><h2>Log sources</h2><p>Logs from other tools that drawdown reads for API and local accounts, beside the Claude, Codex and Antigravity logs it finds by itself.</p></div>`;
+  if (!list.length && !un) {
+    return `<section class="block" id="sources" style="padding-bottom:28px">${head}
+      <p class="note" style="margin-top:0">None yet. A harness sending requests to OpenRouter, or a model server at home, can be counted too: ${scan} checks a file or folder without storing anything, and prints the entry to add to the settings file.</p>
+    </section>`;
+  }
+  const rows = list.map(src => {
+    const files = [src.files_not_logs ? `${src.files_not_logs} not logs` : '', src.files_read_by_another_source ? `${src.files_read_by_another_source} read by another source` : ''].filter(Boolean).join(', ');
+    const last = src.turns_added > 0 ? `${plural(src.files_read || 0, 'file')} read, ${plural(src.turns_added, 'turn')} added`
+      : src.files_read > 0 ? `${plural(src.files_read, 'file')} read, no new turns` : 'Nothing new';
+    const skipped = Object.entries(src.skipped || {}).map(([why, n]) => `${why}, ${plural(Number(n), 'time')}`);
+    return `<tr>
+      <td class="strong" style="min-width:150px">${esc(src.name)}<small style="overflow-wrap:break-word">${esc(homeless(src.path)).replace(/\//g, '/<wbr>')}</small></td>
+      <td class="n">${Number(src.files || 0).toLocaleString()}${files ? `<small style="white-space:nowrap">${esc(files)}</small>` : ''}</td>
+      <td>${esc(last)}${src.turns_rerouted ? `<small>${plural(src.turns_rerouted, 'stored turn')} moved to another account</small>` : ''}${skipped.length ? `<small>Not counted: ${esc(skipped.join('; '))}.</small>` : ''}</td></tr>`;
+  }).join('');
+  const warnings = list.flatMap(src => (src.warnings || []).map(w => `<p class="msg is-warn">${rich(w)}</p>`)).join('');
+  const unLine = un && u30?.turns ? `<p class="note"><strong>Unassigned usage.</strong> ${tok(u30.total_tokens)} tokens over ${plural(u30.turns, 'turn')} in the last 30 days came from these logs with no account to claim them. They count in every token total and in no dollar figure.</p>`
+    : list.some(src => src.files > 0) ? '<p class="note">Every turn these logs held in the last 30 days belongs to an account.</p>' : '';
+  return `<section class="block" id="sources" style="padding-bottom:28px">${head}
+      ${list.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Source</th><th class="n">Files</th><th>At the last reading</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>` : ''}
+      ${warnings ? `<div class="msgs" style="margin-top:16px">${warnings}</div>` : ''}
+      ${unLine}
+      <p class="note">${un && u30?.turns ? 'To find where unassigned turns went, or to add a source' : 'To add a source'}, check it first: ${scan} reads it without storing anything, shows which field each count came from and the account each turn goes to, and prints the entry to add to the settings file.</p>
+    </section>`;
+}
+
 function viewAccounts(r) {
   const sp = shared(r), poolSnap = r.accounts.find(s => isPool(s, r));
-  const groups = byProvider(real(r), USAGE_ORDER).map(([prov, snaps]) => {
+  // Turns nothing claims are shown with the log sources they came from, not as an account.
+  const groups = byProvider(real(r).filter(s => !isUnclaimed(s)), USAGE_ORDER).map(([prov, snaps]) => {
     const rows = snaps.map(s => {
       const a = s.account, id = a.id, open = S.open.has(id);
       const [label, tone, why] = stateOf(s);
       const cyc = a.billing_cycle;
-      const cost = cyc === 'pay_as_you_go' ? 'Metered' : cyc === 'free' ? 'Free' : s.effective_monthly_cost_usd > 0 ? `${usd(s.effective_monthly_cost_usd)} a month` : 'No price set';
+      const cost = cyc === 'pay_as_you_go' ? 'Metered' : cyc === 'free' ? 'Free' : s.effective_monthly_cost_usd > 0 ? `${usd(s.effective_monthly_cost_usd)} a month` : isMetered(s) ? 'No fixed cost' : 'No price set';
       const renew = renewalOf(s);
-      const bill = [renew ? `renews the ${ordinal(renew)}` : '', a.payment_method || ''].filter(Boolean).join(', ');
+      const charges = isApi(s) && cyc !== 'free' ? s.usage?.month_to_date?.estimated_api_value_usd || 0 : 0;
+      const bill = [charges > 0.005 ? `${usd(charges, 2)} so far this month` : '', renew ? `renews the ${ordinal(renew)}` : '', a.payment_method || ''].filter(Boolean).join(', ');
       const msgs = [];
       if (s.hint) msgs.push(`<p class="msg">${rich(s.hint)}</p>`);
       for (const w of s.warnings || []) msgs.push(`<p class="msg is-warn">${rich(w)}</p>`);
@@ -2161,7 +2591,24 @@ function viewAccounts(r) {
       if (!tokens30 && prov === 'claude' && sp) msgs.push(`<p class="msg">No usage is tied to this login yet. Turns run in the shared profile while this login is signed in there are counted here, starting ${esc(sinceText(sp.tracking_since))}.</p>`);
       else if (!tokens30 && prov !== 'agy' && !isMetered(s)) msgs.push(`<p class="msg">No sessions logged in ${esc(a.profile_dir || 'the default profile')} in the last 30 days. Usage only counts sessions run from this profile folder.</p>`);
       const lowest = (s.buckets || []).length ? Math.min(...s.buckets.map(b => b.remaining_percent)) : null;
-      const more = open ? `<div class="acct-more" id="more-${esc(id)}">
+      const says = saysText(s);
+      const sub = identOf(s) ? esc(identOf(s)) : isMetered(s) ? esc(claimText(a)) : s.account.provider === 'agy' ? (isLive(s) ? 'Signed in with Google' : 'Not signed in') : 'No email detected';
+      // API and local accounts: read-only, from the settings file and the log sources.
+      const m30 = s.usage?.last_30d || {}, low = lowBalanceOf(a);
+      const meteredMore = () => `<div class="acct-more" id="more-${esc(id)}">
+          <dl>
+            <dt>Status</dt><dd>${esc(why)}</dd>
+            <dt>Limits</dt><dd>${isApi(s) ? 'None: billed per token' : 'None: your own hardware'}</dd>
+            <dt>Usage, 30 days</dt><dd>${tokens30 ? `${tok(tokens30)} tokens over ${plural(m30.turns || 0, 'turn')}${isApi(s) && basisText(m30.cost) ? `: ${esc(basisText(m30.cost))}` : ''}` : 'None logged'}</dd>
+            <dt>Price</dt><dd>${isApi(s) ? esc(priceText(a)) : esc(cost === 'No fixed cost' ? 'No monthly cost set, and nothing per token' : `${cost}, and nothing per token`)}</dd>
+            <dt>Claims</dt><dd>${esc(claimText(a))}</dd>
+            ${low != null ? `<dt>Low balance alert</dt><dd>Below ${usd(low, 2)}</dd>` : ''}
+            <dt>Account ID</dt><dd><code>${esc(id)}</code></dd>
+            ${a.notes ? `<dt>Notes</dt><dd>${esc(a.notes)}</dd>` : ''}
+          </dl>
+          <div class="msgs">${msgs.join('') || `<p class="msg">Nothing needs doing. To change this account, edit its entry in the settings file.</p>`}</div>
+        </div>`;
+      const more = !open ? '' : isMetered(s) ? meteredMore() : `<div class="acct-more" id="more-${esc(id)}">
           <dl>
             <dt>Status</dt><dd>${esc(why)}${s.quota_updated_at ? ` Last reading ${ago(s.quota_updated_at)}.` : ''}</dd>
             <dt>Limits</dt><dd>${lowest != null ? `<a href="#limits">${plural(s.buckets.length, 'limit')}</a>, lowest at ${pct(lowest)}%` : 'None reported'}</dd>
@@ -2174,10 +2621,10 @@ function viewAccounts(r) {
             ${a.notes ? `<dt>Notes</dt><dd>${esc(a.notes)}</dd>` : ''}
           </dl>
           <div class="msgs">${msgs.join('') || '<p class="msg">Nothing needs doing.</p>'}</div>
-        </div>` : '';
+        </div>`;
       return `<div class="acct" id="acct-${esc(id)}">
         <div class="acct-row">
-          <div><button class="acct-toggle" aria-expanded="${open}" data-act="toggle" data-id="${esc(id)}"><span><span class="acct-name">${esc(a.label)}${sp && sp.active_account_id === id ? ' <span class="tag" style="margin:0 0 0 8px;vertical-align:2px" title="This login is signed in to ~/.claude, where your terminal sessions run">In use now</span>' : ''}</span><span class="sub">${identOf(s) ? esc(identOf(s)) : isMetered(s) ? 'From raw log sources' : s.account.provider === 'agy' ? (isLive(s) ? 'Signed in with Google' : 'Not signed in') : 'No email detected'}</span></span></button></div>
+          <div><button class="acct-toggle" aria-expanded="${open}" data-act="toggle" data-id="${esc(id)}"><span><span class="acct-name">${esc(a.label)}${sp && sp.active_account_id === id ? ' <span class="tag" style="margin:0 0 0 8px;vertical-align:2px" title="This login is signed in to ~/.claude, where your terminal sessions run">In use now</span>' : ''}</span><span class="sub">${sub}</span></span></button></div>
           <div class="acct-plan">${esc(planOf(s) || 'No plan set')}</div>
           <div class="acct-cost">${esc(cost)}${bill ? `<span class="sub">${esc(bill)}</span>` : ''}</div>
           <div class="acct-state"><span class="state is-${tone}">${esc(label)}</span></div>
@@ -2185,14 +2632,19 @@ function viewAccounts(r) {
             ${canSignIn(s) ? `<button class="btn small${s.auth_status === 'needs_auth' ? ' solid' : ''}" data-act="login" data-id="${esc(id)}">${isLive(s) ? 'Sign in again' : 'Sign in'}</button>` : ''}
             ${isMetered(s) ? '' : `<button class="btn small" data-act="edit" data-id="${esc(id)}">Edit</button>`}
           </div>
-        </div>${more}
+        </div>${says ? `<p class="acct-says">${says}</p>` : ''}${more}
       </div>`;
     }).join('');
+    const metered = prov === 'api' || prov === 'local';
+    const count = metered ? `${plural(snaps.length, 'account')}, ${snaps.filter(s => s.usage?.last_30d?.turns > 0).length} with usage in the last 30 days`
+      : `${plural(snaps.length, 'account')}, ${snaps.filter(isLive).length} live`;
     return `<section class="block" style="padding-bottom:28px">
-      <div class="block-head" style="margin-bottom:10px"><h2 class="group-name">${logo(prov)}${esc(PROVIDERS[prov].name)}</h2><p>${plural(snaps.length, 'account')}, ${snaps.filter(isLive).length} live</p></div>
+      <div class="block-head" style="margin-bottom:10px"><h2 class="group-name">${logo(prov)}${esc(PROVIDERS[prov].name)}</h2><p>${count}</p></div>
       ${rows}</section>`;
   }).join('');
-  const realAccounts = real(r);
+  const realAccounts = real(r).filter(s => !isMetered(s)), meteredAccounts = real(r).filter(s => isMetered(s) && !isUnclaimed(s));
+  const nApi = meteredAccounts.filter(isApi).length, nLocal = meteredAccounts.filter(isLocal).length;
+  const meteredLine = meteredAccounts.length ? `${cap(andList([nApi ? plural(nApi, 'API account') : '', nLocal ? plural(nLocal, 'local account') : ''].filter(Boolean)))} ${meteredAccounts.length === 1 ? 'is' : 'are'} counted from log sources.` : '';
   const activeSnap = sp ? r.accounts.find(s => s.account.id === sp.active_account_id) : null;
   const home = sp ? esc(sp.path.replace(/^\/Users\/[^/]+/, '~').replace(/\/projects$/, '')) : '';
   const sharedBlock = sp ? `<section class="block" id="acct-${esc(sp.unassigned_account_id || 'claude-shared')}" style="padding-bottom:28px">
@@ -2203,7 +2655,7 @@ function viewAccounts(r) {
       ${poolSnap ? `<p class="note"><strong>${tok(poolSnap.usage?.last_30d?.total_tokens)} tokens</strong> (${usd(poolSnap.usage?.last_30d?.estimated_api_value_usd)} at API rates) were logged before then, or under a login drawdown does not track. The logs do not say which subscription they used, so they are counted as <strong>Unassigned Claude usage</strong>: in every total, under no one account.</p>` : ''}
     </section>` : '';
   return `<div class="view-head">
-      <div><h1>Accounts</h1><p>${realAccounts.length ? `${plural(realAccounts.length, 'account')}, ${realAccounts.filter(isLive).length} reporting live. drawdown signs in through each provider's own CLI and never stores a password or token.` : 'Connect an account to start. drawdown signs in through each provider\'s own CLI and never stores a password or token.'}</p></div>
+      <div><h1>Accounts</h1><p>${realAccounts.length ? `${plural(realAccounts.length, 'subscription')}, ${realAccounts.filter(isLive).length} reporting live.${meteredLine ? ` ${meteredLine}` : ''} drawdown signs in through each provider's own CLI and never stores a password or token.` : meteredLine ? `${meteredLine} Connect a subscription to track its limits too.` : 'Connect an account to start. drawdown signs in through each provider\'s own CLI and never stores a password or token.'}</p></div>
       <div class="view-tools">
         <button class="btn solid" data-act="connect" data-provider="claude">Connect Claude</button>
         <button class="btn" data-act="connect" data-provider="codex">Connect Codex</button>
@@ -2212,6 +2664,7 @@ function viewAccounts(r) {
     </div>
     ${groups}
     ${sharedBlock}
+    ${sourcesBlock(r)}
     ${alertSettings(r)}
     <details class="block">
       <summary>Set up from the terminal</summary>
@@ -2256,7 +2709,9 @@ function route() {
   if (S.view === 'accounts' && sub) { S.focusId = decodeURIComponent(sub); S.open.add(S.focusId); }
   hideTip();
   render();
-  const target = S.view === 'accounts' && S.focusId ? document.getElementById('acct-' + S.focusId) : S.view === 'budget' && sub === 'value' ? $('#value') : null;
+  const target = S.view === 'accounts' && S.focusId ? document.getElementById('acct-' + S.focusId)
+    : S.view === 'budget' && sub === 'value' ? $('#value')
+    : S.view === 'usage' && sub === 'records' ? $('#records') : null;
   if (target) target.scrollIntoView({ block: 'start' }); else scrollTo(0, 0);
 }
 

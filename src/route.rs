@@ -458,6 +458,7 @@ pub(crate) mod tests {
                 env: BTreeMap::new(),
                 enabled: true,
                 notes: None,
+                rules: Default::default(),
             },
             collected_at: iso(NOW),
             auth_status: AuthStatus::LocalAndHook,
@@ -492,6 +493,7 @@ pub(crate) mod tests {
             routing: None,
             alerts: Vec::new(),
             breakdown: Default::default(),
+            sources: Vec::new(),
         }
     }
 

@@ -245,6 +245,8 @@ fn short_name(p: Provider) -> &'static str {
         Provider::Claude => "Cl",
         Provider::Codex => "Cx",
         Provider::Agy => "Ag",
+        Provider::Api => "Api",
+        Provider::Local => "Lo",
     }
 }
 

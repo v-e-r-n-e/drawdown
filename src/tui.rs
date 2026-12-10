@@ -248,7 +248,9 @@ pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<
                     None => Some(Provider::Claude),
                     Some(Provider::Claude) => Some(Provider::Codex),
                     Some(Provider::Codex) => Some(Provider::Agy),
-                    Some(Provider::Agy) => None,
+                    Some(Provider::Agy) => Some(Provider::Api),
+                    Some(Provider::Api) => Some(Provider::Local),
+                    Some(Provider::Local) => None,
                 };
                 app.scroll = 0;
             }
@@ -2231,7 +2233,7 @@ fn accounts_view(app: &App, w: usize) -> Vec<L> {
         pal,
     ));
     let lw = 14;
-    for prov in PROVIDER_ORDER {
+    for prov in ALL_PROVIDERS {
         let snaps: Vec<&&AccountSnapshot> = accounts.iter().filter(|s| s.account.provider == prov).collect();
         if snaps.is_empty() {
             continue;
@@ -2896,6 +2898,7 @@ mod tests {
             turns: parts.iter().map(|s| s.turns).sum(),
             api_rate_usd: parts.iter().map(|s| s.api_rate_usd).sum(),
             by_provider: parts,
+            usage_charges: None,
         }
     }
 

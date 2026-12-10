@@ -32,6 +32,20 @@ impl ModelPrice {
 /// Figures reflect standard public API list pricing as a reference benchmark
 /// for comparing flat-rate subscription ROI.
 pub fn lookup_price(model: &str) -> ModelPrice {
+    known_price(model).unwrap_or(FALLBACK_PRICE)
+}
+
+/// The conservative rate for a model no rule below names.
+const FALLBACK_PRICE: ModelPrice = ModelPrice {
+    input_per_mtok: 2.0,
+    output_per_mtok: 10.0,
+    cache_read_per_mtok: 0.20,
+    cache_write_per_mtok: 2.0,
+};
+
+/// The price table's rate for a model one of its rules names, or None when only the fallback
+/// would apply. Raw log sources price a turn from the table only when its model is known here.
+pub fn known_price(model: &str) -> Option<ModelPrice> {
     let m = model.to_ascii_lowercase();
 
     // Anthropic Claude family. List prices per million tokens, checked against Anthropic's
@@ -46,36 +60,36 @@ pub fn lookup_price(model: &str) -> ModelPrice {
     };
     if m.contains("fable") || m.contains("mythos") {
         if m.contains("5-2") {
-            return claude(8.0, 40.0, 0.025);
+            return Some(claude(8.0, 40.0, 0.025));
         }
         if m.contains("5-1") {
-            return claude(10.0, 50.0, 0.025);
+            return Some(claude(10.0, 50.0, 0.025));
         }
-        return claude(10.0, 50.0, 0.1);
+        return Some(claude(10.0, 50.0, 0.1));
     }
     if m.contains("opus") {
         if m.contains("opus-4-0") || m.contains("opus-4-1") || m.contains("claude-3-opus") {
-            return claude(15.0, 75.0, 0.1);
+            return Some(claude(15.0, 75.0, 0.1));
         }
         if m.contains("opus-5-5") {
-            return claude(4.0, 20.0, 0.05);
+            return Some(claude(4.0, 20.0, 0.05));
         }
-        return claude(5.0, 25.0, 0.1);
+        return Some(claude(5.0, 25.0, 0.1));
     }
     if m.contains("sonnet") {
         if m.contains("sonnet-5-5") {
-            return claude(2.0, 10.0, 0.05);
+            return Some(claude(2.0, 10.0, 0.05));
         }
         if m.contains("sonnet-5") {
-            return claude(2.0, 10.0, 0.1);
+            return Some(claude(2.0, 10.0, 0.1));
         }
-        return claude(3.0, 15.0, 0.1);
+        return Some(claude(3.0, 15.0, 0.1));
     }
     if m.contains("haiku") {
         if m.contains("haiku-5-5") {
-            return claude(0.10, 0.50, 0.1);
+            return Some(claude(0.10, 0.50, 0.1));
         }
-        return claude(1.0, 5.0, 0.1);
+        return Some(claude(1.0, 5.0, 0.1));
     }
 
     // OpenAI / Codex family
@@ -89,108 +103,103 @@ pub fn lookup_price(model: &str) -> ModelPrice {
         cache_write_per_mtok: cache_write,
     };
     if m.contains("gpt-6.2-astra") {
-        return flat(8.0, 40.0, 0.40, 10.0);
+        return Some(flat(8.0, 40.0, 0.40, 10.0));
     }
     if m.contains("gpt-6.2-sol") {
-        return flat(2.0, 10.0, 0.10, 2.5);
+        return Some(flat(2.0, 10.0, 0.10, 2.5));
     }
     // Codex logs its automatic review model as "codex-auto-review"; ccusage resolves the same
     // turns to gpt-5.6-luna.
     if m.contains("gpt-5.6-luna") || m.contains("codex-auto-review") {
-        return flat(0.20, 1.20, 0.02, 0.25);
+        return Some(flat(0.20, 1.20, 0.02, 0.25));
     }
     if m.contains("gemini-4-neon") {
-        return flat(3.0, 15.0, 0.15, 3.0);
+        return Some(flat(3.0, 15.0, 0.15, 3.0));
     }
     if m.contains("gemini-4-hydrogen") {
-        return flat(1.5, 7.5, 0.075, 1.5);
+        return Some(flat(1.5, 7.5, 0.075, 1.5));
     }
     if m.contains("gemini-4-carbon") {
-        return flat(4.0, 20.0, 0.20, 4.0);
+        return Some(flat(4.0, 20.0, 0.20, 4.0));
     }
     if m.contains("gpt-5") && m.contains("mini") {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 0.25,
             output_per_mtok: 2.0,
             cache_read_per_mtok: 0.025,
             cache_write_per_mtok: 0.25,
-        };
+        });
     }
     if m.contains("gpt-5") || m.contains("codex") {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 1.25,
             output_per_mtok: 10.0,
             cache_read_per_mtok: 0.125,
             cache_write_per_mtok: 1.25,
-        };
+        });
     }
     if m.contains("o3-pro") {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 20.0,
             output_per_mtok: 80.0,
             cache_read_per_mtok: 5.0,
             cache_write_per_mtok: 20.0,
-        };
+        });
     }
     if m.contains("o3") && !m.contains("mini") {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 2.0,
             output_per_mtok: 8.0,
             cache_read_per_mtok: 0.50,
             cache_write_per_mtok: 2.0,
-        };
+        });
     }
     if m.contains("o4-mini") || m.contains("o3-mini") {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 1.10,
             output_per_mtok: 4.40,
             cache_read_per_mtok: 0.275,
             cache_write_per_mtok: 1.10,
-        };
+        });
     }
     if m.contains("gpt-4.1-mini") || m.contains("gpt-4o-mini") {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 0.40,
             output_per_mtok: 1.60,
             cache_read_per_mtok: 0.10,
             cache_write_per_mtok: 0.40,
-        };
+        });
     }
     if m.contains("gpt-4") {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 2.0,
             output_per_mtok: 8.0,
             cache_read_per_mtok: 0.50,
             cache_write_per_mtok: 2.0,
-        };
+        });
     }
 
     // Google Gemini / Antigravity family
     if m.contains("gemini") && (m.contains("flash") || m.contains("hydrogen") || m.contains("argon"))
     {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 0.30,
             output_per_mtok: 2.50,
             cache_read_per_mtok: 0.075,
             cache_write_per_mtok: 0.30,
-        };
+        });
     }
     if m.contains("gemini") || m.contains("neon") || m.contains("carbon") {
-        return ModelPrice {
+        return Some(ModelPrice {
             input_per_mtok: 2.0,
             output_per_mtok: 12.0,
             cache_read_per_mtok: 0.50,
             cache_write_per_mtok: 2.0,
-        };
+        });
     }
 
-    // Conservative fallback
-    ModelPrice {
-        input_per_mtok: 2.0,
-        output_per_mtok: 10.0,
-        cache_read_per_mtok: 0.20,
-        cache_write_per_mtok: 2.0,
-    }
+    // Conservative fallback: not a known model
+    None
 }
 
 /// Provider-aware monthly USD price inference from detected plan / rate-limit tier strings.
@@ -237,6 +246,8 @@ pub fn infer_monthly_price(provider: crate::model::Provider, tier: &str) -> Opti
                 None
             }
         }
+        // Billed per token, or your own hardware: no plan to infer a price from.
+        crate::model::Provider::Api | crate::model::Provider::Local => None,
     }
 }
 

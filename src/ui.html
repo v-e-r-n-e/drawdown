@@ -49,6 +49,8 @@
     --claude: oklch(0.775 0.14 58);
     --codex: oklch(0.955 0.03 104);
     --agy: oklch(0.81 0.09 232);
+    --api: oklch(0.76 0.13 330);
+    --local: oklch(0.8 0.1 150);
   }
   html[data-theme="light"] {
     color-scheme: light;
@@ -66,6 +68,8 @@
     --claude: oklch(0.63 0.165 46);
     --codex: oklch(0.265 0.052 166);
     --agy: oklch(0.52 0.13 252);
+    --api: oklch(0.52 0.17 330);
+    --local: oklch(0.5 0.1 150);
   }
 
   *, *::before, *::after { box-sizing: border-box; }
@@ -295,7 +299,7 @@
   .lrow + .lrow { margin-top: 26px; }
   .lname { align-self: center; font-size: 14.5px; font-weight: 600; line-height: 1.25; color: var(--ink-2); }
   .chip { width: 10px; height: 10px; flex: none; background: var(--c, var(--ink)); }
-  .chip.claude { --c: var(--claude); } .chip.codex { --c: var(--codex); } .chip.agy { --c: var(--agy); }
+  .chip.claude { --c: var(--claude); } .chip.codex { --c: var(--codex); } .chip.agy { --c: var(--agy); } .chip.api { --c: var(--api); } .chip.local { --c: var(--local); }
   .who { text-decoration: none; display: block; min-width: 0; }
   .who-name { display: block; font-weight: 700; font-size: 20px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   a.who:hover .who-name { text-decoration: underline; text-underline-offset: 3px; }
@@ -460,7 +464,7 @@
   .chart .axis { stroke: var(--rule-2); stroke-width: 1; shape-rendering: crispEdges; }
   .chart .hit { fill: transparent; }
   .chart g.day.hot .hit { fill: var(--rule); }
-  .s-claude { fill: var(--claude); } .s-codex { fill: var(--codex); } .s-agy { fill: var(--agy); }
+  .s-claude { fill: var(--claude); } .s-codex { fill: var(--codex); } .s-agy { fill: var(--agy); } .s-api { fill: var(--api); } .s-local { fill: var(--local); }
   .s-output { fill: var(--ink); } .s-input { fill: var(--ink); opacity: 0.68; } .s-cache_write { fill: var(--ink); opacity: 0.42; } .s-cache_read { fill: var(--ink); opacity: 0.22; }
   .chart .line { fill: none; stroke: var(--off); stroke-width: 1; stroke-linejoin: round; }
   .chart .line.hot { stroke: var(--c, var(--ink)); stroke-width: 2.5; }
@@ -470,7 +474,7 @@
   .legend-row { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 14px; font-size: 14px; color: var(--ink-2); }
   .legend-row span { display: inline-flex; align-items: center; gap: 8px; }
   .legend-row i { width: 10px; height: 10px; background: var(--ink); }
-  .legend-row i.claude { background: var(--claude); } .legend-row i.agy { background: var(--agy); } .legend-row i.codex { background: var(--codex); }
+  .legend-row i.claude { background: var(--claude); } .legend-row i.agy { background: var(--agy); } .legend-row i.codex { background: var(--codex); } .legend-row i.api { background: var(--api); } .legend-row i.local { background: var(--local); }
   .legend-row i.input { opacity: 0.68; } .legend-row i.cache_write { opacity: 0.42; } .legend-row i.cache_read { opacity: 0.22; }
   #tip {
     position: fixed; z-index: 30; pointer-events: none; display: none;
@@ -896,8 +900,14 @@ const PROVIDERS = {
   claude: { name: 'Claude', cli: 'claude' },
   codex: { name: 'Codex', cli: 'codex' },
   agy: { name: 'Antigravity', cli: 'agy' },
+  api: { name: 'API', cli: '' },
+  local: { name: 'Local', cli: '' },
 };
+// Providers with plan limits. API and local accounts have none: their usage comes from the raw
+// log sources in the config, so they join only the usage, budget, history and accounts views.
 const PROVIDER_ORDER = ['claude', 'codex', 'agy'];
+const USAGE_ORDER = [...PROVIDER_ORDER, 'api', 'local'];
+function isMetered(snap) { return snap.account.provider === 'api' || snap.account.provider === 'local'; }
 const TYPES = [
   ['output', 'Output', 'output_tokens'],
   ['input', 'Input', 'input_tokens'],
@@ -1066,8 +1076,8 @@ function planOf(snap) { return cap(snap.detected_plan || snap.account.plan || ''
 function identOf(snap) { return snap.detected_identity || snap.account.account_identifier || ''; }
 function renewalOf(snap) { return snap.account.renewal_day || snap.detected_renewal_day || null; }
 function isLive(snap) { return snap.auth_status === 'live_oauth' || snap.auth_status === 'local_and_hook'; }
-function byProvider(accounts) {
-  return PROVIDER_ORDER.map(p => [p, accounts.filter(s => s.account.provider === p)]).filter(([, list]) => list.length);
+function byProvider(accounts, order = PROVIDER_ORDER) {
+  return order.map(p => [p, accounts.filter(s => s.account.provider === p)]).filter(([, list]) => list.length);
 }
 function stateOf(snap) {
   switch (snap.auth_status) {
@@ -1664,7 +1674,7 @@ function viewBudget(r) {
     : `<p class="empty">Nothing to split yet.</p>`;
 
   // Paid versus worth, account by account.
-  const valueRows = byProvider(r.accounts).map(([prov, snaps]) => {
+  const valueRows = byProvider(r.accounts, USAGE_ORDER).map(([prov, snaps]) => {
     const rows = snaps.map(s => {
       const x = s.token_spend || {}, paid = x.actual_spend_30d_usd || 0, worth = x.api_rate_30d_usd || 0, diff = worth - paid;
       const cyc = s.account.billing_cycle;
@@ -1691,7 +1701,7 @@ function viewBudget(r) {
           <td class="n">${ts.actual_per_mtok_30d_usd != null ? usd(ts.actual_per_mtok_30d_usd, 2) : '–'}</td><td class="n">${ts.api_per_mtok_30d_usd != null ? usd(ts.api_per_mtok_30d_usd, 2) : '–'}</td></tr>
       </tbody></table></div>` : `<p class="empty">Connect an account to compare what you pay with what you use.</p>`;
   const hasPool = r.accounts.some(s => isPool(s, r));
-  const idle = r.accounts.filter(s => (s.token_spend?.actual_spend_30d_usd || 0) > 0 && !(s.token_spend?.api_rate_30d_usd > 0) && !(hasPool && s.account.provider === 'claude'));
+  const idle = r.accounts.filter(s => (s.token_spend?.actual_spend_30d_usd || 0) > 0 && !(s.token_spend?.api_rate_30d_usd > 0) && !(hasPool && s.account.provider === 'claude') && !(s.account.provider === 'local' && s.usage?.last_30d?.total_tokens > 0));
   const idleNote = idle.length ? `<p class="note"><strong>${idle.map(s => esc(s.account.label)).join(', ')}</strong> ${idle.length === 1 ? 'costs' : 'cost'} ${usd(idle.reduce((a, s) => a + s.token_spend.actual_spend_30d_usd, 0))} a month with no usage in ${idle.length === 1 ? 'its' : 'their'} session logs. Either the plan is idle, or the sessions were run under a different profile folder than the one drawdown reads for it.</p>` : '';
 
   const poolNote = hasPool ? `<p class="note">Claude sessions run in one shared profile, and its logs do not say which subscription each turn used. Until drawdown has watched your logins for a while, that usage sits on the <strong>Unassigned Claude usage</strong> line, so each Claude plan's own return reads low. The Claude and overall totals are right.</p>` : '';
@@ -1751,17 +1761,17 @@ function usageData(r) {
   for (const [k] of PERIODS) periods[k] = f === 'all' ? (ts[k] || ZERO()) : snaps.reduce((a, s) => addInto(a, s.usage?.[k]), ZERO());
   let dates = (ts.daily_30d || []).map(d => d.date);
   if (!dates.length) { const end = new Date(r.generated_at || Date.now()); dates = Array.from({ length: 30 }, (_, i) => new Date(end.getTime() - (29 - i) * 864e5).toISOString().slice(0, 10)); }
-  const days = dates.map(date => ({ date, all: ZERO(), claude: ZERO(), codex: ZERO(), agy: ZERO() }));
+  const days = dates.map(date => ({ date, all: ZERO(), ...Object.fromEntries(USAGE_ORDER.map(p => [p, ZERO()])) }));
   const at = Object.fromEntries(days.map(d => [d.date, d]));
   let haveDaily = false;
   for (const s of snaps) for (const [date, m] of Object.entries(s.usage?.by_day_30d || {})) {
     if (!at[date]) continue;
-    haveDaily = true; addInto(at[date].all, m); addInto(at[date][s.account.provider], m);
+    haveDaily = true; addInto(at[date].all, m); if (at[date][s.account.provider]) addInto(at[date][s.account.provider], m);
   }
   if (!haveDaily && f === 'all') for (const d of ts.daily_30d || []) {
     const x = at[d.date]; if (!x) continue;
     x.all.total_tokens = d.total_tokens; x.all.estimated_api_value_usd = d.api_rate_usd;
-    for (const p of PROVIDER_ORDER) { x[p].total_tokens = d[p + '_tokens'] || 0; x[p].estimated_api_value_usd = d[p + '_api_usd'] || 0; }
+    for (const p of USAGE_ORDER) { x[p].total_tokens = d[p + '_tokens'] || 0; x[p].estimated_api_value_usd = d[p + '_api_usd'] ?? d[p + '_usd'] ?? 0; }
   }
   let models;
   if (f === 'all') models = (ts.by_model_30d || []).map(m => ({ ...m }));
@@ -1793,7 +1803,7 @@ function viewUsage(r) {
   const typeSplit = sel.split === 'type';
   const legend = typeSplit
     ? TYPES.map(([k, label]) => `<span><i class="${k}"></i>${label}</span>`).join('')
-    : PROVIDER_ORDER.filter(p => u.days.some(d => d[p].total_tokens > 0)).map(p => `<span><i class="${p}"></i>${PROVIDERS[p].name}</span>`).join('');
+    : USAGE_ORDER.filter(p => u.days.some(d => d[p].total_tokens > 0)).map(p => `<span><i class="${p}"></i>${PROVIDERS[p].name}</span>`).join('');
 
   const periodLabel = PERIODS.find(([k]) => k === sel.period)[1].toLowerCase();
   const mix = total > 0 ? `<div class="mix" role="img" aria-label="Token mix">${TYPES.map(([k, , field]) => period[field] > 0 ? `<i class="${k}" style="flex:${period[field]}"></i>` : '').join('')}</div>
@@ -1979,7 +1989,7 @@ function monthsBlock(r) {
   if (months.length < 2) {
     return `<section class="block" id="months">${head}<p class="empty">${first ? `The ledger begins on ${esc(first)}` : 'The ledger is empty so far'}, so there is no history beyond this month yet. Each month adds a column here.</p></section>`;
   }
-  const provs = PROVIDER_ORDER.filter(p => months.some(m => (m.by_provider || []).some(b => b.id === p && b.api_rate_usd > 0)));
+  const provs = USAGE_ORDER.filter(p => months.some(m => (m.by_provider || []).some(b => b.id === p && b.api_rate_usd > 0)));
   const table = `<table class="sr"><caption>Usage by month at API rates</caption>
     <thead><tr><th>Month</th><th>Tokens</th><th>Turns</th><th>At API rates</th></tr></thead>
     <tbody>${months.map(m => `<tr><td>${esc(monthLabel(m.month, true))}</td><td>${tok(m.total_tokens)}</td><td>${Number(m.turns || 0).toLocaleString()}</td><td>${usd(m.api_rate_usd, 2)}</td></tr>`).join('')}</tbody></table>`;
@@ -2004,7 +2014,7 @@ function drawMonths() {
   months.forEach((m, i) => {
     const x = Math.round(i * step + (step - bw) / 2), cx = x + bw / 2;
     let y = T + plotH, segs = '';
-    for (const p of PROVIDER_ORDER) {
+    for (const p of USAGE_ORDER) {
       const v = (m.by_provider || []).find(b => b.id === p)?.api_rate_usd || 0; if (v <= 0) continue;
       const h = Math.max(1, v / max * plotH); y -= h;
       segs += `<rect class="s-${p}" x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${Math.max(0.5, h - 1).toFixed(1)}"/>`;
@@ -2021,7 +2031,7 @@ function drawMonths() {
 }
 function monthTip(i) {
   const m = monthState?.months[i]; if (!m) return '';
-  const rows = PROVIDER_ORDER.map(p => [p, (m.by_provider || []).find(b => b.id === p)]).filter(([, b]) => b && b.api_rate_usd > 0)
+  const rows = USAGE_ORDER.map(p => [p, (m.by_provider || []).find(b => b.id === p)]).filter(([, b]) => b && b.api_rate_usd > 0)
     .map(([p, b]) => `<dt><i style="background:${p === 'codex' ? 'var(--ground)' : `var(--${p})`}"></i>${PROVIDERS[p].name}</dt><dd>${usd(b.api_rate_usd, 2)}</dd>`).join('');
   return `<h3>${esc(monthLabel(m.month, true))}</h3><dl><dt class="total">At API rates</dt><dd class="total">${usd(m.api_rate_usd, 2)}</dd>${rows}<dt>Tokens</dt><dd>${tok(m.total_tokens)}</dd><dt>Turns</dt><dd>${Number(m.turns || 0).toLocaleString()}</dd></dl>`;
 }
@@ -2042,7 +2052,7 @@ function drawDaily() {
   const isUsd = sel.measure === 'usd' && !typeSplit;
   const series = typeSplit
     ? TYPES.slice().reverse().map(([k, label, field]) => ({ k, label, get: d => d.all[field] }))
-    : PROVIDER_ORDER.map(p => ({ k: p, label: PROVIDERS[p].name, get: d => isUsd ? d[p].estimated_api_value_usd : d[p].total_tokens }));
+    : USAGE_ORDER.map(p => ({ k: p, label: PROVIDERS[p].name, get: d => isUsd ? d[p].estimated_api_value_usd : d[p].total_tokens }));
   const fmt = isUsd ? v => usd(v, v < 100 ? 2 : 0) : tok, fmtAxis = isUsd ? usdShort : tok;
   const totals = u.days.map(d => series.reduce((a, s) => a + s.get(d), 0));
   const max = Math.max(0, ...totals);
@@ -2078,7 +2088,7 @@ function dailyTip(i) {
   const st = dailyState; if (!st) return '';
   const d = st.u.days[i];
   const rows = st.series.slice().reverse().filter(s => s.get(d) > 0).map(s => `<dt><i class="s-${s.k}" style="background:${st.typeSplit ? 'currentColor' : s.k === 'codex' ? 'var(--ground)' : `var(--${s.k})`};${st.typeSplit ? `opacity:${({ output: 1, input: 0.68, cache_write: 0.42, cache_read: 0.22 })[s.k]}` : ''}"></i>${s.label}</dt><dd>${st.fmt(s.get(d))}</dd>`).join('');
-  const other = st.isUsd ? `<dt>Tokens</dt><dd>${tok(d.all.total_tokens || st.series.reduce((a, s) => a, 0) || PROVIDER_ORDER.reduce((a, p) => a + d[p].total_tokens, 0))}</dd>` : `<dt>At API rates</dt><dd>${usd(d.all.estimated_api_value_usd || PROVIDER_ORDER.reduce((a, p) => a + d[p].estimated_api_value_usd, 0), 2)}</dd>`;
+  const other = st.isUsd ? `<dt>Tokens</dt><dd>${tok(d.all.total_tokens || st.series.reduce((a, s) => a, 0) || USAGE_ORDER.reduce((a, p) => a + d[p].total_tokens, 0))}</dd>` : `<dt>At API rates</dt><dd>${usd(d.all.estimated_api_value_usd || USAGE_ORDER.reduce((a, p) => a + d[p].estimated_api_value_usd, 0), 2)}</dd>`;
   return `<h3>${dayLabel(d.date, true)}</h3><dl><dt class="total">${st.isUsd ? 'At API rates' : 'Tokens'}</dt><dd class="total">${st.fmt(st.totals[i])}</dd>${rows}${other}</dl>`;
 }
 function hotDay(i, evt) {
@@ -2136,7 +2146,7 @@ function alertSettings(r) {
 
 function viewAccounts(r) {
   const sp = shared(r), poolSnap = r.accounts.find(s => isPool(s, r));
-  const groups = byProvider(real(r)).map(([prov, snaps]) => {
+  const groups = byProvider(real(r), USAGE_ORDER).map(([prov, snaps]) => {
     const rows = snaps.map(s => {
       const a = s.account, id = a.id, open = S.open.has(id);
       const [label, tone, why] = stateOf(s);
@@ -2149,7 +2159,7 @@ function viewAccounts(r) {
       for (const w of s.warnings || []) msgs.push(`<p class="msg is-warn">${rich(w)}</p>`);
       const tokens30 = s.usage?.last_30d?.total_tokens || 0;
       if (!tokens30 && prov === 'claude' && sp) msgs.push(`<p class="msg">No usage is tied to this login yet. Turns run in the shared profile while this login is signed in there are counted here, starting ${esc(sinceText(sp.tracking_since))}.</p>`);
-      else if (!tokens30 && prov !== 'agy') msgs.push(`<p class="msg">No sessions logged in ${esc(a.profile_dir || 'the default profile')} in the last 30 days. Usage only counts sessions run from this profile folder.</p>`);
+      else if (!tokens30 && prov !== 'agy' && !isMetered(s)) msgs.push(`<p class="msg">No sessions logged in ${esc(a.profile_dir || 'the default profile')} in the last 30 days. Usage only counts sessions run from this profile folder.</p>`);
       const lowest = (s.buckets || []).length ? Math.min(...s.buckets.map(b => b.remaining_percent)) : null;
       const more = open ? `<div class="acct-more" id="more-${esc(id)}">
           <dl>
@@ -2167,13 +2177,13 @@ function viewAccounts(r) {
         </div>` : '';
       return `<div class="acct" id="acct-${esc(id)}">
         <div class="acct-row">
-          <div><button class="acct-toggle" aria-expanded="${open}" data-act="toggle" data-id="${esc(id)}"><span><span class="acct-name">${esc(a.label)}${sp && sp.active_account_id === id ? ' <span class="tag" style="margin:0 0 0 8px;vertical-align:2px" title="This login is signed in to ~/.claude, where your terminal sessions run">In use now</span>' : ''}</span><span class="sub">${identOf(s) ? esc(identOf(s)) : s.account.provider === 'agy' ? (isLive(s) ? 'Signed in with Google' : 'Not signed in') : 'No email detected'}</span></span></button></div>
+          <div><button class="acct-toggle" aria-expanded="${open}" data-act="toggle" data-id="${esc(id)}"><span><span class="acct-name">${esc(a.label)}${sp && sp.active_account_id === id ? ' <span class="tag" style="margin:0 0 0 8px;vertical-align:2px" title="This login is signed in to ~/.claude, where your terminal sessions run">In use now</span>' : ''}</span><span class="sub">${identOf(s) ? esc(identOf(s)) : isMetered(s) ? 'From raw log sources' : s.account.provider === 'agy' ? (isLive(s) ? 'Signed in with Google' : 'Not signed in') : 'No email detected'}</span></span></button></div>
           <div class="acct-plan">${esc(planOf(s) || 'No plan set')}</div>
           <div class="acct-cost">${esc(cost)}${bill ? `<span class="sub">${esc(bill)}</span>` : ''}</div>
           <div class="acct-state"><span class="state is-${tone}">${esc(label)}</span></div>
           <div class="acct-actions">
             ${canSignIn(s) ? `<button class="btn small${s.auth_status === 'needs_auth' ? ' solid' : ''}" data-act="login" data-id="${esc(id)}">${isLive(s) ? 'Sign in again' : 'Sign in'}</button>` : ''}
-            <button class="btn small" data-act="edit" data-id="${esc(id)}">Edit</button>
+            ${isMetered(s) ? '' : `<button class="btn small" data-act="edit" data-id="${esc(id)}">Edit</button>`}
           </div>
         </div>${more}
       </div>`;
@@ -2253,7 +2263,7 @@ function route() {
 /* ----------------------------------------------------------------- loader */
 const Loader = (() => {
   const SVG = 'http://www.w3.org/2000/svg';
-  const PROVIDERS = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
+  const PROVIDERS = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', api: 'API', local: 'Local' };
   // Each stroke is three passes of chalk over one line: [share of its length, alpha].
   // Full pressure where it lands, less as it lifts; the filter turns less alpha into drier chalk.
   const UPRIGHT = [[1, 0.86], [0.84, 0.57], [0.66, 1]];

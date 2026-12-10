@@ -19,6 +19,9 @@ pub struct DrawdownConfig {
     /// Desktop alerts: optional, and left out of the file while it holds the defaults.
     #[serde(default, skip_serializing_if = "crate::alerts::AlertSettings::is_default")]
     pub alerts: crate::alerts::AlertSettings,
+    /// Raw logs to read token usage from, for `api` and `local` accounts (docs/sources.md).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::sources::SourceConfig>,
 }
 
 fn default_version() -> u32 {
@@ -41,6 +44,7 @@ impl Default for DrawdownConfig {
             currency: "USD".to_string(),
             accounts: default_accounts(),
             alerts: Default::default(),
+            sources: Vec::new(),
         }
     }
 }
@@ -63,6 +67,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
             env: BTreeMap::new(),
             enabled: true,
             notes: Some("Uses `agy usage --json` via your existing Google OAuth login".to_string()),
+            rules: Default::default(),
         },
         AccountConfig {
             id: "codex-default".to_string(),
@@ -82,6 +87,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
             notes: Some(
                 "Uses `codex app-server` OAuth RPC and ~/.codex/sessions logs".to_string(),
             ),
+            rules: Default::default(),
         },
         AccountConfig {
             id: "claude-default".to_string(),
@@ -102,6 +108,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
                 "Uses Claude Code statusLine live quota hook and ~/.claude/projects logs"
                     .to_string(),
             ),
+            rules: Default::default(),
         },
     ]
 }

@@ -208,6 +208,8 @@ fn render_account(out: &mut String, snap: &AccountSnapshot, use_color: bool) {
         crate::model::Provider::Agy => c(BLUE),
         crate::model::Provider::Codex => c(GREEN),
         crate::model::Provider::Claude => c(MAGENTA),
+        crate::model::Provider::Api => c(CYAN),
+        crate::model::Provider::Local => c(DIM),
     };
 
     let (status_color, status_label) = match snap.auth_status {

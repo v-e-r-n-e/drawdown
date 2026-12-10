@@ -98,6 +98,7 @@ pub async fn run_server(
         routing: None,
         alerts: Vec::new(),
         breakdown: Default::default(),
+        sources: Vec::new(),
     };
 
     let state = Arc::new(ServerState {
@@ -377,6 +378,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                                     crate::model::Provider::Claude => "~/.claude",
                                     crate::model::Provider::Codex => "~/.codex",
                                     crate::model::Provider::Agy => "~/.agy",
+                                    // Not reached: only Claude and Codex profiles get a folder.
+                                    crate::model::Provider::Api | crate::model::Provider::Local => "",
                                 };
                                 incoming.profile_dir = Some(format!("{prefix}-{}", incoming.id));
                             }
@@ -414,6 +417,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
         }
         ("POST", "/api/connect") => {
             match serde_json::from_slice::<ConnectRequest>(body) {
+                Ok(req) if req.provider.is_metered() => {
+                    let msg = serde_json::json!({
+                        "error": "api and local accounts have no sign-in: add them to the config with a match rule (see docs/sources.md)."
+                    })
+                    .to_string();
+                    write_response(&mut stream, 400, "application/json", msg.as_bytes()).await?;
+                }
                 Ok(req) => {
                     let new_acc = {
                         let mut cfg = state.config.write().await;
@@ -443,6 +453,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                                 Provider::Claude => "~/.claude",
                                 Provider::Codex => "~/.codex",
                                 Provider::Agy => "~/.agy",
+                                // Turned away above.
+                                Provider::Api | Provider::Local => "",
                             };
                             Some(format!("{prefix}-{n}"))
                         } else {
@@ -458,6 +470,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                                 Provider::Claude => "Claude Subscription".to_string(),
                                 Provider::Codex => "ChatGPT Subscription".to_string(),
                                 Provider::Agy => "Google AI".to_string(),
+                                Provider::Api | Provider::Local => String::new(),
                             },
                             monthly_cost_usd: req.monthly_cost_usd.unwrap_or(0.0),
                             billing_cycle: BillingCycle::Monthly,
@@ -469,6 +482,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                             env: BTreeMap::new(),
                             enabled: true,
                             notes: None,
+                            rules: Default::default(),
                         };
                         cfg.accounts.push(acc.clone());
                         keep_file_alerts(&mut cfg, &state.config_path);
@@ -595,6 +609,9 @@ async fn spawn_browser_oauth_login(state: Arc<ServerState>, acc: AccountConfig) 
                     "AGY sign-in is interactive — run `agy` once in a terminal to complete Google OAuth."
                 ))
             }
+            Provider::Api | Provider::Local => Err(anyhow::anyhow!(
+                "api and local accounts have no sign-in: their usage comes from raw log sources."
+            )),
         };
 
         match outcome {

@@ -8,8 +8,13 @@
 //!
 //! A row holds the log folder it came from, a key that identifies the turn, its time, the model
 //! name, the token counts, the session id and the working directory the session ran in. Never
-//! message text, prompts or tool output. Dollars are not stored: they come from `src/pricing.rs`
-//! when the rows are read, so a price correction applies to old turns too.
+//! message text, prompts or tool output. Dollars from the price table are not stored: they come
+//! from `src/pricing.rs` when the rows are read, so a price correction applies to old turns too.
+//! The one dollar figure stored is the cost a raw log source recorded for a turn, when it did.
+//!
+//! Raw log sources (`src/sources.rs`) are any other harness's logs. Their turns are kept under
+//! roots of their own (see `SCHEMA_V2`), out of every path the built-in readers use, and a turn
+//! one of those readers already counted is not counted again.
 //!
 //! The same turn is never counted twice:
 //! - Claude Code repeats an assistant message on several lines (one per content block) and copies
@@ -45,7 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const FILE_NAME: &str = "ledger.db";
 /// Bump with a migration step in `Ledger::migrate` whenever the tables change.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 const US_PER_DAY: i64 = 86_400_000_000;
 /// A log file untouched for longer than this holds no turn inside the 30-day window. The direct
 /// scan skips such files, and a log folder counts as a usage source only if it has a newer one.
@@ -168,6 +173,25 @@ CREATE TABLE IF NOT EXISTS month_totals (
     cache_write    INTEGER NOT NULL,
     cache_write_1h INTEGER NOT NULL,
     PRIMARY KEY (month, provider, model)
+);
+";
+
+/// Version 2: raw log sources. Adding columns leaves every existing row as it is (both start
+/// NULL), so the migration rewrites nothing and a ledger whose logs are gone keeps its history.
+/// - `turns.cost`: the dollars a log recorded for the turn, when it recorded any.
+/// - `turns.dest_id`: where a turn from a raw log source was sent, so a change to the accounts'
+///   match rules can route stored turns again.
+/// A source's files hang under a root with provider `source`; its turns under one root per
+/// account that claims them (provider `api` or `local`, path `<source>#<account id>`), or
+/// `unassigned` (path `<source>#`) when none does.
+const SCHEMA_V2: &str = "
+ALTER TABLE turns ADD COLUMN cost REAL;
+ALTER TABLE turns ADD COLUMN dest_id INTEGER;
+CREATE TABLE IF NOT EXISTS dests (
+    id       INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    host     TEXT NOT NULL,
+    UNIQUE (provider, host)
 );
 ";
 
@@ -394,7 +418,9 @@ impl Ledger {
             path: path.to_path_buf(),
         };
         if version < SCHEMA_VERSION {
-            ledger.migrate().map_err(classify)?;
+            // Never `Damaged`: a migration that fails leaves the file as it was (one transaction)
+            // and the reading reads the logs directly, so history is never set aside for it.
+            ledger.migrate().map_err(|e| OpenFailure::Other(e.into()))?;
         }
         Ok(ledger)
     }
@@ -411,6 +437,9 @@ impl Ledger {
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('created_at', ?1)",
                 [Utc::now().to_rfc3339()],
             )?;
+        }
+        if version < 2 {
+            tx.execute_batch(SCHEMA_V2)?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         tx.commit()
@@ -1078,6 +1107,8 @@ fn parse_all(provider: Provider, jobs: &[Job], models: &BTreeMap<u64, String>) -
                 parse_codex_file(&job.found.path, job.from, job.state.as_deref(), now_us).ok()
             }
             Provider::Agy => parse_agy_file(&job.found, models),
+            // Raw log sources are read by `sync_source`.
+            Provider::Api | Provider::Local => None,
         }
     };
     let threads = std::thread::available_parallelism()
@@ -1235,6 +1266,8 @@ impl Ledger {
         match provider {
             Provider::Claude | Provider::Codex => walk_jsonl(root, cutoff, &mut found),
             Provider::Agy => walk_agy(root, cutoff, &mut found),
+            // Raw log sources are read by `sync_source`.
+            Provider::Api | Provider::Local => {}
         }
         let mut stats = SyncStats {
             files: found.len(),
@@ -1649,6 +1682,7 @@ pub fn merge_metrics(dst: &mut TokenMetrics, src: &TokenMetrics) {
     dst.total_tokens = dst.total_tokens.saturating_add(src.total_tokens);
     dst.turns = dst.turns.saturating_add(src.turns);
     dst.estimated_api_value_usd += src.estimated_api_value_usd;
+    crate::model::CostBasis::merge(&mut dst.cost, &src.cost);
 }
 
 /// Adds `src` into `dst`, window by window. `dst.source` is left as it is.
@@ -1837,6 +1871,8 @@ pub struct Segment {
     pub range: TimeRange,
     pub account_id: String,
     pub account_label: String,
+    /// An `api` account's own price, for turns whose log recorded no cost
+    pub price: Option<crate::pricing::ModelPrice>,
 }
 
 /// Where an account's logs live.
@@ -1845,6 +1881,9 @@ pub fn account_root(a: &AccountConfig) -> PathBuf {
         Provider::Claude => claude::resolve_claude_dir(a).join("projects"),
         Provider::Codex => codex::resolve_codex_home(a).join("sessions"),
         Provider::Agy => agy_usage::conversations_dir(a),
+        // Not a folder: the turns an `api` or `local` account claims from every raw log source
+        // (see `claimed_roots`).
+        Provider::Api | Provider::Local => PathBuf::from(format!("#{}", a.id)),
     }
 }
 
@@ -1855,6 +1894,7 @@ fn whole_root(a: &AccountConfig) -> Segment {
         range: TimeRange::ALL,
         account_id: a.id.clone(),
         account_label: a.label.clone(),
+        price: a.rules.configured_price(),
     }
 }
 
@@ -1884,6 +1924,8 @@ pub fn segments_from_config(accounts: &[AccountConfig]) -> Vec<Segment> {
     let enabled: Vec<&AccountConfig> = accounts.iter().filter(|a| a.enabled).collect();
     let mut out: Vec<Segment> = enabled.iter().map(|a| whole_root(a)).collect();
     out.extend(claude::shared_profile_segments_for_config(&enabled));
+    // Turns from raw log sources that no account claims.
+    out.push(whole_root(&crate::sources::unassigned_account()));
     dedupe_segments(out)
 }
 
@@ -2014,9 +2056,16 @@ struct Span {
     sums: Sums,
     first: i64,
     last: i64,
+    /// Turns from raw log sources: their dollars, summed turn by turn (each turn's figure
+    /// depends on what its log recorded). None for the built-in readers' turns, priced by model.
+    usd: Option<f64>,
 }
 
 impl Span {
+    fn dollars(&self, model: &str) -> f64 {
+        self.usd.unwrap_or_else(|| self.sums.usd(model))
+    }
+
     fn add(&mut self, s: &Sums, ts: i64) {
         if self.sums.turns == 0 {
             self.first = ts;
@@ -2081,20 +2130,49 @@ impl Ledger {
         // (segment, folder, model) and (segment, session, folder, model)
         let mut by_project: HashMap<(usize, Option<i64>, i64), Span> = HashMap::new();
         let mut by_session: HashMap<(usize, i64, Option<i64>, i64), Span> = HashMap::new();
+        let models = self.model_names()?;
         {
             let mut stmt = self.conn.prepare_cached(&format!(
                 "SELECT ts, model_id, folder_id, session_id, {TURN_COLUMNS} FROM turns
                  WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3"
             ))?;
             for (i, seg) in segments.iter().enumerate() {
-                let Some(root_id) = self.root_id(seg.provider, &seg.root)? else {
-                    continue;
-                };
                 let lo = seg.range.from.map_or(lo0, |f| f.max(lo0));
                 let hi = seg.range.to.unwrap_or(i64::MAX).min(cap);
                 if lo >= hi {
                     continue;
                 }
+                if seg.provider.is_metered() {
+                    // An `api` or `local` account: its turns from every raw log source, each
+                    // priced on its own.
+                    let roots = self.claimed_roots(seg.provider, &seg.account_id)?;
+                    let charged = seg.provider == Provider::Api
+                        && seg.account_id != crate::sources::UNASSIGNED_ID;
+                    self.source_rows(&roots, lo, hi, |r| {
+                        let usd = if charged {
+                            let model = models.get(&r.model_id).map_or("", String::as_str);
+                            crate::sources::turn_usd(r.cost, model, &r.sums.counts(), seg.price).0
+                        } else {
+                            0.0
+                        };
+                        let put = |span: &mut Span| {
+                            span.add(&r.sums, r.ts);
+                            *span.usd.get_or_insert(0.0) += usd;
+                        };
+                        if project_lo.is_some_and(|p| r.ts >= p) {
+                            put(by_project.entry((i, r.folder, r.model_id)).or_default());
+                        }
+                        if let Some(session) = r.session {
+                            if session_lo.is_some_and(|p| r.ts >= p) {
+                                put(by_session.entry((i, session, r.folder, r.model_id)).or_default());
+                            }
+                        }
+                    })?;
+                    continue;
+                }
+                let Some(root_id) = self.root_id(seg.provider, &seg.root)? else {
+                    continue;
+                };
                 let mut rows = stmt.query(params![root_id, lo, hi])?;
                 while let Some(row) = rows.next()? {
                     let ts: i64 = row.get(0)?;
@@ -2137,14 +2215,13 @@ impl Ledger {
         all_groups.sort();
         let short = display_names(&all_groups, &home_dir());
         let name_of = |g: &str| short.get(g).cloned().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
-        let models = self.model_names()?;
         let model_of = |m: i64| models.get(&m).cloned().unwrap_or_default();
 
         // Projects
         let mut projects: HashMap<String, ProjectAcc> = HashMap::new();
         for ((i, folder, model), span) in &by_project {
             let seg = &segments[*i];
-            let usd = span.sums.usd(&model_of(*model));
+            let usd = span.dollars(&model_of(*model));
             let acc = projects.entry(group_of(folder)).or_default();
             acc.sums.add(&span.sums);
             acc.usd += usd;
@@ -2200,7 +2277,7 @@ impl Ledger {
         for ((i, session, folder, model), span) in &by_session {
             let seg = &segments[*i];
             let model = model_of(*model);
-            let usd = span.sums.usd(&model);
+            let usd = span.dollars(&model);
             let acc = sessions
                 .entry((seg.provider, *session))
                 .or_insert_with(|| SessionAcc {
@@ -2354,6 +2431,18 @@ impl Ledger {
     /// Totals over everything in the ledger, by calendar month (UTC). Past months are kept
     /// summed in the ledger; only this month is added up at each reading.
     pub fn totals(&mut self, now: DateTime<Utc>) -> Result<LedgerTotals> {
+        self.totals_with(now, &HashMap::new())
+    }
+
+    /// The same, pricing `api` turns whose log recorded no cost at their account's own price
+    /// (`prices`, by account id) where it has one. Turns from raw log sources are not in the
+    /// cached month totals: they are summed at each reading, with the dollars their rules give
+    /// (`api`: what they cost; `local` and unassigned: none).
+    pub fn totals_with(
+        &mut self,
+        now: DateTime<Utc>,
+        prices: &HashMap<String, crate::pricing::ModelPrice>,
+    ) -> Result<LedgerTotals> {
         let this_month = month_key(month_start_us(now));
         let start = month_start_us(now);
         let next = next_month_start_us(now);
@@ -2387,6 +2476,7 @@ impl Ledger {
                         SUM(t.cache_read), SUM(t.cache_write), SUM(MIN(t.cache_write_1h, t.cache_write))
                  FROM turns t JOIN roots r ON r.id = t.root_id JOIN models m ON m.id = t.model_id
                  WHERE t.ts >= ?1 AND t.ts < ?2
+                   AND r.provider NOT IN ('source', 'api', 'local', 'unassigned')
                  GROUP BY 1, 2, 3",
                 params![from, start],
             )?;
@@ -2425,6 +2515,22 @@ impl Ledger {
                 .conn
                 .prepare_cached("SELECT MIN(ts), MAX(ts) FROM turns WHERE root_id = ?1")?;
             for (root_id, provider, _) in self.roots()? {
+                if provider == SOURCE_ROOT {
+                    continue;
+                }
+                let (a, b): (Option<i64>, Option<i64>) =
+                    span.query_row([root_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                first = match (first, a) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (x, y) => x.or(y),
+                };
+                last = match (last, b) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (x, y) => x.or(y),
+                };
+                if is_source_root(&provider) {
+                    continue;
+                }
                 let mut sums: HashMap<(String, i64), Sums> = HashMap::new();
                 let mut rows = recent.query(params![root_id, start])?;
                 while let Some(row) = rows.next()? {
@@ -2438,41 +2544,46 @@ impl Ledger {
                     let model = names.get(&model).cloned().unwrap_or_default();
                     groups.push((month, provider.clone(), model, s));
                 }
-                let (a, b): (Option<i64>, Option<i64>) =
-                    span.query_row([root_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                first = match (first, a) {
-                    (Some(x), Some(y)) => Some(x.min(y)),
-                    (x, y) => x.or(y),
-                };
-                last = match (last, b) {
-                    (Some(x), Some(y)) => Some(x.max(y)),
-                    (x, y) => x.or(y),
-                };
             }
         }
 
-        let mut months: BTreeMap<String, (Sums, f64, BTreeMap<String, UsageSlice>)> = BTreeMap::new();
+        // (sums, dollars, by provider, usage charges)
+        type MonthAcc = (Sums, f64, BTreeMap<String, UsageSlice>, Option<crate::model::CostBasis>);
+        let mut months: BTreeMap<String, MonthAcc> = BTreeMap::new();
+        fn slice_for<'a>(m: &'a mut BTreeMap<String, UsageSlice>, provider: &str) -> &'a mut UsageSlice {
+            m.entry(provider.to_string()).or_insert_with(|| UsageSlice {
+                label: if provider == UNASSIGNED_ROOT {
+                    "Unassigned".to_string()
+                } else {
+                    Provider::from_str_loose(provider)
+                        .map(crate::insight::provider_name)
+                        .unwrap_or("Other")
+                        .to_string()
+                },
+                id: provider.to_string(),
+                ..UsageSlice::default()
+            })
+        }
         for (month, provider, model, s) in groups {
             let usd = s.usd(&model);
             let entry = months.entry(month).or_default();
             entry.0.add(&s);
             entry.1 += usd;
-            let slice = entry.2.entry(provider.clone()).or_insert_with(|| UsageSlice {
-                label: Provider::from_str_loose(&provider)
-                    .map(crate::insight::provider_name)
-                    .unwrap_or("Other")
-                    .to_string(),
-                id: provider,
-                ..UsageSlice::default()
-            });
-            add_slice(slice, &s, usd);
+            add_slice(slice_for(&mut entry.2, &provider), &s, usd);
+        }
+        for (month, provider, _model, s, usd, basis) in self.source_month_sums(prices)? {
+            let entry = months.entry(month).or_default();
+            entry.0.add(&s);
+            entry.1 += usd;
+            crate::model::CostBasis::merge(&mut entry.3, &basis);
+            add_slice(slice_for(&mut entry.2, &provider), &s, usd);
         }
         let mut out = LedgerTotals {
             first_turn_at: first.map(rfc3339),
             last_turn_at: last.map(rfc3339),
             ..LedgerTotals::default()
         };
-        for (month, (s, usd, providers)) in months {
+        for (month, (s, usd, providers, usage_charges)) in months {
             out.total_tokens = out.total_tokens.saturating_add(s.total());
             out.turns = out.turns.saturating_add(s.turns);
             out.api_rate_usd += usd;
@@ -2482,6 +2593,7 @@ impl Ledger {
                 turns: s.turns,
                 api_rate_usd: usd,
                 by_provider: sorted_slices(providers.into_values()),
+                usage_charges,
             });
         }
         Ok(out)
@@ -2495,6 +2607,7 @@ pub fn report_breakdown(snapshots: &[AccountSnapshot]) -> UsageBreakdown {
         return UsageBreakdown::default();
     }
     let segments = segments_for_report(snapshots);
+    let prices = account_prices(snapshots.iter().map(|s| &s.account));
     with_ledger(|l| {
         l.compact_if_due()?;
         let now = reading_time();
@@ -2511,10 +2624,735 @@ pub fn report_breakdown(snapshots: &[AccountSnapshot]) -> UsageBreakdown {
         Ok(UsageBreakdown {
             projects,
             sessions,
-            ledger: Some(l.totals(now)?),
+            ledger: Some(l.totals_with(now, &prices)?),
         })
     })
     .unwrap_or_default()
+}
+
+/* ------------------------------------------------------------ raw log sources */
+
+/// The `api` accounts' own prices, by account id.
+pub fn account_prices<'a>(
+    accounts: impl IntoIterator<Item = &'a AccountConfig>,
+) -> HashMap<String, crate::pricing::ModelPrice> {
+    accounts
+        .into_iter()
+        .filter(|a| a.provider == Provider::Api)
+        .filter_map(|a| Some((a.id.clone(), a.rules.configured_price()?)))
+        .collect()
+}
+
+/// The root provider of a raw log source's files (path: the source's key). Its turns hang under
+/// `api`, `local` or `unassigned` roots, one per account that claims them (path:
+/// `<source key>#<account id>`, or `<source key>#` for unassigned turns).
+pub const SOURCE_ROOT: &str = "source";
+pub const UNASSIGNED_ROOT: &str = "unassigned";
+
+/// Roots that belong to raw log sources: left out of the cached month totals and summed with
+/// the dollars their own rules give.
+pub fn is_source_root(provider: &str) -> bool {
+    matches!(provider, "source" | "api" | "local" | "unassigned")
+}
+
+/// What syncing one raw log source did.
+#[derive(Debug, Default, Clone)]
+pub struct SourceSync {
+    pub files: usize,
+    pub read: usize,
+    pub bytes: u64,
+    /// Turns added or changed
+    pub written: usize,
+    /// Stored turns moved to another account after the match rules changed
+    pub rerouted: usize,
+    /// Files with no JSON in them
+    pub not_logs: Vec<PathBuf>,
+    /// Files another source read first
+    pub elsewhere: Vec<PathBuf>,
+    /// Files that a built-in reader covers now, whose turns were handed over to it
+    pub handed_over: usize,
+    /// What was not counted, and why: (times, tokens)
+    pub skips: BTreeMap<&'static str, (u64, u64)>,
+    pub json_lines: u64,
+}
+
+pub const SKIP_BUILTIN: &str = "already counted from a log drawdown reads itself";
+
+const INSERT_SOURCE_TURN: &str = "
+INSERT INTO turns (root_id, key, ts, model_id, input, output, cache_read, cache_write,
+                   cache_write_1h, reasoning, session_id, folder_id, file_id, cost, dest_id)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
+
+/// Another copy of a stored turn: the largest count of each kind and the earliest time are
+/// kept. Writes only when something grows, so an unchanged copy counts as no change.
+const MERGE_SOURCE_TURN: &str = "
+UPDATE turns SET input = MAX(input, ?2), output = MAX(output, ?3),
+    cache_read = MAX(cache_read, ?4), cache_write = MAX(cache_write, ?5),
+    cache_write_1h = MAX(cache_write_1h, ?6), reasoning = MAX(reasoning, ?7), ts = MIN(ts, ?8),
+    cost = CASE WHEN ?9 IS NULL THEN cost WHEN cost IS NULL OR cost < ?9 THEN ?9 ELSE cost END
+WHERE id = ?1 AND (input < ?2 OR output < ?3 OR cache_read < ?4 OR cache_write < ?5
+    OR cache_write_1h < ?6 OR reasoning < ?7 OR ts > ?8
+    OR (?9 IS NOT NULL AND (cost IS NULL OR cost < ?9)))";
+
+fn parse_sources(jobs: &[Job], opts: &crate::sources::ReadOpts) -> Vec<Option<crate::sources::FileRead>> {
+    let n = jobs.len();
+    let parse_one = |job: &Job| {
+        let state = job
+            .state
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<crate::sources::FileState>(s).ok());
+        crate::sources::read_file(&job.found.path, job.from, state, opts, false).ok()
+    };
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(n.max(1));
+    if threads <= 1 {
+        return jobs.iter().map(parse_one).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<crate::sources::FileRead>> = (0..n).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        done.push((i, parse_one(&jobs[i])));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for w in workers {
+            for (i, p) in w.join().unwrap_or_default() {
+                out[i] = p;
+            }
+        }
+    });
+    out
+}
+
+/// One turn from a raw log source as summed: its counts, its model and what it cost.
+struct SourceRow {
+    ts: i64,
+    model_id: i64,
+    sums: Sums,
+    cost: Option<f64>,
+    folder: Option<i64>,
+    session: Option<i64>,
+}
+
+impl Ledger {
+    fn root_id_raw(&self, provider: &str, path: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT id FROM roots WHERE provider = ?1 AND path = ?2")?
+            .query_row(params![provider, path], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn ensure_root_raw(&self, provider: &str, path: &str) -> Result<i64> {
+        if let Some(id) = self.root_id_raw(provider, path)? {
+            return Ok(id);
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO roots (provider, path) VALUES (?1, ?2)",
+            params![provider, path],
+        )?;
+        self.root_id_raw(provider, path)?
+            .ok_or_else(|| anyhow!("could not record {path}"))
+    }
+
+    /// Whether a file is recorded under another root (another source, or a built-in reader).
+    fn file_elsewhere(&self, path: &str, root_id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM files WHERE path = ?1 AND root_id != ?2")?
+            .query_row(params![path, root_id], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Brings the ledger up to date with one raw log source, as `sync` does for a built-in log
+    /// folder: new files are read whole, grown ones from where the last reading stopped, changed
+    /// whole-file JSON again in full. Each turn goes to the account the router picks. A turn
+    /// whose key is already stored under another of the sources' roots is merged into it; one
+    /// stored under a built-in reader's root is skipped. `excluded` are the folders the built-in
+    /// readers cover.
+    pub fn sync_source(
+        &mut self,
+        src: &crate::sources::Source,
+        router: &crate::sources::Router,
+        excluded: &[PathBuf],
+    ) -> Result<SourceSync> {
+        let paths = crate::sources::list_files(&src.key, excluded);
+        let mut out = SourceSync {
+            files: paths.len(),
+            ..SourceSync::default()
+        };
+        let file_root = self.ensure_root_raw(SOURCE_ROOT, &src.key)?;
+        let known = self.known_files(file_root)?;
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut back: Vec<i64> = Vec::new();
+        for path in paths {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let found = Found {
+                size: meta.len(),
+                mtime_ns: meta.modified().map(ns_since_epoch).unwrap_or(0),
+                inode: inode_of(&meta),
+                recent: false,
+                path,
+            };
+            let key = root_key(&found.path);
+            seen.insert(key.clone());
+            match known.get(&key) {
+                Some(k) if k.size == found.size && k.mtime_ns == found.mtime_ns && k.inode == found.inode => {
+                    if !k.present {
+                        back.push(k.id);
+                    }
+                }
+                Some(k) => {
+                    let st = k
+                        .state
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<crate::sources::FileState>(s).ok());
+                    // Grown in place: read on. Whole-file JSON, a file that was not JSON, or a
+                    // file that shrank or was replaced: read again from the start.
+                    let grown = k.inode == found.inode
+                        && found.size >= k.parsed_to
+                        && st.as_ref().is_some_and(|s| !s.whole && !s.not_json);
+                    jobs.push(Job {
+                        from: if grown { k.parsed_to } else { 0 },
+                        state: if grown { k.state.clone() } else { None },
+                        known: Some(k.clone()),
+                        found,
+                    });
+                }
+                None => {
+                    if self.file_elsewhere(&key, file_root)? {
+                        out.elsewhere.push(found.path);
+                        continue;
+                    }
+                    jobs.push(Job {
+                        from: 0,
+                        state: None,
+                        known: None,
+                        found,
+                    });
+                }
+            }
+        }
+        let mut gone: Vec<i64> = Vec::new();
+        let mut handed: Vec<i64> = Vec::new();
+        for k in known.values() {
+            if seen.contains(&k.path) {
+                continue;
+            }
+            let p = Path::new(&k.path);
+            // A file the source no longer lists but that is still there is now in a folder a
+            // built-in reader covers: that reader counts it, so the source's copy goes.
+            if p.is_file() && excluded.iter().any(|e| p.starts_with(e)) {
+                handed.push(k.id);
+            } else if k.present {
+                gone.push(k.id);
+            }
+        }
+        out.handed_over = handed.len();
+        let fingerprint = format!("{}\u{1f}{}", src.name, router.fingerprint());
+        let stored_fp: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [format!("route:{}", src.key)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let reroute = stored_fp.as_deref() != Some(fingerprint.as_str());
+        if jobs.is_empty() && gone.is_empty() && back.is_empty() && handed.is_empty() && !reroute {
+            return Ok(out);
+        }
+        // Oldest first: of two copies of a turn, the one first logged keeps its account.
+        jobs.sort_by_key(|j| j.found.mtime_ns);
+        let parsed = parse_sources(&jobs, &src.opts());
+        out.read = parsed.iter().filter(|p| p.is_some()).count();
+        out.bytes = jobs
+            .iter()
+            .zip(&parsed)
+            .filter_map(|(j, p)| p.as_ref().map(|p| p.end.saturating_sub(j.from)))
+            .sum();
+        for (j, p) in jobs.iter().zip(&parsed) {
+            if let Some(p) = p {
+                out.json_lines += p.json_lines;
+                if p.state.not_json {
+                    out.not_logs.push(j.found.path.clone());
+                }
+                for (why, (n, t)) in &p.skips {
+                    let e = out.skips.entry(*why).or_default();
+                    e.0 += n;
+                    e.1 += t;
+                }
+            }
+        }
+        self.apply_source(src, router, file_root, &jobs, parsed, &gone, &back, &handed, reroute.then_some(fingerprint.as_str()), &mut out)?;
+        Ok(out)
+    }
+
+    /// The roots of one source's turns: (id, provider, account id or "" when unassigned).
+    fn source_claim_roots(&self, key: &str) -> Result<Vec<(i64, String, String)>> {
+        Ok(self
+            .roots()?
+            .into_iter()
+            .filter(|(_, p, _)| p != SOURCE_ROOT && is_source_root(p))
+            .filter_map(|(id, p, path)| {
+                let (k, acc) = path.rsplit_once('#')?;
+                (k == key).then(|| (id, p, acc.to_string()))
+            })
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_source(
+        &mut self,
+        src: &crate::sources::Source,
+        router: &crate::sources::Router,
+        file_root: i64,
+        jobs: &[Job],
+        parsed: Vec<Option<crate::sources::FileRead>>,
+        gone: &[i64],
+        back: &[i64],
+        handed: &[i64],
+        new_route: Option<&str>,
+        out: &mut SourceSync,
+    ) -> Result<()> {
+        // Every root a turn of this source can go to exists before the key lookup below is
+        // prepared, so a key is looked up across all of them.
+        let mut targets: HashMap<Option<String>, i64> = HashMap::new();
+        for c in &router.accounts {
+            let id = self.ensure_root_raw(c.provider.as_str(), &format!("{}#{}", src.key, c.id))?;
+            targets.insert(Some(c.id.clone()), id);
+        }
+        targets.insert(None, self.ensure_root_raw(UNASSIGNED_ROOT, &format!("{}#", src.key))?);
+        let roots = self.roots()?;
+        let builtin: HashSet<i64> = roots
+            .iter()
+            .filter(|(_, p, _)| !is_source_root(p))
+            .map(|r| r.0)
+            .collect();
+        let all_ids = roots
+            .iter()
+            .filter(|(_, p, _)| p != SOURCE_ROOT)
+            .map(|r| r.0.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let claim_roots = self.source_claim_roots(&src.key)?;
+        let target_of = |d: &crate::sources::Destination| -> i64 {
+            let c = router.route(d).map(|c| c.id.clone());
+            targets.get(&c).copied().unwrap_or(targets[&None])
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut written = 0usize;
+        {
+            // The match rules changed: move every stored turn of this source to the account
+            // the rules now pick. Turns are grouped by where they went and their model.
+            if let Some(fp) = new_route {
+                type Group = (i64, Option<i64>, i64, Option<i64>, String, String, String, Option<String>);
+                let mut groups: Vec<Group> = Vec::new();
+                {
+                    let mut q = tx.prepare_cached(
+                        "SELECT t.dest_id, t.model_id, t.file_id, COALESCE(d.provider, ''),
+                                COALESCE(d.host, ''), m.raw, f.path
+                         FROM (SELECT DISTINCT dest_id, model_id, file_id FROM turns WHERE root_id = ?1) t
+                         LEFT JOIN dests d ON d.id = t.dest_id JOIN models m ON m.id = t.model_id
+                         LEFT JOIN files f ON f.id = t.file_id",
+                    )?;
+                    for (rid, _, _) in &claim_roots {
+                        let rows = q.query_map([rid], |r| {
+                            Ok((*rid, r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                        })?;
+                        for row in rows {
+                            groups.push(row?);
+                        }
+                    }
+                }
+                let mut mv = tx.prepare_cached(
+                    "UPDATE turns SET root_id = ?1
+                     WHERE root_id = ?2 AND dest_id IS ?3 AND model_id = ?4 AND file_id IS ?5",
+                )?;
+                for (rid, dest, model, file, provider, host, raw, path) in groups {
+                    let to = target_of(&crate::sources::Destination {
+                        source: crate::sources::source_name_for(src, path.as_deref().map(Path::new)),
+                        provider,
+                        host,
+                        model: raw,
+                    });
+                    if to != rid {
+                        out.rerouted += mv.execute(params![to, rid, dest, model, file])?;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    params![format!("route:{}", src.key), fp],
+                )?;
+            }
+
+            let mut grown = tx.prepare_cached(
+                "UPDATE files SET size = ?1, mtime_ns = ?2, parsed_to = ?3, state = ?4, present = 1
+                 WHERE id = ?5 AND parsed_to = ?6 AND size = ?7 AND mtime_ns = ?8 AND inode = ?9",
+            )?;
+            let mut reread = tx.prepare_cached(
+                "UPDATE files SET size = ?1, mtime_ns = ?2, inode = ?3, parsed_to = ?4, state = ?5, present = 1
+                 WHERE id = ?6 AND parsed_to = ?7 AND size = ?8 AND mtime_ns = ?9 AND inode = ?10",
+            )?;
+            let mut insert_file = tx.prepare_cached(
+                "INSERT INTO files (root_id, path, size, mtime_ns, inode, parsed_to, state, present)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
+                 ON CONFLICT (path) DO NOTHING",
+            )?;
+            // Turns with no id of their own are keyed by where they were in the file: a file
+            // read again from the start replaces them.
+            let mut drop_positional =
+                tx.prepare_cached("DELETE FROM turns WHERE file_id = ?1 AND key LIKE 'anon:%'")?;
+            let mut lookup = tx.prepare(&format!(
+                "SELECT id, root_id FROM turns WHERE key = ?1 AND root_id IN ({all_ids})"
+            ))?;
+            let mut insert = tx.prepare_cached(INSERT_SOURCE_TURN)?;
+            let mut merge = tx.prepare_cached(MERGE_SOURCE_TURN)?;
+            let mut dest_find = tx.prepare_cached("SELECT id FROM dests WHERE provider = ?1 AND host = ?2")?;
+            let mut dest_add = tx.prepare_cached("INSERT INTO dests (provider, host) VALUES (?1, ?2)")?;
+            let mut model_ids = HashMap::new();
+            let mut folder_ids = HashMap::new();
+            let mut session_ids = HashMap::new();
+            let mut dest_ids: HashMap<(String, String), i64> = HashMap::new();
+
+            for (job, p) in jobs.iter().zip(parsed.iter()) {
+                let Some(p) = p else {
+                    continue;
+                };
+                let f = &job.found;
+                let state = serde_json::to_string(&p.state)?;
+                let file_id = match &job.known {
+                    Some(k) => {
+                        let changed = if job.from > 0 {
+                            grown.execute(params![
+                                int(f.size), f.mtime_ns, int(p.end), state,
+                                k.id, int(k.parsed_to), int(k.size), k.mtime_ns, int(k.inode)
+                            ])?
+                        } else {
+                            reread.execute(params![
+                                int(f.size), f.mtime_ns, int(f.inode), int(p.end), state,
+                                k.id, int(k.parsed_to), int(k.size), k.mtime_ns, int(k.inode)
+                            ])?
+                        };
+                        if changed == 0 {
+                            continue;
+                        }
+                        if job.from == 0 {
+                            drop_positional.execute([k.id])?;
+                        }
+                        k.id
+                    }
+                    None => {
+                        let added = insert_file.execute(params![
+                            file_root,
+                            f.path.to_string_lossy(),
+                            int(f.size),
+                            f.mtime_ns,
+                            int(f.inode),
+                            int(p.end),
+                            state
+                        ])?;
+                        if added == 0 {
+                            continue;
+                        }
+                        tx.last_insert_rowid()
+                    }
+                };
+                for (t, _) in &p.turns {
+                    let existing: Option<(i64, i64)> = lookup
+                        .query_row([&t.key], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    let c = [
+                        int(t.input),
+                        int(t.output),
+                        int(t.cache_read),
+                        int(t.cache_write),
+                        int(t.cache_write_1h),
+                        int(t.reasoning),
+                    ];
+                    match existing {
+                        Some((_, root)) if builtin.contains(&root) => {
+                            let e = out.skips.entry(SKIP_BUILTIN).or_default();
+                            e.0 += 1;
+                            e.1 += t.tokens();
+                        }
+                        Some((id, _)) => {
+                            written += merge.execute(params![id, c[0], c[1], c[2], c[3], c[4], c[5], t.ts, t.cost])?;
+                        }
+                        None => {
+                            let model_id = intern(&tx, &mut model_ids, Names::Models, &t.model)?;
+                            let session_id = t
+                                .session
+                                .as_deref()
+                                .map(|s| intern(&tx, &mut session_ids, Names::Sessions, s))
+                                .transpose()?;
+                            let folder_id = t
+                                .cwd
+                                .as_deref()
+                                .map(|s| intern(&tx, &mut folder_ids, Names::Folders, s))
+                                .transpose()?;
+                            let dk = (t.provider.clone(), t.host.clone());
+                            let dest_id = match dest_ids.get(&dk) {
+                                Some(id) => *id,
+                                None => {
+                                    let id = match dest_find
+                                        .query_row(params![dk.0, dk.1], |r| r.get(0))
+                                        .optional()?
+                                    {
+                                        Some(id) => id,
+                                        None => {
+                                            dest_add.execute(params![dk.0, dk.1])?;
+                                            tx.last_insert_rowid()
+                                        }
+                                    };
+                                    dest_ids.insert(dk, id);
+                                    id
+                                }
+                            };
+                            let root = target_of(&crate::sources::Destination {
+                                source: crate::sources::source_name_for(src, Some(&f.path)),
+                                provider: t.provider.clone(),
+                                host: t.host.clone(),
+                                model: t.model.clone(),
+                            });
+                            written += insert.execute(params![
+                                root, t.key, t.ts, model_id, c[0], c[1], c[2], c[3], c[4], c[5],
+                                session_id, folder_id, file_id, t.cost, dest_id
+                            ])?;
+                        }
+                    }
+                }
+            }
+            let mut mark = tx.prepare_cached("UPDATE files SET present = ?1 WHERE id = ?2")?;
+            for id in gone {
+                mark.execute(params![0, id])?;
+            }
+            for id in back {
+                mark.execute(params![1, id])?;
+            }
+            for id in handed {
+                tx.execute("DELETE FROM turns WHERE file_id = ?1", [id])?;
+                tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
+            }
+        }
+        if written >= COMPACT_AFTER_ROWS {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('compact', '1')
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        out.written = written;
+        Ok(())
+    }
+
+    /// Turns from raw log sources whose key a built-in reader has since stored too (a copy of a
+    /// Claude Code or Codex log in a source's folder) are dropped, so they count once, under the
+    /// built-in reader. Only the turns stored since the last check are compared. The number
+    /// dropped.
+    pub fn drop_builtin_copies(&mut self) -> Result<usize> {
+        let mark: i64 = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'source_dedupe_mark'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let top: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM turns", [], |r| r.get(0))?;
+        if top == mark {
+            return Ok(0);
+        }
+        let roots = self.roots()?;
+        let builtin: Vec<String> = roots
+            .iter()
+            .filter(|(_, p, _)| !is_source_root(p))
+            .map(|r| r.0.to_string())
+            .collect();
+        let claimed: Vec<String> = roots
+            .iter()
+            .filter(|(_, p, _)| p != SOURCE_ROOT && is_source_root(p))
+            .map(|r| r.0.to_string())
+            .collect();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut dropped = 0;
+        if !builtin.is_empty() && !claimed.is_empty() {
+            dropped = tx.execute(
+                &format!(
+                    "DELETE FROM turns WHERE root_id IN ({}) AND key IN
+                     (SELECT key FROM turns WHERE id > ?1 AND root_id IN ({}))",
+                    claimed.join(","),
+                    builtin.join(",")
+                ),
+                [mark],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('source_dedupe_mark', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [top.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(dropped)
+    }
+
+    /// The roots holding an `api` or `local` account's turns, from every source; for the
+    /// unassigned account, every unassigned root.
+    fn claimed_roots(&self, provider: Provider, account_id: &str) -> Result<Vec<i64>> {
+        let unassigned = account_id == crate::sources::UNASSIGNED_ID;
+        Ok(self
+            .roots()?
+            .into_iter()
+            .filter(|(_, p, path)| {
+                if unassigned {
+                    p == UNASSIGNED_ROOT
+                } else {
+                    p == provider.as_str() && path.rsplit_once('#').is_some_and(|(_, id)| id == account_id)
+                }
+            })
+            .map(|r| r.0)
+            .collect())
+    }
+
+    /// The turns of some source roots in `[lo, hi)`, with their cost.
+    fn source_rows(&self, roots: &[i64], lo: i64, hi: i64, mut f: impl FnMut(SourceRow)) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT ts, model_id, {TURN_COLUMNS}, cost, folder_id, session_id FROM turns
+             WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3"
+        ))?;
+        for root in roots {
+            let mut rows = stmt.query(params![root, lo, hi])?;
+            while let Some(r) = rows.next()? {
+                f(SourceRow {
+                    ts: r.get(0)?,
+                    model_id: r.get(1)?,
+                    sums: Sums::turn(r, 2)?,
+                    cost: r.get(8)?,
+                    folder: r.get(9)?,
+                    session: r.get(10)?,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// An `api` or `local` account's usage over the report's windows, every turn priced by
+    /// `crate::sources::turn_usd`. `price` is the account's own.
+    pub fn claimed_usage(
+        &self,
+        provider: Provider,
+        account_id: &str,
+        price: Option<crate::pricing::ModelPrice>,
+        w: &Window,
+    ) -> Result<UsageSummary> {
+        let mut summary = UsageSummary::default();
+        let roots = self.claimed_roots(provider, account_id)?;
+        if roots.is_empty() {
+            return Ok(summary);
+        }
+        let charged = provider == Provider::Api && account_id != crate::sources::UNASSIGNED_ID;
+        let cap = as_of().map_or(i64::MAX, |t| t.timestamp_micros().saturating_add(1));
+        let names = self.model_names()?;
+        let mut rows = Vec::new();
+        self.source_rows(&roots, w.lo, cap, |r| rows.push(r))?;
+        let add = |tm: &mut TokenMetrics, s: &Sums, usd: f64, basis: &crate::model::CostBasis| {
+            s.add_to(tm, usd);
+            if charged {
+                tm.cost.get_or_insert_with(Default::default).add(basis);
+            }
+        };
+        for r in rows {
+            let model = names.get(&r.model_id).cloned().unwrap_or_default();
+            let (usd, basis) = if charged {
+                crate::sources::turn_usd(r.cost, &model, &r.sums.counts(), price)
+            } else {
+                (0.0, crate::model::CostBasis::default())
+            };
+            let day = r.ts.div_euclid(US_PER_DAY);
+            if r.ts >= w.c30 {
+                add(&mut summary.last_30d, &r.sums, usd, &basis);
+                add(summary.by_day_30d.entry(day_key(day)).or_default(), &r.sums, usd, &basis);
+                add(summary.by_model_30d.entry(model.clone()).or_default(), &r.sums, usd, &basis);
+            }
+            if day >= w.month_day {
+                add(&mut summary.month_to_date, &r.sums, usd, &basis);
+            }
+            if r.ts >= w.c7 {
+                add(&mut summary.last_7d, &r.sums, usd, &basis);
+            }
+            if day >= w.today_day {
+                add(&mut summary.today, &r.sums, usd, &basis);
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Every source turn ever stored, by (month, root provider, model), with dollars as
+    /// `claimed_usage` gives them: for the history, which the cached month totals leave out.
+    fn source_month_sums(
+        &self,
+        prices: &HashMap<String, crate::pricing::ModelPrice>,
+    ) -> Result<Vec<(String, String, String, Sums, f64, Option<crate::model::CostBasis>)>> {
+        let names = self.model_names()?;
+        let mut acc: BTreeMap<(String, String, String), (Sums, f64, Option<crate::model::CostBasis>)> =
+            BTreeMap::new();
+        for (root_id, provider, path) in self.roots()? {
+            if provider == SOURCE_ROOT || !is_source_root(&provider) {
+                continue;
+            }
+            let account = path.rsplit_once('#').map_or("", |(_, a)| a).to_string();
+            let charged = provider == Provider::Api.as_str();
+            let price = prices.get(&account).copied();
+            self.source_rows(&[root_id], i64::MIN, i64::MAX, |r| {
+                let model = names.get(&r.model_id).cloned().unwrap_or_default();
+                let e = acc.entry((month_key(r.ts), provider.clone(), model.clone())).or_default();
+                e.0.add(&r.sums);
+                if charged {
+                    let (usd, basis) = crate::sources::turn_usd(r.cost, &model, &r.sums.counts(), price);
+                    e.1 += usd;
+                    e.2.get_or_insert_with(Default::default).add(&basis);
+                }
+            })?;
+        }
+        Ok(acc
+            .into_iter()
+            .map(|((m, p, model), (s, usd, b))| (m, p, model, s, usd, b))
+            .collect())
+    }
+}
+
+impl Sums {
+    /// input, output, cache read, cache write, one-hour cache write, reasoning
+    fn counts(&self) -> [u64; 6] {
+        [self.input, self.output, self.cache_read, self.cache_write, self.cache_write_1h, self.reasoning]
+    }
 }
 
 /* ------------------------------------------------------------------ the CLI */
@@ -2532,14 +3370,17 @@ pub enum LedgerAction {
     },
     /// Time the usage scan with and without the ledger
     Bench,
+    /// Totals over the whole ledger by month and provider, without reading any log first
+    Totals,
 }
 
 fn config_accounts(config: Option<&Path>) -> Result<Vec<AccountConfig>> {
     Ok(load_config(config)?.0.accounts)
 }
 
-/// Brings every folder in `segments` up to date, saying so when the ledger starts empty.
-fn sync_segments(ledger: &mut Ledger, segments: &[Segment]) -> Result<()> {
+/// Brings every folder in `segments` up to date, and the raw log sources in the config,
+/// saying so when the ledger starts empty.
+fn sync_segments(ledger: &mut Ledger, segments: &[Segment], config: Option<&Path>) -> Result<()> {
     if ledger.is_empty()? {
         eprintln!(
             "Building the usage ledger from your session logs. This happens once and can take a minute."
@@ -2547,10 +3388,12 @@ fn sync_segments(ledger: &mut Ledger, segments: &[Segment]) -> Result<()> {
     }
     let mut done = HashSet::new();
     for s in segments {
-        if done.insert((s.provider, s.root.clone())) {
+        if !s.provider.is_metered() && done.insert((s.provider, s.root.clone())) {
             ledger.sync(s.provider, &s.root)?;
         }
     }
+    let cfg = load_config(config)?.0;
+    crate::sources::sync_all(ledger, &cfg.accounts, &cfg.sources)?;
     ledger.compact_if_due()
 }
 
@@ -2568,7 +3411,7 @@ pub fn run_projects(config: Option<&Path>, days: u32, json: bool) -> Result<()> 
     let accounts = config_accounts(config)?;
     let segments = segments_from_config(&accounts);
     let mut ledger = open_for_cli()?;
-    sync_segments(&mut ledger, &segments)?;
+    sync_segments(&mut ledger, &segments, config)?;
     let (projects, _) = ledger.breakdown(
         &segments,
         Utc::now(),
@@ -2599,7 +3442,7 @@ pub fn run_sessions(
     let accounts = config_accounts(config)?;
     let segments = segments_from_config(&accounts);
     let mut ledger = open_for_cli()?;
-    sync_segments(&mut ledger, &segments)?;
+    sync_segments(&mut ledger, &segments, config)?;
     let (_, sessions) = ledger.breakdown(
         &segments,
         Utc::now(),
@@ -2740,6 +3583,42 @@ impl Ledger {
         tx.commit()?;
         Ok(())
     }
+
+    /// `reset_roots` for raw log sources: their files still on disk are read again whole, and
+    /// their turns are routed afresh. Turns from deleted files stay.
+    fn reset_sources(&mut self, sources: &[crate::sources::Source]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for s in sources {
+            let Some(root) = tx
+                .query_row(
+                    "SELECT id FROM roots WHERE provider = ?1 AND path = ?2",
+                    params![SOURCE_ROOT, s.key],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            else {
+                continue;
+            };
+            let files: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare("SELECT id, path FROM files WHERE root_id = ?1")?;
+                let rows = stmt.query_map([root], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (file_id, path) in files {
+                if Path::new(&path).is_file() {
+                    tx.execute("DELETE FROM turns WHERE file_id = ?1", [file_id])?;
+                    tx.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+                } else {
+                    tx.execute("UPDATE files SET present = 0 WHERE id = ?1", [file_id])?;
+                }
+            }
+            tx.execute("DELETE FROM meta WHERE key = ?1", [format!("route:{}", s.key)])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 pub fn run_ledger(config: Option<&Path>, action: LedgerAction, json: bool) -> Result<()> {
@@ -2800,7 +3679,7 @@ pub fn run_ledger(config: Option<&Path>, action: LedgerAction, json: bool) -> Re
             let mut ledger = Ledger::open()?;
             let mut roots: Vec<(Provider, PathBuf)> = Vec::new();
             for s in &segments {
-                if !roots.iter().any(|(p, r)| *p == s.provider && *r == s.root) {
+                if !s.provider.is_metered() && !roots.iter().any(|(p, r)| *p == s.provider && *r == s.root) {
                     roots.push((s.provider, s.root.clone()));
                 }
             }
@@ -2815,11 +3694,51 @@ pub fn run_ledger(config: Option<&Path>, action: LedgerAction, json: bool) -> Re
                     crate::insight::commas(st.rows as u64)
                 );
             }
+            let cfg = load_config(config)?.0;
+            let srcs = crate::sources::configured(&cfg.sources);
+            ledger.reset_sources(&srcs)?;
+            for (src, st) in crate::sources::sync_all(&mut ledger, &cfg.accounts, &cfg.sources)? {
+                println!(
+                    "{:<7} {}  {} files read, {} turns",
+                    "source",
+                    src.path,
+                    crate::insight::commas(st.read as u64),
+                    crate::insight::commas(st.written as u64)
+                );
+            }
             ledger.compact()?;
             println!("Rebuilt in {:.1}s.", start.elapsed().as_secs_f64());
             Ok(())
         }
         LedgerAction::Bench => run_bench(config, json),
+        LedgerAction::Totals => {
+            let accounts = config_accounts(config).unwrap_or_default();
+            let mut ledger = Ledger::open()?;
+            let t = ledger.totals_with(reading_time(), &account_prices(&accounts))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+                return Ok(());
+            }
+            for m in &t.by_month {
+                for p in &m.by_provider {
+                    println!(
+                        "{}  {:<11} {:>9} turns {:>17} tokens  ${:.6}",
+                        m.month,
+                        p.id,
+                        crate::insight::commas(p.turns),
+                        crate::insight::commas(p.total_tokens),
+                        p.api_rate_usd
+                    );
+                }
+            }
+            println!(
+                "all          {:>9} turns {:>17} tokens  ${:.6}",
+                crate::insight::commas(t.turns),
+                crate::insight::commas(t.total_tokens),
+                t.api_rate_usd
+            );
+            Ok(())
+        }
     }
 }
 
@@ -2832,7 +3751,7 @@ fn run_bench(config: Option<&Path>, json: bool) -> Result<()> {
     let segments = segments_from_config(&accounts);
     let mut roots: Vec<(Provider, PathBuf, Option<&AccountConfig>)> = Vec::new();
     for s in &segments {
-        if roots.iter().any(|(p, r, _)| *p == s.provider && *r == s.root) {
+        if s.provider.is_metered() || roots.iter().any(|(p, r, _)| *p == s.provider && *r == s.root) {
             continue;
         }
         let acc = accounts.iter().find(|a| a.enabled && account_root(a) == s.root);
@@ -2878,6 +3797,8 @@ fn run_bench(config: Option<&Path>, json: bool) -> Result<()> {
             Provider::Agy => acc
                 .map(|a| agy_usage::scan_direct(a).last_30d.total_tokens)
                 .unwrap_or(0),
+            // Left out above: raw log sources have no direct scan.
+            Provider::Api | Provider::Local => 0,
         };
         steps.push(serde_json::json!({"step": "direct scan", "provider": p.as_str(), "root": root, "ms": ms(t), "tokens_30d": tokens}));
     }
@@ -3344,6 +4265,7 @@ mod tests {
             range: TimeRange::ALL,
             account_id: "claude-a".into(),
             account_label: "Personal".into(),
+            price: None,
         };
         let q = BreakdownQuery {
             project_days: 30,
@@ -3379,6 +4301,102 @@ mod tests {
         let page: i64 = l.conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
         assert_eq!(page, 16384);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A version 1 ledger, as an earlier drawdown wrote it, with turns in two months.
+    fn v1_ledger(path: &Path) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(SCHEMA_V1).unwrap();
+        c.execute_batch(
+            "INSERT INTO roots (id, provider, path) VALUES (1, 'claude', '/home/u/.claude/projects'), (2, 'codex', '/home/u/.codex/sessions');
+             INSERT INTO models (id, raw) VALUES (1, 'claude-opus-4-8'), (2, 'gpt-5.6-luna');
+             INSERT INTO turns (root_id, key, ts, model_id, input, output, cache_read, cache_write, cache_write_1h, reasoning)
+             VALUES (1, 'a', 1772000000000000, 1, 10, 200, 3000, 400, 100, 0),
+                    (1, 'b', 1775000000000000, 1, 20, 300, 4000, 0, 0, 0),
+                    (2, 'c', 1775000000000001, 2, 500, 60, 1000, 0, 0, 30);
+             INSERT INTO month_totals VALUES ('2026-02', 'claude', 'claude-opus-4-8', 1, 10, 200, 3000, 400, 100);
+             INSERT INTO meta (key, value) VALUES ('months_cached_before', '2026-03');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_version_1_ledger_is_migrated_in_place_with_every_total_unchanged() {
+        let dir = temp("migrate");
+        let path = dir.join("ledger.db");
+        v1_ledger(&path);
+        let sums = |c: &Connection| -> Vec<(String, String, i64, i64)> {
+            let mut st = c
+                .prepare(
+                    "SELECT strftime('%Y-%m', t.ts / 1000000, 'unixepoch'), r.provider, COUNT(*),
+                            SUM(input + output + cache_read + cache_write)
+                     FROM turns t JOIN roots r ON r.id = t.root_id GROUP BY 1, 2 ORDER BY 1, 2",
+                )
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = sums(&Connection::open(&path).unwrap());
+        let mut l = Ledger::open_at(&path).unwrap();
+        let version: i64 = l.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(sums(&l.conn), before);
+        // The new columns start empty on every old row; the cached month stays as it was.
+        let nulls: i64 = l
+            .conn
+            .query_row("SELECT COUNT(*) FROM turns WHERE cost IS NULL AND dest_id IS NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nulls, 3);
+        let t = l.totals(Utc.with_ymd_and_hms(2026, 4, 15, 0, 0, 0).unwrap()).unwrap();
+        let by: Vec<(String, u64, u64)> = t
+            .by_month
+            .iter()
+            .flat_map(|m| m.by_provider.iter().map(move |p| (format!("{} {}", m.month, p.id), p.turns, p.total_tokens)))
+            .collect();
+        assert_eq!(
+            by,
+            vec![
+                ("2026-02 claude".to_string(), 1, 3610),
+                ("2026-03 claude".to_string(), 1, 4320),
+                ("2026-03 codex".to_string(), 1, 1560),
+            ]
+        );
+        assert!(t.by_month.iter().all(|m| m.usage_charges.is_none()));
+        drop(l);
+        // Opening it again changes nothing.
+        let l = Ledger::open_at(&path).unwrap();
+        assert_eq!(sums(&l.conn), before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_migration_that_fails_leaves_the_ledger_where_it_is() {
+        let dir = temp("migrate-fail");
+        let path = dir.join("ledger.db");
+        v1_ledger(&path);
+        // A column the migration adds is already there: the migration fails part way.
+        Connection::open(&path).unwrap().execute_batch("ALTER TABLE turns ADD COLUMN dest_id INTEGER;").unwrap();
+        assert!(Ledger::open_at(&path).is_err());
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains("unreadable")), "{names:?}");
+        let c = Connection::open(&path).unwrap();
+        let (v, n): (i64, i64) = (
+            c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap(),
+            c.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0)).unwrap(),
+        );
+        assert_eq!((v, n), (1, 3), "rolled back whole: still version 1, every turn there");
+        let has_cost: i64 = c
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name = 'cost'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has_cost, 0);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

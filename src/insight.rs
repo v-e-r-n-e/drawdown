@@ -6,13 +6,20 @@
 use crate::model::{AccountSnapshot, AuthStatus, DrawdownReport, Provider, QuotaBucket};
 use chrono::{DateTime, Local, TimeZone, Utc};
 
+/// The providers with plan limits, in the order limit surfaces list them.
 pub const PROVIDER_ORDER: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Agy];
+/// Every provider, for surfaces about usage and spend: `api` and `local` accounts have usage but
+/// no limits.
+pub const ALL_PROVIDERS: [Provider; 5] =
+    [Provider::Claude, Provider::Codex, Provider::Agy, Provider::Api, Provider::Local];
 
 pub fn provider_name(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
         Provider::Agy => "Antigravity",
+        Provider::Api => "API",
+        Provider::Local => "Local",
     }
 }
 
@@ -208,6 +215,8 @@ pub fn covers_all_models(provider: Provider, bucket_id: &str) -> bool {
         Provider::Codex => true,
         // One limit per model family and none over all of them.
         Provider::Agy => false,
+        // No limits.
+        Provider::Api | Provider::Local => false,
     }
 }
 
@@ -247,6 +256,13 @@ pub fn is_live(snap: &AccountSnapshot) -> bool {
 }
 
 pub fn state_of(snap: &AccountSnapshot) -> (&'static str, Status, String) {
+    if snap.account.provider.is_metered() {
+        return (
+            "From logs",
+            Status::Ok,
+            "No plan limits: usage comes from the raw log sources in the config.".into(),
+        );
+    }
     match snap.auth_status {
         AuthStatus::LiveOauth => ("Live", Status::Ok, "Limits are read straight from the provider.".into()),
         AuthStatus::LocalAndHook => (
@@ -293,6 +309,12 @@ pub fn ident_of(snap: &AccountSnapshot) -> String {
     match (snap.account.provider, is_live(snap)) {
         (Provider::Agy, true) => "Signed in with Google".into(),
         (Provider::Agy, false) => "Not signed in".into(),
+        (Provider::Api | Provider::Local, _) => snap
+            .account
+            .rules
+            .service
+            .clone()
+            .unwrap_or_else(|| "Raw log sources".into()),
         _ => "No email detected".into(),
     }
 }

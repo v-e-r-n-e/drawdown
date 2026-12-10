@@ -8,7 +8,7 @@ mod tui;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use config::{append_history, expand_tilde, load_config, save_config, slugify, TallyConfig};
+use config::{append_history, expand_tilde, load_config, save_config, slugify, DrawdownConfig};
 use model::{AccountConfig, BillingCycle, CreditBalance, Provider};
 use providers::{claude, codex, collect_all, resolve_binary};
 use std::collections::BTreeMap;
@@ -20,16 +20,16 @@ use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "tally",
+    name = "drawdown",
     version,
     about = "Track AI subscriptions, live OAuth quotas, credits, and projected spend across AGY, Codex, and Claude"
 )]
 struct Cli {
-    /// Custom path to config.json (defaults to ~/.config/tally/config.json)
+    /// Custom path to config.json (defaults to ~/.config/drawdown/config.json)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Output JSON instead of human-readable tables (shortcut for `tally status --json`)
+    /// Output JSON instead of human-readable tables (shortcut for `drawdown status --json`)
     #[arg(long, global = true)]
     json: bool,
 
@@ -72,7 +72,7 @@ enum Commands {
         #[arg(long)]
         open: bool,
     },
-    /// Initialize ~/.config/tally/config.json with default accounts
+    /// Initialize ~/.config/drawdown/config.json with default accounts
     Init {
         /// Overwrite existing config.json
         #[arg(long)]
@@ -114,7 +114,7 @@ enum Commands {
     },
     /// Launch a tracked account's CLI (`claude`, `codex`, or `agy`) with its isolated profile env
     Run {
-        /// Account ID from `tally accounts list`
+        /// Account ID from `drawdown accounts list`
         account_id: String,
         /// Arguments forwarded directly to the provider CLI
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -305,7 +305,7 @@ fn run_init(
         return Ok(());
     }
 
-    let mut cfg = TallyConfig::default();
+    let mut cfg = DrawdownConfig::default();
     if claude_count > 1 {
         if let Some(first) = cfg.accounts.iter_mut().find(|a| a.provider == Provider::Claude) {
             first.label = "Claude #1 (Primary)".to_string();
@@ -327,7 +327,7 @@ fn run_init(
                 env: BTreeMap::new(),
                 enabled: true,
                 notes: Some(format!(
-                    "Isolated Claude profile (~/.claude-{i}). Authenticate with `tally auth login claude-{i}`."
+                    "Isolated Claude profile (~/.claude-{i}). Authenticate with `drawdown auth login claude-{i}`."
                 )),
             });
         }
@@ -354,7 +354,7 @@ fn run_init(
                 env: BTreeMap::new(),
                 enabled: true,
                 notes: Some(format!(
-                    "Isolated Codex profile (~/.codex-{i}). Authenticate with `tally auth login codex-{i}`."
+                    "Isolated Codex profile (~/.codex-{i}). Authenticate with `drawdown auth login codex-{i}`."
                 )),
             });
         }
@@ -364,12 +364,12 @@ fn run_init(
     println!("Initialized config at {} with {} accounts.", path.display(), cfg.accounts.len());
     if claude_count > 1 {
         println!("\nNext steps for your {claude_count} Claude accounts:");
-        println!("  1. Wire live quota hooks for all profiles:  tally setup claude --apply");
+        println!("  1. Wire live quota hooks for all profiles:  drawdown setup claude --apply");
         for i in 2..=claude_count {
-            println!("  {}. Sign in Claude #{i} via OAuth:           tally auth login claude-{i}", i);
+            println!("  {}. Sign in Claude #{i} via OAuth:           drawdown auth login claude-{i}", i);
         }
     }
-    println!("\nSet monthly costs & cards via `tally accounts add` or visually in `tally serve --open`.");
+    println!("\nSet monthly costs & cards via `drawdown accounts add` or visually in `drawdown serve --open`.");
     Ok(())
 }
 
@@ -528,7 +528,7 @@ fn run_accounts(
                 cfg.accounts.push(acc);
                 save_config(&cfg, &path)?;
                 println!("Added account `{slug}` to {}", path.display());
-                println!("To sign into this profile via OAuth, run:  tally auth login {slug}");
+                println!("To sign into this profile via OAuth, run:  drawdown auth login {slug}");
             }
         }
         AccountAction::Remove { id } => {
@@ -631,7 +631,7 @@ fn run_connect(
 fn run_auth_login(custom_cfg: Option<&std::path::Path>, account_id: &str) -> Result<()> {
     let (cfg, _, _) = load_config(custom_cfg)?;
     let Some(acc) = cfg.accounts.iter().find(|a| a.id == account_id) else {
-        bail!("Account `{account_id}` not found. Run `tally accounts list` to see available IDs.");
+        bail!("Account `{account_id}` not found. Run `drawdown accounts list` to see available IDs.");
     };
 
     match acc.provider {
@@ -643,9 +643,9 @@ fn run_auth_login(custom_cfg: Option<&std::path::Path>, account_id: &str) -> Res
             fs::create_dir_all(&claude_dir)?;
 
             // Auto-wire statusLine hook for this isolated profile so live 5h/7d quotas flow immediately
-            let tally_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tally"));
+            let drawdown_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drawdown"));
             let (settings_path, _) =
-                claude::install_statusline_hook(&claude_dir, &acc.id, &tally_bin, false)?;
+                claude::install_statusline_hook(&claude_dir, &acc.id, &drawdown_bin, false)?;
             println!(
                 "Wired Claude statusLine hook for `{}` in {}",
                 acc.id,
@@ -676,9 +676,9 @@ fn run_auth_login(custom_cfg: Option<&std::path::Path>, account_id: &str) -> Res
             }
             let status = cmd.status().context("Failed to launch `claude auth login`")?;
             if !status.success() {
-                println!("Note: if `claude auth login` is unavailable in your Claude Code version, run `tally run {}` and use `/login` inside Claude Code.", acc.id);
+                println!("Note: if `claude auth login` is unavailable in your Claude Code version, run `drawdown run {}` and use `/login` inside Claude Code.", acc.id);
             } else {
-                println!("OAuth login complete for `{}`. Launch this profile anytime with `tally run {}`.", acc.id, acc.id);
+                println!("OAuth login complete for `{}`. Launch this profile anytime with `drawdown run {}`.", acc.id, acc.id);
             }
         }
         Provider::Codex => {
@@ -732,7 +732,7 @@ fn run_profile_cli(
 ) -> Result<()> {
     let (cfg, _, _) = load_config(custom_cfg)?;
     let Some(acc) = cfg.accounts.iter().find(|a| a.id == account_id) else {
-        bail!("Account `{account_id}` not found. Run `tally accounts list` to see available IDs.");
+        bail!("Account `{account_id}` not found. Run `drawdown accounts list` to see available IDs.");
     };
 
     let (bin_name, bin) = match acc.provider {
@@ -795,7 +795,7 @@ fn run_setup(
     let (cfg, _, _) = load_config(custom_cfg)?;
     let filter = provider_filter.trim().to_ascii_lowercase();
 
-    println!("TALLY OAuth & Provider Setup\n{}", "─".repeat(64));
+    println!("DRAWDOWN OAuth & Provider Setup\n{}", "─".repeat(64));
 
     if filter == "all" || filter == "agy" || filter == "antigravity" {
         let bin = resolve_binary("agy", None);
@@ -804,7 +804,7 @@ fn run_setup(
             Some(p) => println!("   Binary:   found at {}", p.display()),
             None => println!("   Binary:   NOT FOUND (install `agy` first)"),
         }
-        println!("   Auth:     Run `tally auth login agy-default` (or `agy` directly).");
+        println!("   Auth:     Run `drawdown auth login agy-default` (or `agy` directly).");
     }
 
     if filter == "all" || filter == "codex" || filter == "openai" {
@@ -824,7 +824,7 @@ fn run_setup(
                 if auth_ok { "present" } else { "missing" }
             );
         }
-        println!("   Auth:     Run `tally auth login <account_id>` for each Codex profile.");
+        println!("   Auth:     Run `drawdown auth login <account_id>` for each Codex profile.");
     }
 
     if filter == "all" || filter == "claude" || filter == "anthropic" {
@@ -844,10 +844,10 @@ fn run_setup(
             .collect();
 
         if targets.is_empty() {
-            println!("   No matching Claude accounts in config. Add one with `tally accounts add --provider claude ...`");
+            println!("   No matching Claude accounts in config. Add one with `drawdown accounts add --provider claude ...`");
         }
 
-        let tally_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tally"));
+        let drawdown_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drawdown"));
         for acc in targets {
             let claude_dir = claude::resolve_claude_dir(acc);
             let configured = claude::is_statusline_configured(&claude_dir);
@@ -859,7 +859,7 @@ fn run_setup(
             );
             if apply || dry_run {
                 let (settings_path, cmd) =
-                    claude::install_statusline_hook(&claude_dir, &acc.id, &tally_bin, dry_run)?;
+                    claude::install_statusline_hook(&claude_dir, &acc.id, &drawdown_bin, dry_run)?;
                 if dry_run {
                     println!("             [dry-run] Would set statusLine in {}:", settings_path.display());
                     println!("             {cmd}");
@@ -869,13 +869,13 @@ fn run_setup(
                 }
             } else if !configured {
                 println!(
-                    "             Run `tally setup claude --account {} --apply` (or omit --account for all).",
+                    "             Run `drawdown setup claude --account {} --apply` (or omit --account for all).",
                     acc.id
                 );
             }
         }
-        println!("   Login:    Run `tally auth login <account_id>` for each Claude account.");
-        println!("   Switch:   Launch any profile with `tally run <account_id>` (sets CLAUDE_CONFIG_DIR automatically).");
+        println!("   Login:    Run `drawdown auth login <account_id>` for each Claude account.");
+        println!("   Switch:   Launch any profile with `drawdown run <account_id>` (sets CLAUDE_CONFIG_DIR automatically).");
     }
 
     Ok(())

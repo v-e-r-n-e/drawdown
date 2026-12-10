@@ -1,4 +1,4 @@
-use crate::model::{AccountSnapshot, AuthStatus, QuotaBucket, TallyReport};
+use crate::model::{AccountSnapshot, AuthStatus, QuotaBucket, DrawdownReport};
 use chrono::{DateTime, Utc};
 
 const RESET: &str = "\x1b[0m";
@@ -11,13 +11,13 @@ const BLUE: &str = "\x1b[34m";
 const MAGENTA: &str = "\x1b[35m";
 const CYAN: &str = "\x1b[36m";
 
-pub fn render_terminal_report(report: &TallyReport, use_color: bool) -> String {
+pub fn render_terminal_report(report: &DrawdownReport, use_color: bool) -> String {
     let c = |code: &'static str| if use_color { code } else { "" };
     let mut out = String::new();
 
     // Header
     out.push_str(&format!(
-        "{}{}TALLY{}  {}AI Subscriptions · Quotas · Credits · Projected Spend{}\n",
+        "{}{}DRAWDOWN{}  {}AI Subscriptions · Quotas · Credits · Projected Spend{}\n",
         c(BOLD),
         c(CYAN),
         c(RESET),
@@ -191,7 +191,7 @@ pub fn render_terminal_report(report: &TallyReport, use_color: bool) -> String {
     }
 
     out.push_str(&format!(
-        "{}Updated {} · Config: {} · `tally tui` (terminal UI) or `tally serve --open` (web UI){}\n",
+        "{}Updated {} · Config: {} · `drawdown tui` (terminal UI) or `drawdown serve --open` (web UI){}\n",
         c(DIM),
         report.generated_at,
         report.config_path,

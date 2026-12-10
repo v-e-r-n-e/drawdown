@@ -43,7 +43,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
             token_spend: Default::default(),
             quota_updated_at: None,
             hint: Some(
-                "Install the Antigravity CLI (`agy`) and sign in with Google OAuth, then re-run `tally`."
+                "Install the Antigravity CLI (`agy`) and sign in with Google OAuth, then re-run `drawdown`."
                     .to_string(),
             ),
             warnings,
@@ -119,7 +119,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
             AuthStatus::Error
         };
         let hint = if needs_auth {
-            "Run `agy` to authenticate with Google OAuth, then re-run `tally`.".to_string()
+            "Run `agy` to authenticate with Google OAuth, then re-run `drawdown`.".to_string()
         } else {
             let brief = stderr
                 .lines()

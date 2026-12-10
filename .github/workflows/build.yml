@@ -61,14 +61,14 @@ jobs:
           mkdir dist
           for target in ${{ matrix.targets }}; do
             cargo build --release --locked --target "$target"
-            file "target/$target/release/tally"
-            tar -czf "dist/tally-$target.tar.gz" -C "target/$target/release" tally
+            file "target/$target/release/drawdown"
+            tar -czf "dist/drawdown-$target.tar.gz" -C "target/$target/release" drawdown
           done
       - name: Check the binary starts
-        run: ./target/${{ matrix.smoke }}/release/tally --version
+        run: ./target/${{ matrix.smoke }}/release/drawdown --version
       - uses: actions/upload-artifact@v7
         with:
-          name: tally-${{ matrix.name }}
+          name: drawdown-${{ matrix.name }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -93,7 +93,7 @@ jobs:
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           short=${GITHUB_SHA::7}
-          title="tally $version ($short)"
+          title="drawdown $version ($short)"
           notes="Built from $GITHUB_SHA on $(date -u '+%-d %B %Y'). This release is rebuilt on every merge to main."
 
           # Point the tag at this commit, creating it the first time.

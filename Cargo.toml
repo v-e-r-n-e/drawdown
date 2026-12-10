@@ -1,14 +1,14 @@
 [package]
-name = "tally"
+name = "drawdown"
 version = "0.1.0"
 edition = "2021"
 description = "Local-first AI subscription, quota, credit, and spend tracker for AGY/Antigravity, OpenAI Codex, and Claude"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/v-e-r-n-e/tally"
+repository = "https://github.com/v-e-r-n-e/drawdown"
 
 [[bin]]
-name = "tally"
+name = "drawdown"
 path = "src/main.rs"
 
 [dependencies]

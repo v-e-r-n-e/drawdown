@@ -5,7 +5,7 @@
 use crate::config::{append_history, load_config, load_history_thinned};
 use crate::display::format_tokens;
 use crate::model::{
-    AccountSnapshot, AuthStatus, DailyUsagePoint, HistoryPoint, Provider, QuotaBucket, TallyReport,
+    AccountSnapshot, AuthStatus, DailyUsagePoint, HistoryPoint, Provider, QuotaBucket, DrawdownReport,
 };
 use crate::providers::collect_all;
 use anyhow::Result;
@@ -144,7 +144,7 @@ fn provider_name(p: Provider) -> &'static str {
 }
 
 struct App {
-    report: Option<TallyReport>,
+    report: Option<DrawdownReport>,
     /// History readings with their timestamps already parsed to milliseconds.
     history: Vec<(i64, HistoryPoint)>,
     view: View,
@@ -168,7 +168,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-type Refresh = (TallyReport, Vec<(i64, HistoryPoint)>);
+type Refresh = (DrawdownReport, Vec<(i64, HistoryPoint)>);
 
 pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<()> {
     // Fail before taking over the screen if the config cannot be read.
@@ -442,8 +442,8 @@ fn limit_name(x: &Limit) -> String {
     }
 }
 
-/// The stand-in account that carries shared-profile usage tally could not assign to a login.
-fn is_pool(report: &TallyReport, snap: &AccountSnapshot) -> bool {
+/// The stand-in account that carries shared-profile usage drawdown could not assign to a login.
+fn is_pool(report: &DrawdownReport, snap: &AccountSnapshot) -> bool {
     report
         .claude_shared_profile
         .as_ref()
@@ -451,7 +451,7 @@ fn is_pool(report: &TallyReport, snap: &AccountSnapshot) -> bool {
         .is_some_and(|id| id == snap.account.id)
 }
 
-fn real_accounts<'a>(app: &'a App, report: &'a TallyReport) -> Vec<&'a AccountSnapshot> {
+fn real_accounts<'a>(app: &'a App, report: &'a DrawdownReport) -> Vec<&'a AccountSnapshot> {
     report
         .accounts
         .iter()
@@ -460,7 +460,7 @@ fn real_accounts<'a>(app: &'a App, report: &'a TallyReport) -> Vec<&'a AccountSn
         .collect()
 }
 
-fn all_limits<'a>(app: &'a App, report: &'a TallyReport, now: i64) -> Vec<Limit<'a>> {
+fn all_limits<'a>(app: &'a App, report: &'a DrawdownReport, now: i64) -> Vec<Limit<'a>> {
     let mut out = Vec::new();
     for snap in real_accounts(app, report) {
         for b in &snap.buckets {
@@ -498,12 +498,12 @@ fn state_of(snap: &AccountSnapshot) -> (&'static str, Status, String) {
         AuthStatus::NeedsAuth => (
             "Sign-in needed",
             Status::Warn,
-            format!("This profile is not signed in. Run: tally auth {}", snap.account.id),
+            format!("This profile is not signed in. Run: drawdown auth {}", snap.account.id),
         ),
         AuthStatus::NotInstalled => (
             "CLI not found",
             Status::Ok,
-            format!("tally could not find the {} command.", snap.account.provider.as_str()),
+            format!("drawdown could not find the {} command.", snap.account.provider.as_str()),
         ),
         AuthStatus::Error => (
             "Could not read",
@@ -775,8 +775,8 @@ fn verdict(app: &App, now: i64) -> Verdict {
     };
     if report.accounts.is_empty() {
         return plain(
-            "Nothing to tally yet.",
-            "Connect an account and tally starts tracking its limits, usage and cost. Run: tally connect".into(),
+            "Nothing to track yet.",
+            "Connect an account and drawdown starts tracking its limits, usage and cost. Run: drawdown connect".into(),
         );
     }
     let accounts = real_accounts(app, report);
@@ -838,7 +838,7 @@ fn verdict(app: &App, now: i64) -> Verdict {
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .filter(|(_, room)| *room >= 25.0)
         .map(|(s, room)| {
-            format!(" {} has at least {}% left: tally run {}", s.account.label, pct(room), s.account.id)
+            format!(" {} has at least {}% left: drawdown run {}", s.account.label, pct(room), s.account.id)
         })
         .unwrap_or_default();
 
@@ -917,7 +917,7 @@ fn reset_text(x: &Limit, now: i64) -> String {
 /* ------------------------------------------------------------------- charts */
 
 /// One limit's window as a burndown in braille, `w` cells wide and `h` tall. Time runs from the
-/// window's start to its reset and the line is what was left: bright where tally has readings,
+/// window's start to its reset and the line is what was left: bright where drawdown has readings,
 /// dimmer for the stretch before it was recording (a straight line from full), and faint ahead of
 /// now, carrying the pace so far forward. The area under the line up to now is shaded.
 fn burn_chart(x: &Limit, app: &App, w: usize, h: usize, now: i64) -> Vec<Vec<Span<'static>>> {
@@ -1185,7 +1185,7 @@ fn overview(app: &App, w: usize) -> Vec<L> {
 }
 
 /// Every account's limits as meters, grouped by provider, one column per window.
-fn board(app: &App, report: &TallyReport, w: usize, now: i64) -> Vec<L> {
+fn board(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
     let pal = &app.pal;
     let limits = all_limits(app, report, now);
     let accounts = real_accounts(app, report);
@@ -1290,7 +1290,7 @@ fn limit_cell(x: &Limit, cellw: usize, now: i64, pal: &Pal) -> Vec<Span<'static>
 }
 
 /// This month, value, and usage: the three figures under the board.
-fn trio(app: &App, report: &TallyReport, w: usize) -> Vec<L> {
+fn trio(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     let pal = &app.pal;
     let t = &report.totals;
     let (p, ts) = (&t.projection, &t.token_spend);
@@ -1403,7 +1403,7 @@ fn limits_view(app: &App, w: usize) -> Vec<L> {
     let mut legend = RowB::new();
     for (glyph, c, text) in [
         ("⠒⠒⠒", pal.ink, "recorded"),
-        ("⠒⠒⠒", pal.ink3, "estimated, before tally was recording"),
+        ("⠒⠒⠒", pal.ink3, "estimated, before drawdown was recording"),
         ("●", pal.ink, "now"),
         ("⠒⠒⠒", pal.rule2, "your pace carried forward"),
     ] {
@@ -1720,7 +1720,7 @@ fn accounts_view(app: &App, w: usize) -> Vec<L> {
     let mut out = vec![blank()];
     out.extend(section(
         "Accounts",
-        &format!("{} tracked. Add one with: tally connect", accounts.len()),
+        &format!("{} tracked. Add one with: drawdown connect", accounts.len()),
         w,
         pal,
     ));
@@ -1773,7 +1773,7 @@ fn accounts_view(app: &App, w: usize) -> Vec<L> {
             if let Some(dir) = &snap.account.profile_dir {
                 out.push(field("Profile", dir.clone(), pal.ink2));
             }
-            out.push(field("Start it", format!("tally run {}", snap.account.id), pal.ink));
+            out.push(field("Start it", format!("drawdown run {}", snap.account.id), pal.ink));
             if let Some(hint) = &snap.hint {
                 for (i, l) in wrap(hint, w.saturating_sub(lw)).into_iter().enumerate() {
                     out.push(field(if i == 0 { "Note" } else { "" }, l, pal.ink3));
@@ -1798,7 +1798,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let base = Style::default().fg(pal.ink).bg(pal.ground);
     f.render_widget(Block::default().style(base), area);
     if area.width < 44 || area.height < 10 {
-        f.render_widget(Paragraph::new("Make this window larger to see tally.").style(base), area);
+        f.render_widget(Paragraph::new("Make this window larger to see drawdown.").style(base), area);
         return;
     }
 
@@ -1812,7 +1812,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let wu = w as usize;
 
     // Wordmark and views on the left, the last reading on the right.
-    let mut row = RowB::new().put("tally", pal.bold(pal.ink)).gap(4);
+    let mut row = RowB::new().put("drawdown", pal.bold(pal.ink)).gap(4);
     for v in VIEWS {
         let style = if v == app.view {
             pal.bold(pal.ink).add_modifier(Modifier::UNDERLINED)

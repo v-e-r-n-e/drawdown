@@ -1,4 +1,4 @@
-use crate::model::{AccountConfig, BillingCycle, HistoryPoint, Provider, TallyReport};
+use crate::model::{AccountConfig, BillingCycle, HistoryPoint, Provider, DrawdownReport};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TallyConfig {
+pub struct DrawdownConfig {
     #[serde(default = "default_version")]
     pub version: u32,
     #[serde(default = "default_poll_interval")]
@@ -30,7 +30,7 @@ fn default_currency() -> String {
     "USD".to_string()
 }
 
-impl Default for TallyConfig {
+impl Default for DrawdownConfig {
     fn default() -> Self {
         Self {
             version: 1,
@@ -126,32 +126,42 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
+/// The tool was called `drawdown` until December 2026. A folder or variable left over from then keeps
+/// working, so nobody's accounts or history move or vanish on upgrade: the old folder is used
+/// until a `drawdown` one exists beside it.
+const LEGACY_NAME: &str = "tally";
+
+fn app_dir(env_var: &str, legacy_env_var: &str, xdg_var: &str, home_default: &[&str]) -> PathBuf {
+    for var in [env_var, legacy_env_var] {
+        if let Ok(dir) = std::env::var(var) {
+            if !dir.trim().is_empty() {
+                return expand_tilde(&dir);
+            }
+        }
+    }
+    let base = match std::env::var(xdg_var) {
+        Ok(xdg) if !xdg.trim().is_empty() => PathBuf::from(xdg),
+        _ => home_default.iter().fold(home_dir(), |p, part| p.join(part)),
+    };
+    pick_dir(&base)
+}
+
+fn pick_dir(base: &Path) -> PathBuf {
+    let current = base.join("drawdown");
+    let legacy = base.join(LEGACY_NAME);
+    if !current.exists() && legacy.exists() {
+        legacy
+    } else {
+        current
+    }
+}
+
 pub fn config_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("TALLY_CONFIG_DIR") {
-        if !override_dir.trim().is_empty() {
-            return expand_tilde(&override_dir);
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("tally");
-        }
-    }
-    home_dir().join(".config").join("tally")
+    app_dir("DRAWDOWN_CONFIG_DIR", "TALLY_CONFIG_DIR", "XDG_CONFIG_HOME", &[".config"])
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("TALLY_DATA_DIR") {
-        if !override_dir.trim().is_empty() {
-            return expand_tilde(&override_dir);
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("tally");
-        }
-    }
-    home_dir().join(".local").join("share").join("tally")
+    app_dir("DRAWDOWN_DATA_DIR", "TALLY_DATA_DIR", "XDG_DATA_HOME", &[".local", "share"])
 }
 
 pub fn config_path() -> PathBuf {
@@ -176,21 +186,21 @@ pub fn claude_live_path(account_id: &str) -> PathBuf {
     data_dir().join("claude_live").join(format!("{safe}.json"))
 }
 
-pub fn load_config(custom_path: Option<&Path>) -> Result<(TallyConfig, PathBuf, bool)> {
+pub fn load_config(custom_path: Option<&Path>) -> Result<(DrawdownConfig, PathBuf, bool)> {
     let path = custom_path
         .map(|p| p.to_path_buf())
         .unwrap_or_else(config_path);
     if !path.exists() {
-        return Ok((TallyConfig::default(), path, false));
+        return Ok((DrawdownConfig::default(), path, false));
     }
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("Failed to read config at {}", path.display()))?;
-    let cfg: TallyConfig = serde_json::from_str(&raw)
+    let cfg: DrawdownConfig = serde_json::from_str(&raw)
         .with_context(|| format!("Failed to parse JSON config at {}", path.display()))?;
     Ok((cfg, path, true))
 }
 
-pub fn save_config(cfg: &TallyConfig, path: &Path) -> Result<()> {
+pub fn save_config(cfg: &DrawdownConfig, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create config directory {}", parent.display()))?;
@@ -204,7 +214,7 @@ pub fn save_config(cfg: &TallyConfig, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn append_history(report: &TallyReport) -> Result<()> {
+pub fn append_history(report: &DrawdownReport) -> Result<()> {
     let path = history_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -313,9 +323,30 @@ mod tests {
 
     #[test]
     fn default_config_roundtrips() {
-        let cfg = TallyConfig::default();
+        let cfg = DrawdownConfig::default();
         let s = serde_json::to_string_pretty(&cfg).unwrap();
-        let parsed: TallyConfig = serde_json::from_str(&s).unwrap();
+        let parsed: DrawdownConfig = serde_json::from_str(&s).unwrap();
         assert_eq!(parsed.accounts.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_from_before_the_rename_is_kept_until_a_new_one_exists() {
+        let base = std::env::temp_dir().join(format!("drawdown-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // A new install: nothing on disk yet.
+        assert_eq!(pick_dir(&base), base.join("drawdown"));
+        // An install from before the rename keeps its folder.
+        fs::create_dir_all(base.join(LEGACY_NAME)).unwrap();
+        assert_eq!(pick_dir(&base), base.join(LEGACY_NAME));
+        // Once the new folder exists, it wins.
+        fs::create_dir_all(base.join("drawdown")).unwrap();
+        assert_eq!(pick_dir(&base), base.join("drawdown"));
+        let _ = fs::remove_dir_all(&base);
     }
 }

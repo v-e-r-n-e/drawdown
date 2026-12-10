@@ -3,7 +3,7 @@
 //! `agy` keeps each conversation as a SQLite file under
 //! `<home>/.gemini/antigravity-cli/conversations/`. Every model response is a row in `steps`,
 //! and that row's `metadata` column (a protobuf message) carries the time of the response and
-//! the token counts the service reported for it. tally reads those counts and the model's
+//! the token counts the service reported for it. drawdown reads those counts and the model's
 //! name. It does not read message text, and it never opens the sign-in token kept nearby.
 //!
 //! The protobuf schema is not published, so the fields are read by number. If a future `agy`
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn scans_a_conversation_file_once_and_names_its_model() {
-        let dir = std::env::temp_dir().join(format!("tally-agy-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("drawdown-agy-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let now = Utc::now().timestamp() as u64;

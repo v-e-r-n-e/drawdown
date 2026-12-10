@@ -7,7 +7,7 @@ use crate::config::{expand_tilde, home_dir};
 use crate::model::{
     AccountConfig, AccountSnapshot, AccountTokenSpend, AuthStatus, BillingCycle, DailyUsagePoint,
     GlobalTokenSpend, ModelSpendRow, Provider, ProviderRollup, RenewalItem, SpendProjection,
-    TallyReport, TokenMetrics, TotalsSummary,
+    DrawdownReport, TokenMetrics, TotalsSummary,
 };
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use std::collections::BTreeMap;
@@ -72,7 +72,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Collect snapshots for all enabled accounts concurrently, preserving config ordering.
-pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> TallyReport {
+pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> DrawdownReport {
     let mut set: JoinSet<(usize, AccountSnapshot)> = JoinSet::new();
 
     for (idx, account) in accounts.iter().enumerate() {
@@ -105,7 +105,7 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Tall
     let today = Utc::now().date_naive();
     let totals = compute_totals_on_date(&mut snapshots, today);
 
-    TallyReport {
+    DrawdownReport {
         generated_at: Utc::now().to_rfc3339(),
         config_path: config_path.display().to_string(),
         totals,

@@ -473,7 +473,7 @@ pub struct TotalsSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TallyReport {
+pub struct DrawdownReport {
     pub generated_at: String,
     pub config_path: String,
     pub totals: TotalsSummary,
@@ -484,22 +484,22 @@ pub struct TallyReport {
 }
 
 /// Claude Code's default profile, when no tracked account owns it outright. People who log in and
-/// out of several subscriptions there produce one pile of session logs; tally splits that pile by
+/// out of several subscriptions there produce one pile of session logs; drawdown splits that pile by
 /// which login was active when each turn ran.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClaudeSharedProfile {
     /// Where the shared session logs live
     pub path: String,
-    /// Tracked account currently signed in there, if it is one tally knows
+    /// Tracked account currently signed in there, if it is one drawdown knows
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_account_id: Option<String>,
     /// Email of the login currently signed in there
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_identity: Option<String>,
-    /// When tally first recorded which login was active; usage before this cannot be assigned
+    /// When drawdown first recorded which login was active; usage before this cannot be assigned
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracking_since: Option<String>,
-    /// ID of the stand-in account that carries usage tally could not assign to a login
+    /// ID of the stand-in account that carries usage drawdown could not assign to a login
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unassigned_account_id: Option<String>,
 }

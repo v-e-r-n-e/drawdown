@@ -1,7 +1,7 @@
 use crate::config::{
-    append_history, expand_tilde, load_history_thinned, save_config, slugify, TallyConfig,
+    append_history, expand_tilde, load_history_thinned, save_config, slugify, DrawdownConfig,
 };
-use crate::model::{AccountConfig, BillingCycle, Provider, TallyReport};
+use crate::model::{AccountConfig, BillingCycle, Provider, DrawdownReport};
 use crate::providers::{claude, codex, collect_all, resolve_binary};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -57,8 +57,8 @@ struct ServerState {
     /// True when the server listens on this machine only (the default).
     loopback_only: bool,
     config_path: PathBuf,
-    config: RwLock<TallyConfig>,
-    latest_report: RwLock<TallyReport>,
+    config: RwLock<DrawdownConfig>,
+    latest_report: RwLock<DrawdownReport>,
     initial_loading: RwLock<bool>,
     login_jobs: RwLock<HashMap<String, LoginJob>>,
 }
@@ -68,19 +68,19 @@ pub async fn run_server(
     port: u16,
     poll_interval_secs: u64,
     config_path: PathBuf,
-    initial_config: TallyConfig,
+    initial_config: DrawdownConfig,
     open_in_browser: bool,
 ) -> Result<()> {
     // 1. Bind immediately so the browser never gets "refused to connect"
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
     let url = format!("http://{addr}");
-    eprintln!("tally dashboard listening on {url}");
+    eprintln!("drawdown dashboard listening on {url}");
     eprintln!("Collecting live provider quotas & token logs in background...");
     eprintln!("Press Ctrl+C to stop.");
 
     // Seed with fast empty report so HTTP requests succeed instantaneously while first scan runs
-    let placeholder = TallyReport {
+    let placeholder = DrawdownReport {
         generated_at: chrono::Utc::now().to_rfc3339(),
         config_path: config_path.display().to_string(),
         totals: crate::providers::compute_totals_on_date(&mut [], chrono::Utc::now().date_naive()),
@@ -260,7 +260,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
             &mut stream,
             403,
             "application/json",
-            br#"{"error":"This request did not come from the tally dashboard."}"#,
+            br#"{"error":"This request did not come from the drawdown dashboard."}"#,
         )
         .await?;
         return Ok(());
@@ -629,8 +629,8 @@ async fn run_claude_oauth_bg(acc: &AccountConfig) -> Result<String> {
     fs::create_dir_all(&claude_dir)?;
 
     // Automatically wire official statusLine hook so live 5h/7d quotas flow with zero manual setup
-    let tally_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tally"));
-    let _ = claude::install_statusline_hook(&claude_dir, &acc.id, &tally_bin, false);
+    let drawdown_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drawdown"));
+    let _ = claude::install_statusline_hook(&claude_dir, &acc.id, &drawdown_bin, false);
 
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.args(["auth", "login", "--claudeai"]);
@@ -716,7 +716,7 @@ async fn run_codex_oauth_bg(acc: &AccountConfig) -> Result<String> {
     }
 }
 
-fn build_csv(report: &TallyReport) -> String {
+fn build_csv(report: &DrawdownReport) -> String {
     let mut out = String::from(
         "account_id,provider,label,account_identifier,plan,monthly_cost_usd,payment_method,auth_status,credits_remaining,tokens_today,tokens_mtd,tokens_30d,actual_spend_30d_usd,api_rate_30d_usd,savings_30d_usd,actual_per_mtok_usd,api_per_mtok_usd,lowest_bucket_remaining_pct\n",
     );

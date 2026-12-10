@@ -187,7 +187,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         (
             AuthStatus::LocalOnly,
             Some(format!(
-                "Signed in, but Claude Code has not reported limits for this profile yet. tally asks again every 10 minutes, or run a turn with `tally run {}`.",
+                "Signed in, but Claude Code has not reported limits for this profile yet. drawdown asks again every 10 minutes, or run a turn with `drawdown run {}`.",
                 account.id
             )),
         )
@@ -195,7 +195,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         (
             AuthStatus::LocalOnly,
             Some(format!(
-                "Signed in, but Claude Code has not reported limits for this profile yet. tally asks again every 10 minutes. Run `tally setup claude --account {} --apply` to also get a reading after every turn.",
+                "Signed in, but Claude Code has not reported limits for this profile yet. drawdown asks again every 10 minutes. Run `drawdown setup claude --account {} --apply` to also get a reading after every turn.",
                 account.id
             )),
         )
@@ -203,7 +203,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         (
             AuthStatus::LocalOnly,
             Some(format!(
-                "Session logs found, but tally could not confirm this profile is signed in. Run `tally auth login {}` if its limits do not appear.",
+                "Session logs found, but drawdown could not confirm this profile is signed in. Run `drawdown auth login {}` if its limits do not appear.",
                 account.id
             )),
         )
@@ -211,7 +211,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         (
             AuthStatus::LocalOnly,
             Some(format!(
-                "Session logs found, but tally could not confirm this profile is signed in. Run `tally auth login {}` if its limits do not appear.",
+                "Session logs found, but drawdown could not confirm this profile is signed in. Run `drawdown auth login {}` if its limits do not appear.",
                 account.id
             )),
         )
@@ -219,7 +219,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         (
             AuthStatus::NotInstalled,
             Some(
-                "Install Claude Code (`claude`), then run `tally auth login <id>` to sign in via Anthropic OAuth."
+                "Install Claude Code (`claude`), then run `drawdown auth login <id>` to sign in via Anthropic OAuth."
                     .to_string(),
             ),
         )
@@ -227,7 +227,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         (
             AuthStatus::NeedsAuth,
             Some(format!(
-                "Run `tally auth login {}` to sign in. This login is kept in its own profile, and tally wires the live limit hook for you.",
+                "Run `drawdown auth login {}` to sign in. This login is kept in its own profile, and drawdown wires the live limit hook for you.",
                 account.id
             )),
         )
@@ -428,7 +428,7 @@ pub fn parse_claude_auth_status_json(raw: &str) -> Option<ClaudeAuthProbe> {
     })
 }
 
-/// How long a limits reading stays fresh before tally asks Claude Code again. The endpoint behind
+/// How long a limits reading stays fresh before drawdown asks Claude Code again. The endpoint behind
 /// `/usage` is itself rate limited, so this stays well above the dashboard's polling interval.
 const USAGE_PROBE_TTL_SECS: i64 = 600;
 
@@ -466,7 +466,7 @@ fn usage_probe_due(live_path: &Path) -> bool {
 /// Runs `claude -p "/usage"` inside this account's profile and reads the structured usage report
 /// it prints. `/usage` is a local command: no model turn runs, nothing is billed, and with
 /// `--no-session-persistence` nothing is added to the session logs. The OAuth login stays inside
-/// Claude Code; tally never reads the token or calls Anthropic itself.
+/// Claude Code; drawdown never reads the token or calls Anthropic itself.
 async fn probe_claude_usage(
     bin: &Path,
     explicit_config_dir: Option<&Path>,
@@ -745,7 +745,7 @@ fn format_compact_statusline(snap: &ClaudeLiveSnapshot) -> String {
         }
     }
     if parts.is_empty() {
-        format!("tally:{}", snap.account_id)
+        format!("drawdown:{}", snap.account_id)
     } else {
         parts.join(" · ")
     }
@@ -783,7 +783,7 @@ pub fn is_statusline_configured(claude_dir: &Path) -> bool {
             .and_then(|sl| sl.get("command"))
             .and_then(|c| c.as_str())
             .map_or(false, |cmd| {
-                cmd.contains("tally") && cmd.contains("claude-statusline")
+                (cmd.contains("drawdown") || cmd.contains("tally")) && cmd.contains("claude-statusline")
             })
         {
             return true;
@@ -792,13 +792,13 @@ pub fn is_statusline_configured(claude_dir: &Path) -> bool {
     false
 }
 
-/// Safely wires `tally ingest claude-statusline --account <id>` into `<claude_dir>/settings.local.json`
+/// Safely wires `drawdown ingest claude-statusline --account <id>` into `<claude_dir>/settings.local.json`
 /// (if `settings.json` is symlinked, e.g. dotfiles) or `<claude_dir>/settings.json`,
 /// preserving existing settings and optionally chaining any prior statusLine command.
 pub fn install_statusline_hook(
     claude_dir: &Path,
     account_id: &str,
-    tally_bin: &Path,
+    drawdown_bin: &Path,
     dry_run: bool,
 ) -> Result<(PathBuf, String)> {
     let main_settings = claude_dir.join("settings.json");
@@ -823,12 +823,12 @@ pub fn install_statusline_hook(
         .get("statusLine")
         .and_then(|sl| sl.get("command"))
         .and_then(|c| c.as_str())
-        .filter(|c| !(c.contains("tally") && c.contains("claude-statusline")))
+        .filter(|c| !((c.contains("drawdown") || c.contains("tally")) && c.contains("claude-statusline")))
         .map(|s| s.to_string());
 
     let mut command = format!(
         "{} ingest claude-statusline --account {}",
-        shell_escape(&tally_bin.display().to_string()),
+        shell_escape(&drawdown_bin.display().to_string()),
         shell_escape(account_id)
     );
     if let Some(prev) = existing_cmd {
@@ -865,7 +865,7 @@ fn shell_escape(s: &str) -> String {
     }
 }
 
-/// ID of the stand-in account that carries default-profile usage tally cannot assign to a login.
+/// ID of the stand-in account that carries default-profile usage drawdown cannot assign to a login.
 pub const UNASSIGNED_ACCOUNT_ID: &str = "claude-unassigned";
 
 /// One observed change of login in the default profile.
@@ -957,8 +957,8 @@ fn account_emails(snap: &AccountSnapshot) -> Vec<String> {
 
 /// When no tracked Claude account owns the default profile outright, its session logs belong to
 /// whichever subscription was logged in at the time. This assigns each turn to the tracked
-/// account whose login was active when it ran, and gathers the rest (turns from before tally
-/// started recording logins, or under a login tally does not track) into one stand-in account so
+/// account whose login was active when it ran, and gathers the rest (turns from before drawdown
+/// started recording logins, or under a login drawdown does not track) into one stand-in account so
 /// that totals stay true.
 pub fn attribute_shared_profile(snapshots: &mut Vec<AccountSnapshot>) -> Option<ClaudeSharedProfile> {
     let claude_idx: Vec<usize> = snapshots
@@ -1061,7 +1061,7 @@ pub fn attribute_shared_profile(snapshots: &mut Vec<AccountSnapshot>) -> Option<
             token_spend: Default::default(),
             quota_updated_at: None,
             hint: Some(format!(
-                "Sessions in {} from before tally began recording which login was active ({since}), or run under a login tally does not track. The session logs do not say which subscription they used.",
+                "Sessions in {} from before drawdown began recording which login was active ({since}), or run under a login drawdown does not track. The session logs do not say which subscription they used.",
                 projects_dir.display()
             )),
             warnings: Vec::new(),

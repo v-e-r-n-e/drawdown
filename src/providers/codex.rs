@@ -96,7 +96,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
     } else if has_local_usage {
         (
             AuthStatus::LocalOnly,
-            Some("Local token logs loaded. Sign in via `codex login` so `tally` can query live rate limits via `codex app-server`.".to_string()),
+            Some("Local token logs loaded. Sign in via `codex login` so `drawdown` can query live rate limits via `codex app-server`.".to_string()),
         )
     } else if bin.is_none() && !codex_home.exists() {
         (
@@ -177,7 +177,7 @@ async fn query_codex_app_server(
         .ok_or_else(|| anyhow::anyhow!("Failed to open stdout for codex app-server"))?;
 
     let requests = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"tally","version":"0.1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"drawdown","version":"0.1.0"}}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
         "\n",

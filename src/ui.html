@@ -4,20 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>tally</title>
+<title>drawdown</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230d3b2e'/%3E%3Cg stroke='%23f2efdc' stroke-width='2.6' stroke-linecap='square'%3E%3Cpath d='M8 7v18M13.3 7v18M18.6 7v18M24 7v18'/%3E%3Cpath d='M4 22 28 10'/%3E%3C/g%3E%3C/svg%3E">
 <script>
   // Set the theme before first paint so there is no flash.
   (function () {
     var t = null;
-    try { t = localStorage.getItem('tally-theme'); } catch (e) {}
+    try { t = localStorage.getItem('drawdown-theme'); } catch (e) {}
     if (t !== 'light' && t !== 'dark') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
     document.documentElement.dataset.theme = t;
   })();
 </script>
 <style>
   /* ------------------------------------------------------------------
-     tally: a measuring instrument for AI subscriptions.
+     drawdown: a measuring instrument for AI subscriptions.
      Ground is cutting-mat green, marks are ivory. Colour appears only
      where something needs attention; provider hues only in charts.
      ------------------------------------------------------------------ */
@@ -183,7 +183,7 @@
   footer kbd { font: 600 12px/1 var(--text); border: 1px solid var(--rule-2); padding: 2px 5px; color: var(--ink-2); }
   footer .push { margin-left: auto; }
 
-  /* ---------- The scale: tally's one instrument ---------- */
+  /* ---------- The scale: drawdown's one instrument ---------- */
   .scale {
     position: relative;
     display: flex; justify-content: space-between; align-items: flex-end;
@@ -599,7 +599,7 @@
   }
 
   /* ---------- Loader ---------- */
-  /* The loading screen. tally keeps count while it reads, in chalk, struck in fives.
+  /* The loading screen. drawdown keeps count while it reads, in chalk, struck in fives.
      It sits on the dashboard's own layout, the headline where the verdict will
      be and the tally where the board will be, so the wipe changes the page
      in place. --ld-top is the height of the dashboard's top bar. */
@@ -670,9 +670,9 @@
 <a class="skip" href="#main">Skip to content</a>
 
 <header class="top">
-  <a class="mark" href="#overview" aria-label="tally, overview">
+  <a class="mark" href="#overview" aria-label="drawdown, overview">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true"><path d="M5 3v18M9.7 3v18M14.3 3v18M19 3v18"/><path d="M1.5 17.5 22.5 6.5"/></svg>
-    tally
+    drawdown
   </a>
   <nav class="views" aria-label="Views">
     <a href="#overview" data-view="overview">Overview</a>
@@ -695,7 +695,7 @@
   <span><kbd>1</kbd>–<kbd>5</kbd> switch views</span>
   <span><kbd>R</kbd> refresh</span>
   <span id="foot-config"></span>
-  <span class="push"><a href="/api/export.csv" download="tally-export.csv">Export CSV</a></span>
+  <span class="push"><a href="/api/export.csv" download="drawdown-export.csv">Export CSV</a></span>
   <span><a href="/api/report" target="_blank" rel="noopener">Raw report (JSON)</a></span>
 </footer>
 
@@ -731,7 +731,7 @@
       <button type="button" class="btn small" data-act="close-dialog">Close</button>
     </div>
     <div class="dlg-body">
-      <p>tally creates a separate profile, opens your browser to sign in, then reads the plan, price and renewal day by itself. It never sees your password.</p>
+      <p>drawdown creates a separate profile, opens your browser to sign in, then reads the plan, price and renewal day by itself. It never sees your password.</p>
       <div class="fields">
         <div class="field wide">
           <label for="c-provider">Provider</label>
@@ -748,7 +748,7 @@
         <div class="field">
           <label for="c-label">Name</label>
           <input id="c-label" autocomplete="off" placeholder="Optional, e.g. Work">
-          <small>How this account is labelled in tally.</small>
+          <small>How this account is labelled in drawdown.</small>
         </div>
       </div>
     </div>
@@ -793,7 +793,7 @@
         <div class="field">
           <label for="f-cost">Cost per month, USD</label>
           <input id="f-cost" type="number" step="0.01" min="0" inputmode="decimal">
-          <small id="f-cost-note">Leave at 0 to use the price tally detects from the plan.</small>
+          <small id="f-cost-note">Leave at 0 to use the price drawdown detects from the plan.</small>
         </div>
         <div class="field">
           <label for="f-cycle">Billing</label>
@@ -820,7 +820,7 @@
           </div>
         </div>
 
-        <h3>Where tally reads from</h3>
+        <h3>Where drawdown reads from</h3>
         <div class="field wide">
           <label for="f-profile">Profile folder</label>
           <input id="f-profile" autocomplete="off" spellcheck="false" placeholder="Blank for the default profile">
@@ -1035,7 +1035,7 @@ function stateOf(snap) {
     case 'local_and_hook': return ['Live', 'ok', 'Limits come from this profile\'s own CLI: after each turn, and on request when it is idle.'];
     case 'local_only': return ['Waiting for a reading', 'idle', 'Signed in. Limits appear after the first turn runs in this profile.'];
     case 'needs_auth': return ['Sign-in needed', 'warn', 'This profile is not signed in.'];
-    case 'not_installed': return ['CLI not found', 'idle', `tally could not find the ${PROVIDERS[snap.account.provider]?.cli || 'provider'} command.`];
+    case 'not_installed': return ['CLI not found', 'idle', `drawdown could not find the ${PROVIDERS[snap.account.provider]?.cli || 'provider'} command.`];
     default: return ['Could not read', 'crit', 'The provider did not answer the last check.'];
   }
 }
@@ -1056,7 +1056,7 @@ function tickTime(t, len) {
   return len <= 864e5 ? clockTime(d) : `${d.toLocaleDateString([], { weekday: 'short' })} ${clockTime(d)}`;
 }
 // One limit's window as a burndown chart: time runs from the window's start to its reset, and
-// the line is what was left. Solid where tally has its own readings, dashed for the stretch
+// the line is what was left. Solid where drawdown has its own readings, dashed for the stretch
 // before it was recording (a straight line from full), dotted ahead of now at the pace so far.
 const BURNS = new Map();
 function burnData(x, now = Date.now()) {
@@ -1076,7 +1076,7 @@ function burnAt(d, t) {
   if (d.idle) return { when: 'No window running', note: `${pct(d.rem)}% left. The window starts when you next use it` };
   const when = tickTime(t, d.len), first = d.pts[0];
   if (t > d.now) { const v = d.clamp(d.rem - d.rate * (t - d.now)); return { when, note: v <= 0.5 ? 'At this pace, used up by now' : `At this pace, about ${pct(v)}% left` }; }
-  if (t < first[0]) { const v = d.clamp(100 + (first[1] - 100) * (t - d.start) / (first[0] - d.start)); return { when, note: `About ${pct(v)}% left. Estimated: tally was not recording yet` }; }
+  if (t < first[0]) { const v = d.clamp(100 + (first[1] - 100) * (t - d.start) / (first[0] - d.start)); return { when, note: `About ${pct(v)}% left. Estimated: drawdown was not recording yet` }; }
   let v = first[1]; for (const pt of d.pts) { if (pt[0] <= t) v = pt[1]; else break; }
   return { when, note: v <= 0.5 ? 'Used up' : `${pct(v)}% left` };
 }
@@ -1137,7 +1137,7 @@ function verdict(r) {
   if (!r.accounts.length) {
     return r.loading
       ? { head: 'Reading your accounts.', sub: 'Checking live limits and scanning session logs. The first pass can take a few seconds.' }
-      : { head: 'Nothing to tally yet.', sub: 'Connect an account and tally starts tracking its limits, usage and cost.', actions: true };
+      : { head: 'Nothing to track yet.', sub: 'Connect an account and drawdown starts tracking its limits, usage and cost.', actions: true };
   }
   const limits = allLimits(r);
   const silent = real(r).filter(s => !(s.buckets || []).length);
@@ -1162,7 +1162,7 @@ function verdict(r) {
       .sort((a, b) => b.room - a.room)[0];
     if (alt && alt.room >= 25) {
       swap = ` <strong>${esc(alt.s.account.label)}</strong> has at least ${pct(alt.room)}% left` +
-        (canSignIn(alt.s) ? `: <code data-copy="tally run ${esc(alt.s.account.id)}" title="Copy">tally run ${esc(alt.s.account.id)}</code>` : '.');
+        (canSignIn(alt.s) ? `: <code data-copy="drawdown run ${esc(alt.s.account.id)}" title="Copy">drawdown run ${esc(alt.s.account.id)}</code>` : '.');
     }
   }
 
@@ -1205,7 +1205,7 @@ function boardHtml(r) {
         const act = snap.auth_status === 'needs_auth' && canSignIn(snap)
           ? `<button class="btn small" data-act="login" data-id="${esc(snap.account.id)}">Sign in</button>`
           : snap.auth_status === 'local_only' && snap.account.provider === 'claude'
-            ? `<code data-copy="tally run ${esc(snap.account.id)}" title="Copy">tally run ${esc(snap.account.id)}</code>` : '';
+            ? `<code data-copy="drawdown run ${esc(snap.account.id)}" title="Copy">drawdown run ${esc(snap.account.id)}</code>` : '';
         return `<div class="acct-block">${who}<div class="cell-wide"><span>${esc(label)}. ${esc(why)}</span>${act}</div></div>`;
       }
       const groupsHere = [...new Set(mine.map(x => x.group))];
@@ -1362,7 +1362,7 @@ function viewLimits(r) {
       <div><h1>Limits</h1><p>${lead}</p></div>
       <div class="legend" aria-hidden="true">
         <span><svg class="key" viewBox="0 0 26 8"><path class="rec" d="M1,4H25"/></svg> what was left</span>
-        <span><svg class="key" viewBox="0 0 26 8"><path class="est" d="M1,4H25"/></svg> estimated, before tally was recording</span>
+        <span><svg class="key" viewBox="0 0 26 8"><path class="est" d="M1,4H25"/></svg> estimated, before drawdown was recording</span>
         <span><i class="keydot"></i> now</span>
         <span><svg class="key" viewBox="0 0 26 8"><path class="proj" d="M1,4H25"/></svg> your pace carried forward</span>
         <span><svg class="key" viewBox="0 0 26 8"><path class="even" d="M1,4H25"/></svg> an even pace</span>
@@ -1384,7 +1384,7 @@ function drawHistory() {
   const keys = [...new Set(hist.flatMap(pt => Object.keys(pt.bucket_remaining || {})))].filter(k => known[k]);
   const meta = $('#hist-meta'), keyBox = $('#hist-keys');
   if (hist.length < 2 || !keys.length) {
-    box.innerHTML = `<p class="empty">tally records every limit each time it checks. Leave it running and the lines appear here.</p>`;
+    box.innerHTML = `<p class="empty">drawdown records every limit each time it checks. Leave it running and the lines appear here.</p>`;
     meta.textContent = ''; keyBox.innerHTML = '';
     return;
   }
@@ -1459,7 +1459,7 @@ function viewBudget(r) {
   const lead = p.projected_monthly_spend_usd > 0
     ? `${monthName} is on course for <strong>${usd(p.projected_monthly_spend_usd)}</strong>` +
       (p.projected_variable_overage_usd > 0.005 ? `: ${usd(p.fixed_monthly_subscriptions_usd)} fixed and about ${usd(p.projected_variable_overage_usd)} metered.` : ', all of it fixed subscriptions.')
-    : 'Set a monthly price on each account and tally will project the month.';
+    : 'Set a monthly price on each account and drawdown will project the month.';
 
   const renewRows = renewals.length ? `<div class="table-wrap"><table>
       <thead><tr><th>Account</th><th>Paid with</th><th class="n">Day</th><th class="n">In</th><th class="n">Amount</th></tr></thead>
@@ -1509,9 +1509,9 @@ function viewBudget(r) {
       </tbody></table></div>` : `<p class="empty">Connect an account to compare what you pay with what you use.</p>`;
   const hasPool = r.accounts.some(s => isPool(s, r));
   const idle = r.accounts.filter(s => (s.token_spend?.actual_spend_30d_usd || 0) > 0 && !(s.token_spend?.api_rate_30d_usd > 0) && !(hasPool && s.account.provider === 'claude'));
-  const idleNote = idle.length ? `<p class="note"><strong>${idle.map(s => esc(s.account.label)).join(', ')}</strong> ${idle.length === 1 ? 'costs' : 'cost'} ${usd(idle.reduce((a, s) => a + s.token_spend.actual_spend_30d_usd, 0))} a month with no usage in ${idle.length === 1 ? 'its' : 'their'} session logs. Either the plan is idle, or the sessions were run under a different profile folder than the one tally reads for it.</p>` : '';
+  const idleNote = idle.length ? `<p class="note"><strong>${idle.map(s => esc(s.account.label)).join(', ')}</strong> ${idle.length === 1 ? 'costs' : 'cost'} ${usd(idle.reduce((a, s) => a + s.token_spend.actual_spend_30d_usd, 0))} a month with no usage in ${idle.length === 1 ? 'its' : 'their'} session logs. Either the plan is idle, or the sessions were run under a different profile folder than the one drawdown reads for it.</p>` : '';
 
-  const poolNote = hasPool ? `<p class="note">Claude sessions run in one shared profile, and its logs do not say which subscription each turn used. Until tally has watched your logins for a while, that usage sits on the <strong>Unassigned Claude usage</strong> line, so each Claude plan's own return reads low. The Claude and overall totals are right.</p>` : '';
+  const poolNote = hasPool ? `<p class="note">Claude sessions run in one shared profile, and its logs do not say which subscription each turn used. Until drawdown has watched your logins for a while, that usage sits on the <strong>Unassigned Claude usage</strong> line, so each Claude plan's own return reads low. The Claude and overall totals are right.</p>` : '';
   const roi = p.projected_roi_multiplier;
   const paceNote = p.daily_api_equiv_pace_usd > 0
     ? `Over the last 7 days you used <strong>${usd(p.daily_api_equiv_pace_usd, 2)} a day</strong> at API rates. Thirty days at that pace comes to <strong>${usd(p.projected_30d_api_equiv_usd)}</strong>` +
@@ -1647,7 +1647,7 @@ function viewUsage(r) {
     const m = s.usage?.last_30d || ZERO(), share = acctTotal > 0 ? m.estimated_api_value_usd / acctTotal * 100 : 0;
     const where = s.usage?.source ? '' : `<small>No session logs found${s.account.profile_dir ? ` in ${esc(s.account.profile_dir)}` : ''}</small>`;
     return `<tr>
-      <td class="strong"><button class="linkish" data-act="usage-account" data-id="${esc(s.account.id)}">${logo(s.account.provider)}${esc(s.account.label)}</button>${isPool(s, r) ? `<small>${esc(sp.path.replace(/^\/Users\/[^/]+/, '~'))}, before tally recorded logins</small>` : where}</td>
+      <td class="strong"><button class="linkish" data-act="usage-account" data-id="${esc(s.account.id)}">${logo(s.account.provider)}${esc(s.account.label)}</button>${isPool(s, r) ? `<small>${esc(sp.path.replace(/^\/Users\/[^/]+/, '~'))}, before drawdown recorded logins</small>` : where}</td>
       <td>${esc(PROVIDERS[s.account.provider]?.name || s.account.provider)}</td>
       <td class="n">${tok(s.usage?.today?.total_tokens)}</td>
       <td class="n">${tok(s.usage?.last_7d?.total_tokens)}</td>
@@ -1795,7 +1795,7 @@ function viewAccounts(r) {
             <dt>Price</dt><dd>${esc(cost)}${s.cost_is_auto ? ', detected from the plan' : ''}</dd>
             <dt>Profile folder</dt><dd>${a.profile_dir ? `<code>${esc(a.profile_dir)}</code>` : 'Default profile'}</dd>
             <dt>Usage read from</dt><dd>${s.usage?.source ? `<code style="white-space:normal">${esc(s.usage.source)}</code>` : 'No session logs found'}</dd>
-            ${prov !== 'agy' && a.profile_dir ? `<dt>Start a session</dt><dd><code data-copy="tally run ${esc(id)}" title="Copy">tally run ${esc(id)}</code></dd>` : ''}
+            ${prov !== 'agy' && a.profile_dir ? `<dt>Start a session</dt><dd><code data-copy="drawdown run ${esc(id)}" title="Copy">drawdown run ${esc(id)}</code></dd>` : ''}
             <dt>Account ID</dt><dd><code>${esc(id)}</code></dd>
             ${a.notes ? `<dt>Notes</dt><dd>${esc(a.notes)}</dd>` : ''}
           </dl>
@@ -1824,12 +1824,12 @@ function viewAccounts(r) {
   const sharedBlock = sp ? `<section class="block" id="acct-${esc(sp.unassigned_account_id || 'claude-shared')}" style="padding-bottom:28px">
       <div class="block-head"><h2>The shared Claude profile</h2><p><code>${home}</code></p></div>
       <p class="note" style="margin-top:0">Claude Code in your terminal keeps one set of session logs here, whichever subscription is signed in.
-        ${activeSnap ? `Right now that is <strong>${esc(activeSnap.account.label)}</strong>.` : sp.active_identity ? `Right now it is signed in as <strong>${esc(sp.active_identity)}</strong>, which is not one of the accounts above.` : 'tally could not tell which login is signed in there.'}
-        tally began noting each change of login ${esc(sinceText(sp.tracking_since))}, and counts every turn since under the login that was signed in when it ran.</p>
-      ${poolSnap ? `<p class="note"><strong>${tok(poolSnap.usage?.last_30d?.total_tokens)} tokens</strong> (${usd(poolSnap.usage?.last_30d?.estimated_api_value_usd)} at API rates) were logged before then, or under a login tally does not track. The logs do not say which subscription they used, so they are counted as <strong>Unassigned Claude usage</strong>: in every total, under no one account.</p>` : ''}
+        ${activeSnap ? `Right now that is <strong>${esc(activeSnap.account.label)}</strong>.` : sp.active_identity ? `Right now it is signed in as <strong>${esc(sp.active_identity)}</strong>, which is not one of the accounts above.` : 'drawdown could not tell which login is signed in there.'}
+        drawdown began noting each change of login ${esc(sinceText(sp.tracking_since))}, and counts every turn since under the login that was signed in when it ran.</p>
+      ${poolSnap ? `<p class="note"><strong>${tok(poolSnap.usage?.last_30d?.total_tokens)} tokens</strong> (${usd(poolSnap.usage?.last_30d?.estimated_api_value_usd)} at API rates) were logged before then, or under a login drawdown does not track. The logs do not say which subscription they used, so they are counted as <strong>Unassigned Claude usage</strong>: in every total, under no one account.</p>` : ''}
     </section>` : '';
   return `<div class="view-head">
-      <div><h1>Accounts</h1><p>${realAccounts.length ? `${plural(realAccounts.length, 'account')}, ${realAccounts.filter(isLive).length} reporting live. tally signs in through each provider's own CLI and never stores a password or token.` : 'Connect an account to start. tally signs in through each provider\'s own CLI and never stores a password or token.'}</p></div>
+      <div><h1>Accounts</h1><p>${realAccounts.length ? `${plural(realAccounts.length, 'account')}, ${realAccounts.filter(isLive).length} reporting live. drawdown signs in through each provider's own CLI and never stores a password or token.` : 'Connect an account to start. drawdown signs in through each provider\'s own CLI and never stores a password or token.'}</p></div>
       <div class="view-tools">
         <button class="btn solid" data-act="connect" data-provider="claude">Connect Claude</button>
         <button class="btn" data-act="connect" data-provider="codex">Connect Codex</button>
@@ -1841,13 +1841,13 @@ function viewAccounts(r) {
     <details class="block">
       <summary>Set up from the terminal</summary>
       <ol class="steps">
-        <li><div>Create a profile for each Claude login and wire the live limit hook into all of them.<pre>tally init --claude-accounts 3
-tally setup claude --apply</pre></div></li>
-        <li><div>Sign in to each profile. Every one keeps its own login.<pre>tally auth login claude-default
-tally auth login claude-2
-tally auth login codex-default</pre></div></li>
-        <li><div>Work from a profile with <code>tally run</code>, so its sessions and limits are counted under that account.<pre>tally run claude-2</pre></div></li>
-        <li><div>Antigravity signs in on its own. Run it once and tally picks it up.<pre>agy</pre></div></li>
+        <li><div>Create a profile for each Claude login and wire the live limit hook into all of them.<pre>drawdown init --claude-accounts 3
+drawdown setup claude --apply</pre></div></li>
+        <li><div>Sign in to each profile. Every one keeps its own login.<pre>drawdown auth login claude-default
+drawdown auth login claude-2
+drawdown auth login codex-default</pre></div></li>
+        <li><div>Work from a profile with <code>drawdown run</code>, so its sessions and limits are counted under that account.<pre>drawdown run claude-2</pre></div></li>
+        <li><div>Antigravity signs in on its own. Run it once and drawdown picks it up.<pre>agy</pre></div></li>
       </ol>
     </details>`;
 }
@@ -1857,7 +1857,7 @@ function render() {
   const r = S.report, main = $('#main');
   $$('.views a').forEach(a => a.dataset.view === S.view ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   if (!r) {
-    main.innerHTML = `<section class="verdict${S.offline ? ' is-crit' : ''}"><h1>${S.offline ? 'Lost touch with tally.' : 'Reading your accounts.'}</h1><p>${S.offline ? 'The dashboard could not reach its server. Start it again with <code data-copy="tally serve" title="Copy">tally serve</code>.' : 'Checking live limits and scanning session logs.'}</p></section>`;
+    main.innerHTML = `<section class="verdict${S.offline ? ' is-crit' : ''}"><h1>${S.offline ? 'Lost touch with drawdown.' : 'Reading your accounts.'}</h1><p>${S.offline ? 'The dashboard could not reach its server. Start it again with <code data-copy="drawdown serve" title="Copy">drawdown serve</code>.' : 'Checking live limits and scanning session logs.'}</p></section>`;
     return;
   }
   const html = { overview: viewOverview, limits: viewLimits, budget: viewBudget, usage: viewUsage, accounts: viewAccounts }[S.view](r);
@@ -1869,7 +1869,7 @@ function render() {
   stamp.classList.toggle('is-bad', S.offline);
   stamp.textContent = S.offline ? 'Not connected' : r.loading ? 'Reading accounts…' : `Updated ${clockTime(new Date(r.generated_at))}`;
   $('#foot-config').textContent = r.config_path ? `Settings in ${r.config_path.replace(/^\/(Users|home)\/[^/]+/, '~')}` : '';
-  document.title = S.view === 'overview' ? 'tally' : `${S.view[0].toUpperCase() + S.view.slice(1)} · tally`;
+  document.title = S.view === 'overview' ? 'drawdown' : `${S.view[0].toUpperCase() + S.view.slice(1)} · drawdown`;
   if (!r.loading) S.first = false;
 }
 
@@ -2070,7 +2070,7 @@ function openAccount(id) {
   $('#f-plan').value = a?.plan || '';
   $('#f-cycle').value = a?.billing_cycle || 'monthly';
   $('#f-cost').value = a?.monthly_cost_usd ?? 0;
-  $('#f-cost-note').textContent = snap?.cost_is_auto ? `tally is using ${usd(snap.effective_monthly_cost_usd)}, detected from the plan. Enter a number to override it.` : 'Leave at 0 to use the price tally detects from the plan.';
+  $('#f-cost-note').textContent = snap?.cost_is_auto ? `drawdown is using ${usd(snap.effective_monthly_cost_usd)}, detected from the plan. Enter a number to override it.` : 'Leave at 0 to use the price drawdown detects from the plan.';
   $('#f-card').value = a?.payment_method || '';
   $('#f-renewal').value = a?.renewal_day ?? '';
   $('#f-renewal').placeholder = snap?.detected_renewal_day ? `Detected: ${snap.detected_renewal_day}` : '1–31';
@@ -2084,7 +2084,7 @@ function openAccount(id) {
 }
 function renderRemove() {
   $('#account-remove').innerHTML = !S.editingId ? ''
-    : S.confirmRemove ? `Remove it from tally? <button type="button" class="btn small danger" data-act="remove-yes">Remove account</button><button type="button" class="btn small" data-act="remove-no">Keep it</button>`
+    : S.confirmRemove ? `Remove it from drawdown? <button type="button" class="btn small danger" data-act="remove-yes">Remove account</button><button type="button" class="btn small" data-act="remove-no">Keep it</button>`
     : `<button type="button" class="btn small danger" data-act="remove-ask">Remove</button>`;
 }
 async function saveAccount(e) {
@@ -2136,7 +2136,7 @@ async function removeAccount() {
 /* ----------------------------------------------------------------- events */
 function setTheme(t, keep) {
   document.documentElement.dataset.theme = t;
-  if (keep) { try { localStorage.setItem('tally-theme', t); } catch (e) {} }
+  if (keep) { try { localStorage.setItem('drawdown-theme', t); } catch (e) {} }
   $('#btn-theme').textContent = t === 'dark' ? 'Light' : 'Dark';
   $('#btn-theme').setAttribute('aria-label', `Switch to the ${t === 'dark' ? 'light' : 'dark'} theme`);
 }

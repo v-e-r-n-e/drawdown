@@ -11,7 +11,6 @@ use crate::model::{
 };
 use crate::providers::collect_and_record;
 use crate::records::{RecordEntry, Records};
-use crate::share::ShareSettings;
 use crate::sources::{MatchRule, SourceStatus};
 use crate::windows::{WasteSummary, WasteTotals, WindowRecord};
 use std::collections::BTreeMap;
@@ -152,8 +151,6 @@ struct App {
     history: Vec<(i64, HistoryPoint)>,
     /// The `alerts` section of the config, as read with the last reading.
     alert_settings: AlertSettings,
-    /// The `share` section of the config: the handle the records were last shared under.
-    share: Option<ShareSettings>,
     /// What providers and servers said about the accounts, read with the last reading.
     said: Said,
     view: View,
@@ -182,7 +179,6 @@ struct Refresh {
     report: DrawdownReport,
     history: Vec<(i64, HistoryPoint)>,
     alert_settings: AlertSettings,
-    share: Option<ShareSettings>,
     said: Said,
 }
 
@@ -203,7 +199,6 @@ pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<
         report: None,
         history: Vec::new(),
         alert_settings: AlertSettings::default(),
-        share: None,
         said: Said::default(),
         view: View::Overview,
         filter: None,
@@ -226,7 +221,6 @@ pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<
             app.report = Some(r.report);
             app.history = r.history;
             app.alert_settings = r.alert_settings;
-            app.share = r.share;
             app.said = r.said;
             app.refreshing = false;
             app.last_refresh = Instant::now();
@@ -314,7 +308,7 @@ fn spawn_refresh(custom_cfg: Option<PathBuf>, tx: mpsc::Sender<Refresh>, app: &m
                 .filter_map(|h| parse_ms(&h.ts).map(|t| (t, h)))
                 .collect();
             let said = said_of(&report);
-            let _ = tx.send(Refresh { report, history, alert_settings: cfg.alerts, share: cfg.share, said }).await;
+            let _ = tx.send(Refresh { report, history, alert_settings: cfg.alerts, said }).await;
         }
     });
 }
@@ -1039,7 +1033,7 @@ struct RecordRow {
 }
 
 /// The Usage view's records: one row per record, the bold figure the headline blocks use, then a
-/// quiet line for each event that has none yet, and how to share them.
+/// quiet line for each event that has none yet.
 fn records_section(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     let pal = &app.pal;
     let Some(r) = report.records.as_ref() else {
@@ -1168,27 +1162,7 @@ fn records_section(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     }
 
     out.push(blank());
-    let (text, cmd) = share_sentence(app.share.as_ref());
-    out.extend(sentence_with_command(&text, cmd, w, pal.fg(pal.ink3), pal.fg(pal.ink)));
-    out.push(blank());
     out
-}
-
-/// Under the records: the handle they are shared under, or how to share them.
-fn share_sentence(share: Option<&ShareSettings>) -> (String, &'static str) {
-    let handle = share.and_then(|s| s.handle.as_deref()).filter(|h| !h.is_empty());
-    let host = share
-        .and_then(|s| s.board_url.as_deref())
-        .map(|u| u.split("://").last().unwrap_or(u).split('/').next().unwrap_or("").to_string())
-        .filter(|h| !h.is_empty());
-    match (handle, host) {
-        (Some(h), Some(b)) => (format!("Shared on {b} as {h}. To send the latest:"), "drawdown share"),
-        (Some(h), None) => (format!("Shared on the record board as {h}. To send the latest:"), "drawdown share"),
-        _ => (
-            "To put these on a public record board, after seeing exactly what is sent:".to_string(),
-            "drawdown share",
-        ),
-    }
 }
 
 /* -------------------------------------------------------------------- views */
@@ -4071,7 +4045,6 @@ mod tests {
             report: Some(r),
             history: Vec::new(),
             alert_settings: AlertSettings::default(),
-            share: None,
             said: Said::default(),
             view: View::Usage,
             filter,
@@ -4361,7 +4334,7 @@ mod tests {
     #[test]
     fn the_records_section_gives_figures_presence_and_absences_one_quiet_line() {
         let (r, _) = rich();
-        let mut app = app_with(r, None);
+        let app = app_with(r, None);
         let r = app.report.as_ref().unwrap();
         for w in [170, 120, 84, 50] {
             let lines = records_section(&app, r, w);
@@ -4372,7 +4345,6 @@ mod tests {
             assert!(t.iter().any(|l| l.contains("3.25x the plan price")), "{w}");
             assert!(t.iter().any(|l| l.contains("Most of a weekly limit used")), "{w}");
             assert!(t.iter().any(|l| l.contains("None yet. It needs four weekly windows")), "{w}");
-            assert!(t.iter().any(|l| l.contains("drawdown share")), "{w}");
             // The figure is in the headline blocks' bold.
             let figure = lines.iter().flat_map(|l| l.spans.iter()).find(|s| s.content.contains("4,812,300 tokens")).unwrap();
             assert!(figure.style.add_modifier.contains(Modifier::BOLD));
@@ -4381,11 +4353,6 @@ mod tests {
         let t = text(&records_section(&app, r, 170));
         let day = t.iter().find(|l| l.starts_with("Most output in a day")).unwrap();
         assert!(day.contains("Tue 17 Nov 2026") && day.contains("Claude, Codex") && day.ends_with("Today 1,204,551 tokens, your 2nd biggest day"), "{day}");
-
-        // Shared: the handle, and the board's host.
-        app.share = Some(ShareSettings { handle: Some("a-name".into()), board_url: Some("https://board.example/x".into()) });
-        let t = text(&records_section(&app, app.report.as_ref().unwrap(), 120));
-        assert!(t.iter().any(|l| l == "Shared on board.example as a-name. To send the latest: drawdown share"), "{t:#?}");
 
         // No records yet: one calm line, not ten.
         let mut none = report(vec![]);
@@ -4619,7 +4586,6 @@ mod tests {
         let (r, said) = rich();
         let mut app = app_with(r, None);
         app.said = said;
-        app.share = None;
         let ansi = |lines: &[L]| -> String {
             let sgr = |c: Color, bg: bool| match c {
                 Color::Rgb(r, g, b) => format!("\x1b[{};2;{r};{g};{b}m", if bg { 48 } else { 38 }),

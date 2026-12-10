@@ -504,7 +504,7 @@
   .note strong { color: var(--ink); font-weight: 600; }
   .show-more { margin-top: 16px; font-size: 15px; font-weight: 600; }
 
-  /* Records: a personal record book. Each record is the record board's figure, the mark large and
+  /* Records: a personal record book. Each record's figure is the mark, large and
      right-aligned so the marks line up, with what it is and when beside it. Two to a row. */
   .records { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--gap); border-top: 1px solid var(--rule-2); }
   .rec { display: grid; grid-template-columns: minmax(176px, max-content) minmax(0, 1fr); column-gap: 24px; align-items: baseline; padding: 22px 0 20px; border-bottom: 1px solid var(--rule); }
@@ -2101,8 +2101,8 @@ function viewUsage(r) {
 }
 
 /* ---------------------------------------------------------------- records */
-// Personal bests over the whole ledger (`drawdown records`). Figures and dates read as they do on
-// the record board: 20.36M, $1,768.50, 17.8×, 72.4%, 10 Dec 2026, 12–18 Nov 2026, November 2026.
+// Personal bests over the whole ledger (`drawdown records`). Figures and dates read like this:
+// 20.36M, $1,768.50, 17.8×, 72.4%, 10 Dec 2026, 12–18 Nov 2026, November 2026.
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const EVENT_TITLES = {
@@ -2189,16 +2189,10 @@ function recordsBlock(r) {
   const oneReason = !entries.length && absent.length && absent.every(a => a.reason === absent[0].reason);
   const none = oneReason ? `<p class="note" style="margin-top:0">None set yet. ${esc(absent[0].reason)}</p>`
     : absent.length ? `<div class="rec-none">${absent.map(a => `<div class="alert-line"><div>${esc(EVENT_TITLES[a.event] || a.event)}</div><p>Not set yet. ${esc(a.reason)}</p></div>`).join('')}</div>` : '';
-  const share = S.config?.share || {};
-  let board = '';
-  try { board = share.board_url ? new URL(share.board_url).host : ''; } catch (_) {}
-  const shareLine = !entries.length ? ''
-    : share.handle ? `<p class="note">Shared on the record board${board ? ` at ${esc(board)}` : ''} as <strong>${esc(share.handle)}</strong>. ${copyCode('drawdown share')} sends any record you have beaten since.</p>`
-    : `<p class="note">${copyCode('drawdown share --dry-run')} shows what putting these on a public record board would send: each record's figure, dates, providers and turn count, and nothing else.</p>`;
   return `<section class="block" id="records">
       <div class="block-head"><h2>Records</h2><p>Personal bests over everything the ledger holds${R.first_day ? `, since ${esc(dateText(R.first_day))}` : ''}, across every account.${entries.length ? ' Point at a figure for the exact count.' : ''}</p></div>
       ${entries.length ? `<div class="records">${cells}</div>` : ''}
-      ${none}${shareLine}
+      ${none}
     </section>`;
 }
 // One line for the Overview, only when today holds a record or ranks in the top three of a day

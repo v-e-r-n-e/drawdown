@@ -326,6 +326,17 @@
   .spark { display: flex; align-items: flex-end; gap: 3px; height: 44px; margin-top: 18px; max-width: 320px; }
   .spark i { flex: 1; min-width: 1px; background: var(--ink); min-height: 1px; }
   .spark i.zero { background: var(--off); }
+  /* Recent alerts: a quiet log under the board, on the board's own columns. */
+  .group-note { font-size: 14px; color: var(--ink-2); }
+  .alert-line {
+    display: grid; grid-template-columns: minmax(170px, 0.32fr) minmax(0, 1fr); column-gap: var(--gap);
+    padding: 13px 0 12px; font-size: 15.5px; line-height: 1.45;
+  }
+  .alert-line + .alert-line { border-top: 1px solid var(--rule); }
+  .alert-line > div { font-size: 14.5px; color: var(--ink-2); }
+  .alert-line p { color: var(--ink-2); text-wrap: pretty; }
+  .alert-line p strong { color: var(--ink); font-weight: 600; }
+  .alert-line code { white-space: normal; }
 
   /* ---------- View scaffolding ---------- */
   .view-head { padding: clamp(28px, 3.6vw, 52px) 0 clamp(20px, 3vw, 36px); display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 20px 40px; }
@@ -368,6 +379,7 @@
   td small, .sub { display: block; font-size: 13.5px; color: var(--ink-2); }
   td.strong, td strong { font-weight: 600; }
   td.dim { color: var(--ink-2); }
+  td.nw { white-space: nowrap; }
   td.neg { color: var(--crit); }
   tr.sum td { font-weight: 700; border-top: 1px solid var(--rule-2); border-bottom: 3px double var(--rule-2); }
   tr.band td { padding-top: 26px; font: 700 20px/1 var(--cond); border-bottom-color: var(--rule-2); }
@@ -427,6 +439,17 @@
   }
   .keys button:hover { color: var(--ink); border-color: var(--rule-2); }
   .keys button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); }
+  /* Past windows: one line per closed window, newest first, its bar what was left at the
+     reset (the tables' share bar). A window that was used up has an empty bar and a red figure. */
+  .past .limit-fig .pct { font-size: 44px; }
+  .resets { list-style: none; margin: 0; padding: 2px 0 0; display: grid; row-gap: 12px; font-size: 14px; line-height: 1.3; }
+  .resets li { display: grid; grid-template-columns: 176px minmax(0, 1fr) 46px; column-gap: 16px; align-items: start; }
+  .resets li > span { color: var(--ink-2); }
+  .resets small { display: block; margin-top: 2px; font-size: 13px; color: var(--ink-3); }
+  .resets small.dry { color: var(--crit); }
+  .resets .bar { margin-top: 5px; min-width: 0; }
+  .resets b { font-weight: 600; text-align: right; }
+  .resets li.is-spent b { color: var(--crit); }
 
   /* ---------- Charts ---------- */
   .chart { position: relative; }
@@ -472,6 +495,7 @@
   .mix-list div small { font-size: 13.5px; color: var(--ink-2); }
   .note { margin-top: 18px; font-size: 15px; color: var(--ink-2); max-width: 74ch; text-wrap: pretty; }
   .note strong { color: var(--ink); font-weight: 600; }
+  .show-more { margin-top: 16px; font-size: 15px; font-weight: 600; }
 
   /* ---------- Budget ---------- */
   .month { margin-top: 8px; }
@@ -590,6 +614,8 @@
     .lname:empty { display: none; }
     .win-label { display: block; font-size: 14px; color: var(--ink-2); margin-bottom: 6px; grid-column: 1 / -1; }
     .cell-none { display: none; }
+    .alert-line { grid-template-columns: 1fr; row-gap: 2px; }
+    .resets li { grid-template-columns: 136px minmax(0, 1fr) 42px; column-gap: 12px; }
     .fields { grid-template-columns: 1fr; }
     .stamp { display: none; }
   }
@@ -859,6 +885,8 @@ const S = {
   open: new Set(),        // expanded account rows
   usage: { account: 'all', measure: 'usd', split: 'provider', period: 'last_30d' },
   sort: { key: 'api_rate_usd', dir: -1 },
+  more: { projects: false, sessions: false },   // long usage tables shown whole
+  config: null,           // /api/config, for the alert settings
   histKey: null,
   editingId: null,
   confirmRemove: false,
@@ -944,6 +972,18 @@ function ago(ts) {
   if (m < 60) return `${m} min ago`;
   if (m < 1440) return `${Math.floor(m / 60)}h ${m % 60}m ago`;
   return `${Math.floor(m / 1440)}d ago`;
+}
+// A length of time given in hours, as a countdown reads: "5h 55m", "1d 5h".
+function hours(h) { return countdown(h * 36e5); }
+// "today", "yesterday" or "Dec 7".
+function shortDay(ts) {
+  const d = new Date(ts), diff = dayDiff(d);
+  return diff === 0 ? 'today' : diff === -1 ? 'yesterday' : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+function copyCode(cmd) { return `<code data-copy="${esc(cmd)}" title="Copy">${esc(cmd)}</code>`; }
+// Escape, then make the `drawdown run <account>` an alert suggests copyable.
+function withCommands(s) {
+  return esc(s).replace(/\bdrawdown run [\w-]+(?:\.[\w-]+)*/g, m => `<code data-copy="${m}" title="Copy">${m}</code>`);
 }
 function dayLabel(isoDate, long) {
   const [y, m, d] = isoDate.split('-').map(Number);
@@ -1153,7 +1193,7 @@ function verdict(r) {
   const resets = x => x.p ? `It resets ${when(x.p.reset)}, in ${countdown(x.p.reset - Date.now())}.` : '';
 
   // Another account on the same provider with room to spare.
-  let swap = '';
+  let swap = '', route = null;
   if (worst.status !== 'ok') {
     const prov = worst.snap.account.provider;
     const alt = r.accounts
@@ -1161,19 +1201,23 @@ function verdict(r) {
       .map(s => ({ s, room: Math.min(...s.buckets.map(b => b.remaining_percent)) }))
       .sort((a, b) => b.room - a.room)[0];
     if (alt && alt.room >= 25) {
-      swap = ` <strong>${esc(alt.s.account.label)}</strong> has at least ${pct(alt.room)}% left` +
+      // When the overall suggestion below names someone else, say which is which.
+      route = routeLine(r, alt.s.account.id);
+      swap = ` ${route && route.overall ? `Within ${esc(PROVIDERS[prov].name)}, ` : ''}<strong>${esc(alt.s.account.label)}</strong> has at least ${pct(alt.room)}% left` +
         (canSignIn(alt.s) ? `: <code data-copy="drawdown run ${esc(alt.s.account.id)}" title="Copy">drawdown run ${esc(alt.s.account.id)}</code>` : '.');
     }
   }
+  if (!swap) route = routeLine(r, null);
+  const next = route ? route.html : '';
 
   if (worst.status === 'ok') {
-    return { head: 'Plenty of room.', sub: `The tightest limit is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`, aside };
+    return { head: 'Plenty of room.', sub: `The tightest limit is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`, aside, next };
   }
   const cls = spent.length || limits.some(x => x.status === 'crit') ? 'is-crit' : 'is-warn';
   let head;
   if (spent.length + low.length === 1) {
     head = worst.status === 'spent' ? `${limitName(worst)} is spent.` : `${limitName(worst)} is down to ${pct(worst.b.remaining_percent)}%.`;
-    return { head, cls, sub: `${resets(worst)}${swap}`, aside };
+    return { head, cls, sub: `${resets(worst)}${swap}`, aside, next };
   }
   const parts = [];
   if (spent.length) parts.push(`${plural(spent.length, 'limit')} spent`);
@@ -1182,7 +1226,33 @@ function verdict(r) {
   const lead = worst.status === 'spent'
     ? `${esc(limitName(worst))} is used up. ${resets(worst)}`
     : `Lowest is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`;
-  return { head: head[0].toUpperCase() + head.slice(1), cls, sub: `${lead}${swap}`, aside };
+  return { head: head[0].toUpperCase() + head.slice(1), cls, sub: `${lead}${swap}`, aside, next };
+}
+
+// The routing suggestion (`drawdown next`): the account with the most room for the time left,
+// across every provider. Null when it would repeat the account the verdict already suggests.
+function routeLine(r, swapId) {
+  const ro = r.routing, ranked = ro?.ranked || [];
+  if (!ranked.length) return null;
+  const overall = new Set(ranked.map(c => c.provider)).size > 1;
+  const best = ro.best ? ranked.find(c => c.account_id === ro.best) : null;
+  if (!best) {
+    const back = ranked.find(c => c.back_at && Date.parse(c.back_at) > Date.now());
+    return back && !swapId ? { overall, html: `No account has room right now. <strong>${esc(back.label)}</strong> is back first, ${when(Date.parse(back.back_at))}.` } : null;
+  }
+  if (best.account_id === swapId) return null;
+  const b = best.binding, label = best.label;
+  // "weekly limit" for the account's own limit, "Gemini weekly limit" for a model family's.
+  const name = String(b.name || '');
+  const lim = (name.startsWith(label + ' ') ? name.slice(label.length + 1)
+    : name.endsWith(' on ' + label) ? name.slice(0, -(label.length + 4)) : String(winName(b.window)).toLowerCase()) + ' limit';
+  const reset = b.resets_at ? Date.parse(b.resets_at) : NaN, out = b.runs_out_at ? Date.parse(b.runs_out_at) : NaN;
+  let detail;
+  if (!isNaN(out)) detail = `, though at this pace its ${esc(lim)} runs out ${when(out)}`;
+  else if (isNaN(reset)) detail = `, with ${pct(b.remaining_pct)}% of its ${esc(lim)} left`;
+  else if (b.projected_unused_pct >= b.remaining_pct - 0.5) detail = `, with ${pct(b.remaining_pct)}% of its ${esc(lim)} left and a reset ${when(reset)}`;
+  else detail = `, on course to reach its ${esc(lim)} reset ${when(reset)} with about ${pct(b.projected_unused_pct)}% unused`;
+  return { overall, html: `${overall ? 'Most room overall' : 'Most room for the time left'}: <strong>${esc(label)}</strong>${detail}. ${copyCode(best.command)}` };
 }
 
 function boardHtml(r) {
@@ -1233,8 +1303,40 @@ function boardHtml(r) {
       <p>Each chart is one limit's window, from its start to its reset. The line is what was left, the dot is now, and the dots ahead carry your pace forward.</p>
       <a class="more" href="#limits">Pace and history</a>
     </header>
-    <div class="board">${groups}</div>
+    <div class="board">${groups}${recentAlerts(r)}</div>
   </section>`;
+}
+
+// Alert text is written for the terminal ("on Sat at 06:59, in 1d 19h"). Put its times in this
+// page's style, and drop the countdown, which was only true when the alert was raised.
+const WEEKDAYS = { Mon: 'Monday', Tue: 'Tuesday', Wed: 'Wednesday', Thu: 'Thursday', Fri: 'Friday', Sat: 'Saturday', Sun: 'Sunday' };
+function pageTimes(s) {
+  const clock = (h, m) => clockTime(new Date(2000, 0, 1, Number(h), Number(m)));
+  return String(s || '')
+    .replace(/, in (?:\d+d \d+h|\d+h \d{2}m|\d+m)(?=[.,;]|$)/g, '')
+    .replace(/\b(?:on (Mon|Tue|Wed|Thu|Fri|Sat|Sun) )?at (\d{2}):(\d{2})\b/g, (_, d, h, m) => `${d ? WEEKDAYS[d] + ' ' : ''}at ${clock(h, m)}`);
+}
+
+// Alerts from the last 24 hours, newest first, under the board. Nothing when there are none.
+const HELD ={ quiet_hours: 'Held for quiet hours', desktop_off: 'Logged only', no_notifier: 'Not shown: no notifier found' };
+function recentAlerts(r) {
+  const since = Date.now() - 864e5;
+  const list = (r.alerts || []).filter(a => Date.parse(a.at) >= since);
+  if (!list.length) return '';
+  const MAX = 4, rest = list.length - MAX;
+  const lines = list.slice(0, MAX).map(a => {
+    const t = new Date(a.at), title = pageTimes(a.title).trim();
+    const held = !a.shown && a.held && a.held !== 'batched' ? `<span class="sub">${esc(HELD[a.held] || 'Not shown')}</span>` : '';
+    return `<div class="alert-line">
+      <div><time datetime="${esc(a.at)}">${dayDiff(t) === 0 ? 'Today' : 'Yesterday'}, ${clockTime(t)}</time>${held}</div>
+      <p><strong>${esc(title)}${/[.!?]$/.test(title) ? '' : '.'}</strong> ${withCommands(pageTimes(a.body))}</p>
+    </div>`;
+  }).join('');
+  const more = rest > 0 ? `<div class="alert-line"><div></div><p>${plural(rest, 'earlier alert')} in the last 24 hours. ${copyCode('drawdown alerts')} lists them all.</p></div>` : '';
+  return `<div class="group" role="region" aria-labelledby="recent-alerts">
+    <div class="group-head"><h3 class="group-name" id="recent-alerts">Recent alerts</h3><span class="group-note">The last 24 hours, newest first</span></div>
+    ${lines}${more}
+  </div>`;
 }
 
 function trioHtml(r) {
@@ -1305,7 +1407,7 @@ function viewOverview(r) {
     <button class="btn" data-act="add">Add by hand</button></div>` : '';
   return `<section class="verdict ${v.cls || ''}">
       <h1>${esc(v.head)}</h1>
-      <p>${v.sub}</p>${v.aside || ''}${actions}
+      <p>${v.sub}</p>${v.next ? `<p class="aside">${v.next}</p>` : ''}${v.aside || ''}${actions}
     </section>
     ${r.accounts.length ? boardHtml(r) + trioHtml(r) : ''}`;
 }
@@ -1369,11 +1471,92 @@ function viewLimits(r) {
       </div>
     </div>
     ${blocks || '<p class="empty">Connect an account to see its limits here.</p>'}
+    ${pastWindows(r)}
     <section class="block">
       <div class="block-head"><h2>How each limit has moved</h2><p id="hist-meta"></p></div>
       <div class="chart" id="hist-chart"></div>
       <div class="keys" id="hist-keys"></div>
     </section>`;
+}
+
+// Closed windows: what was left of each limit when it reset, and how long it sat at zero
+// (`drawdown waste`). Figures the readings cannot support are absent from the report, and
+// are left out here too.
+function pastWindows(r) {
+  const w = r.waste; if (!w) return '';
+  const live = Object.fromEntries(allLimits(r).map(x => [x.key, x]));
+  const acct = id => r.accounts.find(s => s.account.id === id)?.account || (w.accounts || []).find(a => a.account_id === id) || {};
+  const rank = l => { const i = PROVIDER_ORDER.indexOf(acct(l.account_id).provider); return i < 0 ? 9 : i; };
+  const limits = (w.limits || []).filter(l => (l.windows || []).length).sort((a, b) => rank(a) - rank(b));
+  const o = w.overall || {};
+  const atLeast = o.hours_at_zero_at_least ? 'at least ' : '';
+
+  // The 30-day summary. A figure appears only when the record supports it.
+  const figs = [];
+  if (o.weekly_windows > 0 && o.avg_unused_weekly_pct != null) {
+    figs.push(['Left unused at weekly resets', `${pct(o.avg_unused_weekly_pct)}<small>%</small>`,
+      o.weekly_windows === 1 ? 'From the one weekly window that has closed so far, on limits that cover every model.'
+        : `Average over ${o.weekly_windows} weekly windows, on limits that cover every model.`]);
+  }
+  const zeroNow = (w.limits || []).filter(l => l.at_zero_since);
+  if (o.hours_at_zero > 0 || o.model_hours_at_zero > 0 || zeroNow.length) {
+    const model = o.model_hours_at_zero > 0 ? ` Limits on one model family sat at zero for ${atLeast}${hours(o.model_hours_at_zero)}.` : '';
+    const now = zeroNow.length ? ` ${zeroNow.map(l => esc(l.name)).join(', ')} ${zeroNow.length === 1 ? 'is' : 'are'} at zero now.` : '';
+    figs.push(['Time at zero', o.hours_at_zero > 0 ? `${atLeast ? '<small>at least</small> ' : ''}${hours(o.hours_at_zero)}` : 'None',
+      (o.hours_at_zero > 0 ? 'Time an account could not be used at all.' : 'No account ran out of every model.') + model + now]);
+  }
+  if (o.est_unused_usd != null) {
+    const counted = (w.accounts || []).filter(a => a.est_unused_usd != null);
+    const which = counted.length && counted.length < (w.accounts || []).length ? ` So far only ${counted.map(a => esc(a.label)).join(', ')} ${counted.length === 1 ? 'has' : 'have'} a weekly window to price.` : '';
+    figs.push(['Unused weekly capacity, estimated', usd(Math.round(o.est_unused_usd)),
+      `Each plan's monthly price spread over its weeks, times the share of its weekly limit left at each reset.${which}`]);
+  }
+  const figures = figs.length ? `<div class="figures" style="--n:${figs.length}">${figs.map(([h, big, p]) => `<div class="figure"><h2>${h}</h2><span class="big">${big}</span><p>${p}</p></div>`).join('')}</div>` : '';
+
+  const rows = limits.map(l => {
+    const x = live[l.key], a = acct(l.account_id), win = l.window || x?.b.window;
+    const title = x ? (x.group ? `${x.group}, ${String(winName(x.b.window)).toLowerCase()} limit` : `${winName(x.b.window)} limit`) : l.name;
+    const short = (winMs(win) || 7 * 864e5) <= 864e5;
+    const cols = l.windows.map(c => {
+      const t = Date.parse(c.reset_at), v = c.unused_pct, dry = c.ran_dry === true;
+      const date = shortDay(t), time = short ? clockTime(new Date(t)) : '';
+      const notes = [];
+      if (dry) notes.push(`<small class="dry">${c.hours_at_zero != null ? `At zero for ${c.hours_at_zero_at_least ? 'at least ' : ''}${hours(c.hours_at_zero).replace(' ', '&nbsp;')}` : 'Used up'}</small>`);
+      if (c.started_mid_window) notes.push('<small>From mid-window</small>');
+      const tip = [
+        `Reset ${when(t)}${c.reset_exact ? '' : `, worked out from the readings either side${c.reset_within_min != null ? ` (within ${Math.max(1, Math.round(c.reset_within_min))} min)` : ''}`}.`,
+        v != null ? `${pct(v, 1)}% left at the last reading, ${c.last_reading_min_before_reset < 1 ? 'under a minute' : hours(c.last_reading_min_before_reset / 60)} before.` : 'No reading close enough to the reset to say what was left.',
+        `${plural(c.readings, 'reading')}${c.coverage_pct != null ? `, covering ${pct(c.coverage_pct)}% of the window` : ''}.`,
+        c.started_mid_window ? 'drawdown began recording part-way through this window.' : '',
+      ].filter(Boolean).join(' ');
+      return `<li class="${dry ? 'is-spent' : ''}" title="${esc(tip)}">
+        <span>${cap(date)}${time ? `, ${time}` : ''}${notes.join('')}</span>
+        ${v != null ? `<span class="bar" aria-hidden="true"><i style="width:${Math.min(100, v).toFixed(1)}%"></i></span><b>${pct(v)}%</b>`
+          : '<span>No reading close to the reset</span><b></b>'}</li>`;
+    }).join('');
+    const n = l.windows.length, dryN = l.windows.filter(c => c.ran_dry === true).length;
+    const zeroH = l.windows.reduce((s, c) => s + (c.hours_at_zero || 0), 0), zeroLeast = l.windows.some(c => c.hours_at_zero_at_least);
+    const zeroFor = zeroH > 0 ? `at zero for ${zeroLeast ? 'at least ' : ''}${hours(zeroH)}` : '';
+    const facts = [
+      n === 1 ? 'Only one window has closed so far.' : n < 6 ? `Average of the ${n} windows that have closed.` : 'Average over the last 30 days.',
+      dryN ? (n === 1 ? `It was used up${zeroFor ? `, then sat ${zeroFor}` : ''}.` : `${dryN} of the last ${n} ${dryN === 1 ? 'was' : 'were'} used up${zeroFor ? `, ${zeroFor} in all` : ''}.`)
+        : l.windows.every(c => c.ran_dry === false) ? (n === 1 ? 'It was never used up.' : 'None was used up.') : '',
+      l.at_zero_since ? `At zero now, ${l.at_zero_before_readings ? 'since before drawdown was recording' : `since ${when(Date.parse(l.at_zero_since))}`}.` : '',
+    ].filter(Boolean).join(' ');
+    return `<div class="limit">
+      <a class="who" href="#accounts/${encodeURIComponent(l.account_id)}"><span class="who-name">${a.provider ? logo(a.provider) + ' ' : ''}${esc(a.label || l.account_id)}</span><span class="who-meta">${esc(title)}</span></a>
+      <ol class="resets" aria-label="${esc(l.name)}: what was left at each reset, newest first">${cols}</ol>
+      <div class="limit-fig">${l.avg_unused_pct != null ? `<span class="pct">${pct(l.avg_unused_pct)}<small>% left at reset</small></span>` : ''}<p>${facts}</p></div>
+    </div>`;
+  }).join('');
+
+  const body = rows || figures
+    ? `${figures}${rows}`
+    : '<p class="empty">No limit has reset since drawdown began recording. Each time one does, what was left of it shows here.</p>';
+  return `<section class="block past" id="past">
+    <div class="block-head"><h2>What was left at each reset</h2><p>Each bar is a window that has closed, and how much of the limit was left unused when it reset. The last ${w.days || 30} days.</p></div>
+    ${body}
+  </section>`;
 }
 
 function drawHistory() {
@@ -1694,7 +1877,162 @@ function viewUsage(r) {
       <div class="block-head"><h2>By model, last 30 days</h2><p>${plural(models.length, 'model')}</p></div>
       ${modelTable}
     </section>
-    ${acctBlock}`;
+    ${acctBlock}
+    ${projectsBlock(r)}
+    ${sessionsBlock(r)}
+    ${monthsBlock(r)}`;
+}
+
+// A "show all" control under a long table.
+function showMore(key, total, shown, noun) {
+  if (total <= shown) return '';
+  const open = S.more[key];
+  return `<p class="show-more"><button class="linkish" data-act="more" data-k="${key}" aria-expanded="${open}">${open ? `Show the top ${shown}` : `Show all ${plural(total, noun)}`}</button></p>`;
+}
+
+// Usage by project folder, last 30 days. With one account picked, that account's share of each.
+function projectsBlock(r) {
+  if (!r.ledger && !(r.projects || []).length) return '';
+  const acct = S.usage.account, all = acct === 'all';
+  let list = r.projects || [];
+  if (!all) {
+    list = list.map(p => { const a = (p.by_account || []).find(x => x.id === acct); return a ? { ...p, total_tokens: a.total_tokens, turns: a.turns, api_rate_usd: a.api_rate_usd } : null; })
+      .filter(Boolean).sort((a, b) => b.api_rate_usd - a.api_rate_usd);
+    const sum = list.reduce((s, p) => s + p.api_rate_usd, 0);
+    list.forEach(p => { p.share_pct = sum > 0 ? p.api_rate_usd / sum * 100 : 0; });
+  }
+  const TOP = 12, rows = S.more.projects ? list : list.slice(0, TOP);
+  const body = list.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>Project</th><th class="n">Tokens</th><th class="n">Turns</th><th class="n">At API rates</th><th>Share of value</th>${all ? '<th class="n">Last active</th>' : ''}</tr></thead>
+      <tbody>${rows.map(p => `<tr>
+        <td class="strong" style="min-width:180px"><span${p.path ? ` title="${esc(p.path)}"` : ''}>${esc(p.name || 'No folder recorded')}</span>${all ? `<small>${(p.by_account || []).map(a => esc(a.label)).join(', ')}</small>` : ''}</td>
+        <td class="n strong">${tok(p.total_tokens)}</td>
+        <td class="n">${Number(p.turns || 0).toLocaleString()}</td>
+        <td class="n strong">${usd(p.api_rate_usd, 2)}</td>
+        <td class="share"><span class="bar"><i style="width:${Math.min(100, p.share_pct || 0).toFixed(1)}%"></i></span><span>${pct(p.share_pct, 1)}%</span></td>
+        ${all ? `<td class="n dim">${p.last_active ? esc(cap(shortDay(p.last_active))) : ''}</td>` : ''}</tr>`).join('')}</tbody></table></div>
+      ${showMore('projects', list.length, TOP, 'project')}`
+    : `<p class="empty">No sessions with a project folder in the last 30 days${all ? '' : ' for this account'}.</p>`;
+  return `<section class="block" id="projects">
+      <div class="block-head"><h2>By project, last 30 days</h2><p>The folder each session ran in, most expensive first. Point at a name to see its full path.</p></div>
+      ${body}
+    </section>`;
+}
+
+// When a session ran: "Today, 9:33 am – 11:56 am" or "Dec 3 – Dec 7".
+function sessionSpan(a, b) {
+  const s = new Date(a), e = new Date(b), day = d => cap(shortDay(d));
+  if (isNaN(s)) return isNaN(e) ? '' : day(e);
+  if (isNaN(e) || s.toDateString() === e.toDateString()) return `${day(s)}, ${clockTime(s)}${isNaN(e) || +e === +s ? '' : ` – ${clockTime(e)}`}`;
+  return `${day(s)} – ${shortDay(e)}`;
+}
+
+// The most expensive sessions of the last 7 days.
+function sessionsBlock(r) {
+  if (!r.ledger && !(r.sessions || []).length) return '';
+  const acct = S.usage.account, all = acct === 'all';
+  const list = (r.sessions || []).filter(s => all || s.account_id === acct);
+  const TOP = 10, rows = S.more.sessions ? list : list.slice(0, TOP);
+  const body = list.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>When</th><th>Project</th>${all ? '<th>Account</th>' : ''}<th>Model</th><th class="n">Turns</th><th class="n">Tokens</th><th class="n">At API rates</th></tr></thead>
+      <tbody>${rows.map(s => `<tr>
+        <td class="nw">${esc(sessionSpan(s.first_at, s.last_at))}</td>
+        <td class="strong nw"><span${s.project_path ? ` title="${esc(s.project_path)}"` : ''}>${esc(s.project || 'No folder recorded')}</span></td>
+        ${all ? `<td class="nw">${PROVIDERS[s.provider] ? logo(s.provider) : ''}${esc(s.account_label || s.account_id)}</td>` : ''}
+        <td class="dim nw">${esc(s.model || '')}</td>
+        <td class="n">${Number(s.turns || 0).toLocaleString()}</td>
+        <td class="n">${tok(s.total_tokens)}</td>
+        <td class="n strong">${usd(s.api_rate_usd, 2)}</td></tr>`).join('')}</tbody></table></div>
+      ${showMore('sessions', list.length, TOP, 'session')}`
+    : `<p class="empty">No sessions in the last 7 days${all ? '' : ' for this account'}.</p>`;
+  return `<section class="block" id="sessions">
+      <div class="block-head"><h2>Most expensive sessions, last 7 days</h2><p>Each row is one session from start to last turn, priced at API rates.</p></div>
+      ${body}
+    </section>`;
+}
+
+// Every month the ledger holds, from its first, with empty months filled in up to this one.
+function ledgerMonths(r) {
+  const l = r.ledger, have = Object.fromEntries((l?.by_month || []).map(m => [m.month, m]));
+  const keys = Object.keys(have).sort(); if (!keys.length) return [];
+  const now = new Date(r.generated_at || Date.now()), cur = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const last = keys[keys.length - 1] > cur ? keys[keys.length - 1] : cur;
+  let [y, m] = keys[0].split('-').map(Number);
+  const out = [];
+  for (let k = keys[0]; k <= last && out.length < 240; k = `${y}-${String(m).padStart(2, '0')}`) {
+    out.push(have[k] || { month: k, total_tokens: 0, turns: 0, api_rate_usd: 0, by_provider: [] });
+    if (++m > 12) { m = 1; y++; }
+  }
+  return out;
+}
+function monthLabel(key, long) {
+  const [y, m] = key.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString([], long ? { month: 'long', year: 'numeric' } : { month: 'short' });
+}
+
+// History beyond the 30 days above, from the usage ledger.
+function monthsBlock(r) {
+  const l = r.ledger; if (!l) return '';
+  const months = ledgerMonths(r);
+  const first = l.first_turn_at ? new Date(l.first_turn_at).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+  const head = `<div class="block-head"><h2>By month</h2><p>${S.usage.account === 'all' ? 'Every account' : 'Every account, since the ledger keeps months by provider only'}, at API rates${months.length ? `, from ${esc(monthLabel(months[0].month, true))}` : ''}.</p></div>`;
+  if (months.length < 2) {
+    return `<section class="block" id="months">${head}<p class="empty">${first ? `The ledger begins on ${esc(first)}` : 'The ledger is empty so far'}, so there is no history beyond this month yet. Each month adds a column here.</p></section>`;
+  }
+  const provs = PROVIDER_ORDER.filter(p => months.some(m => (m.by_provider || []).some(b => b.id === p && b.api_rate_usd > 0)));
+  const table = `<table class="sr"><caption>Usage by month at API rates</caption>
+    <thead><tr><th>Month</th><th>Tokens</th><th>Turns</th><th>At API rates</th></tr></thead>
+    <tbody>${months.map(m => `<tr><td>${esc(monthLabel(m.month, true))}</td><td>${tok(m.total_tokens)}</td><td>${Number(m.turns || 0).toLocaleString()}</td><td>${usd(m.api_rate_usd, 2)}</td></tr>`).join('')}</tbody></table>`;
+  return `<section class="block" id="months">${head}
+      <div class="chart" id="month-chart" tabindex="0" aria-label="Usage by month. Use the arrow keys to step through months."></div>
+      ${table}
+      <div class="legend-row">${provs.map(p => `<span><i class="${p}"></i>${PROVIDERS[p].name}</span>`).join('')}</div>
+      <p class="note">Since ${esc(first)}: <strong>${tok(l.total_tokens)} tokens</strong> over ${plural(l.turns || 0, 'turn')}, <strong>${usd(l.api_rate_usd)}</strong> at API rates.</p>
+    </section>`;
+}
+
+let monthState = null;
+function drawMonths() {
+  const box = $('#month-chart'); if (!box) return;
+  const months = ledgerMonths(S.report);
+  const W = box.clientWidth, H = 210, T = 26, B = 40, plotH = H - T - B, n = months.length, step = W / n;
+  const bw = Math.max(4, Math.min(44, Math.round(step * 0.56)));
+  const max = Math.max(0, ...months.map(m => m.api_rate_usd));
+  if (!(max > 0) || !W) { box.innerHTML = ''; monthState = null; return; }
+  const cur = months.length - 1, firstYear = months[0].month.slice(0, 4);
+  let g = `<line class="axis" x1="0" x2="${W}" y1="${T + plotH + 0.5}" y2="${T + plotH + 0.5}"/>`;
+  months.forEach((m, i) => {
+    const x = Math.round(i * step + (step - bw) / 2), cx = x + bw / 2;
+    let y = T + plotH, segs = '';
+    for (const p of PROVIDER_ORDER) {
+      const v = (m.by_provider || []).find(b => b.id === p)?.api_rate_usd || 0; if (v <= 0) continue;
+      const h = Math.max(1, v / max * plotH); y -= h;
+      segs += `<rect class="s-${p}" x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${Math.max(0.5, h - 1).toFixed(1)}"/>`;
+    }
+    const sum = m.api_rate_usd, label = sum < 0.5 ? 'under $1' : sum < 100 ? '$' + Math.round(sum) : usdShort(sum);
+    const value = sum > 0 && step >= 46 ? `<text x="${cx}" y="${(y - 7).toFixed(1)}" text-anchor="middle">${label}</text>` : '';
+    const yr = m.month.slice(0, 4), showYear = i === 0 || m.month.endsWith('-01');
+    const sub = showYear ? (i === 0 ? firstYear : yr) : i === cur && step >= 46 ? 'so far' : '';
+    g += `<g class="day" data-i="${i}"><rect class="hit" x="${(i * step).toFixed(1)}" y="0" width="${step.toFixed(1)}" height="${T + plotH}"/>${segs}</g>${value}` +
+      `<text x="${cx}" y="${H - 22}" text-anchor="middle">${esc(monthLabel(m.month))}</text>` + (sub ? `<text x="${cx}" y="${H - 6}" text-anchor="middle">${sub}</text>` : '');
+  });
+  box.innerHTML = `<svg width="${W}" height="${H}" aria-hidden="true">${g}</svg>`;
+  monthState = { months };
+}
+function monthTip(i) {
+  const m = monthState?.months[i]; if (!m) return '';
+  const rows = PROVIDER_ORDER.map(p => [p, (m.by_provider || []).find(b => b.id === p)]).filter(([, b]) => b && b.api_rate_usd > 0)
+    .map(([p, b]) => `<dt><i style="background:${p === 'codex' ? 'var(--ground)' : `var(--${p})`}"></i>${PROVIDERS[p].name}</dt><dd>${usd(b.api_rate_usd, 2)}</dd>`).join('');
+  return `<h3>${esc(monthLabel(m.month, true))}</h3><dl><dt class="total">At API rates</dt><dd class="total">${usd(m.api_rate_usd, 2)}</dd>${rows}<dt>Tokens</dt><dd>${tok(m.total_tokens)}</dd><dt>Turns</dt><dd>${Number(m.turns || 0).toLocaleString()}</dd></dl>`;
+}
+function hotMonth(i, evt) {
+  const box = $('#month-chart'); if (!box || !monthState) return;
+  $$('g.day.hot', box).forEach(g => g.classList.remove('hot'));
+  if (i == null) { hideTip(); box.dataset.i = ''; return; }
+  const g = $(`g.day[data-i="${i}"]`, box); if (!g) return;
+  g.classList.add('hot'); box.dataset.i = i;
+  if (evt) showTip(monthTip(i), evt.clientX, evt.clientY);
+  else { const b = g.getBoundingClientRect(); showTip(monthTip(i), b.right, b.top + 40); }
 }
 
 let dailyState = null;
@@ -1770,6 +2108,32 @@ document.addEventListener('mousemove', e => {
 });
 
 /* --------------------------------------------------------------- accounts */
+// Whether alerts are on, from the settings file's optional "alerts" section. Read-only here.
+const ALERT_KINDS = [['running_out', 'running out'], ['low', 'low'], ['spent', 'used up'], ['refilled', 'refilled'], ['expiring_unused', 'expiring unused'], ['extra_usage', 'extra usage'], ['renewal', 'renewals']];
+function alertSettings(r) {
+  const a = S.config ? { enabled: true, desktop: true, ...(S.config.alerts || {}) } : null;
+  const file = r.config_path ? r.config_path.replace(/^\/(Users|home)\/[^/]+/, '~') : '';
+  let state = '', what = '';
+  if (a) {
+    const off = ALERT_KINDS.filter(([k]) => a[k] === false).map(([, n]) => n);
+    const recent = (r.alerts || []).length;
+    const tone = !a.enabled ? ['Off', 'idle'] : a.desktop ? ['On', 'ok'] : ['Logged only', 'idle'];
+    state = `<span class="state is-${tone[1]}">${tone[0]}</span>`;
+    what = !a.enabled ? 'drawdown raises no alerts.'
+      : (a.desktop
+        ? 'drawdown sends a desktop notification when a limit runs low, is on course to run out, is used up or refills, when weekly capacity is about to expire unused, when an account may be billing extra usage, and before a renewal.'
+        : 'Desktop notifications are off, so alerts are only logged.') +
+        (off.length ? ` Turned off: ${esc(off.join(', '))}.` : '') +
+        (a.desktop && a.quiet_hours?.start && a.quiet_hours?.end ? ` Between ${esc(a.quiet_hours.start)} and ${esc(a.quiet_hours.end)} they are logged but not shown.` : '') +
+        ` ${recent ? `${plural(recent, 'alert')} in the last 7 days` : 'None in the last 7 days'}: ${copyCode('drawdown alerts')} lists them.`;
+  }
+  return `<section class="block" id="alerts" style="padding-bottom:28px">
+      <div class="block-head"><h2>Alerts</h2>${state ? `<p>${state}</p>` : ''}</div>
+      ${what ? `<p class="note" style="margin-top:0">${what}</p>` : ''}
+      <p class="note"${what ? '' : ' style="margin-top:0"'}>To change them, add an <code>alerts</code> section to ${file ? `<code style="white-space:normal;overflow-wrap:anywhere">${esc(file)}</code>` : 'the settings file'}. Every field is optional, and ${a && !a.enabled ? '<code>"enabled": true</code> turns them back on' : '<code>"enabled": false</code> turns them off'}. ${copyCode('drawdown alerts test')} sends a sample, to check they reach you.</p>
+    </section>`;
+}
+
 function viewAccounts(r) {
   const sp = shared(r), poolSnap = r.accounts.find(s => isPool(s, r));
   const groups = byProvider(real(r)).map(([prov, snaps]) => {
@@ -1838,6 +2202,7 @@ function viewAccounts(r) {
     </div>
     ${groups}
     ${sharedBlock}
+    ${alertSettings(r)}
     <details class="block">
       <summary>Set up from the terminal</summary>
       <ol class="steps">
@@ -1864,7 +2229,7 @@ function render() {
   main.className = S.first && !r.loading ? 'first' : '';
   main.innerHTML = html;
   if (S.view === 'limits') drawHistory();
-  if (S.view === 'usage') drawDaily();
+  if (S.view === 'usage') { drawDaily(); drawMonths(); }
   const stamp = $('#stamp');
   stamp.classList.toggle('is-bad', S.offline);
   stamp.textContent = S.offline ? 'Not connected' : r.loading ? 'Reading accounts…' : `Updated ${clockTime(new Date(r.generated_at))}`;
@@ -1997,8 +2362,9 @@ async function getJson(url, opts) {
 let reloadTimer = null, loaderUp = false;
 async function loadData() {
   try {
-    const [report, history] = await Promise.all([getJson('/api/report'), getJson('/api/history').catch(() => [])]);
+    const [report, history, config] = await Promise.all([getJson('/api/report'), getJson('/api/history').catch(() => []), getJson('/api/config').catch(() => null)]);
     S.report = report; S.history = history || []; S.offline = false;
+    if (config) S.config = config;
   } catch (e) {
     S.offline = true;
   }
@@ -2169,6 +2535,7 @@ document.addEventListener('click', e => {
     case 'split': S.usage.split = d.v; render(); break;
     case 'sort': S.sort = { key: d.key, dir: S.sort.key === d.key ? -S.sort.dir : (d.key === 'model' ? 1 : -1) }; render(); break;
     case 'usage-account': S.usage.account = d.id; render(); scrollTo(0, 0); break;
+    case 'more': S.more[d.k] = !S.more[d.k]; render(); $(`[data-act="more"][data-k="${d.k}"]`)?.focus(); break;
   }
 });
 document.addEventListener('change', e => {
@@ -2187,6 +2554,9 @@ document.addEventListener('mousemove', e => {
   const g = e.target.closest?.('#daily-chart g.day');
   if (g) hotDay(Number(g.dataset.i), e);
   else if (dailyState && $('#daily-chart')?.dataset.i && !e.target.closest?.('#daily-chart')) hotDay(null);
+  const mg = e.target.closest?.('#month-chart g.day');
+  if (mg) hotMonth(Number(mg.dataset.i), e);
+  else if (monthState && $('#month-chart')?.dataset.i && !e.target.closest?.('#month-chart')) hotMonth(null);
 });
 document.addEventListener('keydown', e => {
   if (e.target.closest('input, select, textarea, dialog') || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -2196,14 +2566,20 @@ document.addEventListener('keydown', e => {
     hotDay(Math.max(0, Math.min(n - 1, cur + (e.key === 'ArrowRight' ? 1 : -1))));
     e.preventDefault(); return;
   }
-  if (e.key === 'Escape') hotDay(null);
+  const mchart = e.target.closest?.('#month-chart');
+  if (mchart && monthState && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    const n = monthState.months.length, cur = mchart.dataset.i === '' || mchart.dataset.i == null ? (e.key === 'ArrowLeft' ? n : -1) : Number(mchart.dataset.i);
+    hotMonth(Math.max(0, Math.min(n - 1, cur + (e.key === 'ArrowRight' ? 1 : -1))));
+    e.preventDefault(); return;
+  }
+  if (e.key === 'Escape') { hotDay(null); hotMonth(null); }
   if (e.key >= '1' && e.key <= '5') location.hash = VIEWS[Number(e.key) - 1];
   if (e.key === 'r' || e.key === 'R') refreshNow();
 });
-document.addEventListener('focusout', e => { if (e.target.id === 'daily-chart') hotDay(null); });
+document.addEventListener('focusout', e => { if (e.target.id === 'daily-chart') hotDay(null); if (e.target.id === 'month-chart') hotMonth(null); });
 addEventListener('hashchange', route);
 let resizeTimer = null;
-addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S.view === 'limits') drawHistory(); if (S.view === 'usage') drawDaily(); }, 120); });
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S.view === 'limits') drawHistory(); if (S.view === 'usage') { drawDaily(); drawMonths(); } }, 120); });
 
 // Keep countdowns honest between data refreshes.
 setInterval(() => {

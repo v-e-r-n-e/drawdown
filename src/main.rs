@@ -6,6 +6,11 @@ mod pricing;
 mod providers;
 mod server;
 mod tui;
+mod alerts;
+mod notify;
+mod route;
+mod signals;
+mod windows;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -140,6 +145,26 @@ enum Commands {
     Ingest {
         #[command(subcommand)]
         source: IngestSource,
+    },
+    /// How much of each limit expired unused at its reset, and how long limits sat at zero
+    Waste {
+        /// How many days back to cover
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
+    /// Suggest which account to use next (drawdown never switches accounts for you)
+    Next {
+        /// Only rank this provider's accounts: claude, codex or agy
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Recent alerts; `drawdown alerts test` sends a sample notification
+    Alerts {
+        #[command(subcommand)]
+        action: Option<signals::AlertsAction>,
+        /// How many to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
 }
 
@@ -288,6 +313,13 @@ async fn main() -> Result<()> {
                 run_ingest_claude_statusline(&account, chain.as_deref())
             }
         },
+        Some(Commands::Waste { days }) => signals::run_waste(cli.config.as_deref(), days, cli.json),
+        Some(Commands::Next { provider }) => {
+            signals::run_next(cli.config.as_deref(), provider.as_deref(), cli.json).await
+        }
+        Some(Commands::Alerts { action, limit }) => {
+            signals::run_alerts(cli.config.as_deref(), action, limit, cli.json)
+        }
     }
 }
 

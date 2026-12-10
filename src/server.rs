@@ -86,6 +86,9 @@ pub async fn run_server(
         totals: crate::providers::compute_totals_on_date(&mut [], chrono::Utc::now().date_naive()),
         accounts: Vec::new(),
         claude_shared_profile: None,
+        waste: None,
+        routing: None,
+        alerts: Vec::new(),
     };
 
     let state = Arc::new(ServerState {

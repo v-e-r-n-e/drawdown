@@ -16,6 +16,9 @@ pub struct DrawdownConfig {
     pub currency: String,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+    /// Desktop alerts: optional, and left out of the file while it holds the defaults.
+    #[serde(default, skip_serializing_if = "crate::alerts::AlertSettings::is_default")]
+    pub alerts: crate::alerts::AlertSettings,
 }
 
 fn default_version() -> u32 {
@@ -37,6 +40,7 @@ impl Default for DrawdownConfig {
             poll_interval_seconds: 120,
             currency: "USD".to_string(),
             accounts: default_accounts(),
+            alerts: Default::default(),
         }
     }
 }
@@ -221,12 +225,22 @@ pub fn append_history(report: &DrawdownReport) -> Result<()> {
     }
 
     let mut bucket_remaining = BTreeMap::new();
+    let mut bucket_resets = BTreeMap::new();
+    let now = chrono::DateTime::parse_from_rfc3339(&report.generated_at).ok();
     for acc in &report.accounts {
         for b in &acc.buckets {
-            bucket_remaining.insert(
-                format!("{}:{}", acc.account.id, b.id),
-                (b.remaining_percent * 100.0).round() / 100.0,
-            );
+            let key = format!("{}:{}", acc.account.id, b.id);
+            // A reset time already past belongs to a window that has ended: leave it out.
+            if let Some(r) = b.resets_at.as_deref() {
+                let ahead = match (chrono::DateTime::parse_from_rfc3339(r), now) {
+                    (Ok(r), Some(n)) => r > n,
+                    _ => false,
+                };
+                if ahead {
+                    bucket_resets.insert(key.clone(), r.to_string());
+                }
+            }
+            bucket_remaining.insert(key, (b.remaining_percent * 100.0).round() / 100.0);
         }
     }
 
@@ -237,6 +251,7 @@ pub fn append_history(report: &DrawdownReport) -> Result<()> {
         tokens_today: report.totals.tokens_today,
         estimated_api_value_30d_usd: report.totals.estimated_api_value_30d_usd,
         bucket_remaining,
+        bucket_resets,
     };
 
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;

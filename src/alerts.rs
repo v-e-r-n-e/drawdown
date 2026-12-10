@@ -507,7 +507,7 @@ pub fn evaluate(
                 AlertKind::ExpiringUnused,
                 account,
                 Some(x),
-                format!("{name} resets with {}% unused", pct(left)),
+                format!("{name} has {}% left and resets soon", pct(left)),
                 format!("{} Use it before then: drawdown run {account}", resets_sentence(x, now)),
             );
             ls.fired.insert("expiring_unused".into());
@@ -958,7 +958,7 @@ mod tests {
         let got = evaluate(&r, &s, &mut st, None, NOW + 7 * H);
         // The all-models limit only: the model-specific one inside it is not announced again.
         assert_eq!(kinds(&got), vec![AlertKind::ExpiringUnused]);
-        assert_eq!(got[0].title, "A weekly resets with 70% unused");
+        assert_eq!(got[0].title, "A weekly has 70% left and resets soon");
         assert!(got[0].body.ends_with("Use it before then: drawdown run a"));
         assert!(evaluate(&r, &s, &mut st, None, NOW + 10 * H).is_empty());
     }

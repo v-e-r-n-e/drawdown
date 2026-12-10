@@ -1942,11 +1942,17 @@ pub fn project_group(path: &str, home: &Path) -> String {
 }
 
 /// Short names for project folders: the last path component, with parent folders added until
-/// no two are the same.
-pub fn display_names(paths: &[String]) -> HashMap<String, String> {
+/// no two are the same. Inside the home folder the name never reaches up to the home folder
+/// itself, so it cannot carry the user's login name.
+pub fn display_names(paths: &[String], home: &Path) -> HashMap<String, String> {
+    let home = home.to_string_lossy();
+    let home = home.trim_end_matches('/');
     let parts: Vec<Vec<&str>> = paths
         .iter()
-        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
+        .map(|p| {
+            let inside = p.strip_prefix(home).filter(|rest| !home.is_empty() && rest.starts_with('/'));
+            inside.unwrap_or(p).split('/').filter(|s| !s.is_empty()).collect()
+        })
         .collect();
     let mut depth: Vec<usize> = vec![1; paths.len()];
     let name = |i: usize, d: usize| -> String {
@@ -2129,7 +2135,7 @@ impl Ledger {
             .into_iter()
             .collect();
         all_groups.sort();
-        let short = display_names(&all_groups);
+        let short = display_names(&all_groups, &home_dir());
         let name_of = |g: &str| short.get(g).cloned().unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         let models = self.model_names()?;
         let model_of = |m: i64| models.get(&m).cloned().unwrap_or_default();
@@ -2318,6 +2324,19 @@ impl Ledger {
                 }
             }
             tx.commit()?;
+        }
+        // The same folder reached through a symlink (`~/Dropbox` and where it really lives,
+        // `/tmp` and `/private/tmp`) is one project. Resolved on each read, not stored, so a
+        // link added later still merges; a folder that is gone keeps the path it was logged with.
+        let mut real: HashMap<String, String> = HashMap::new();
+        for g in out.values_mut() {
+            if g.is_empty() {
+                continue;
+            }
+            let r = real.entry(g.clone()).or_insert_with(|| {
+                fs::canonicalize(&*g).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| g.clone())
+            });
+            *g = r.clone();
         }
         Ok(out)
     }
@@ -3266,14 +3285,24 @@ mod tests {
         );
         assert_eq!(project_group("/gone/folder/", &home), "/gone/folder");
 
-        let names = display_names(&[
-            "/home/u/a/app".to_string(),
-            "/home/u/b/app".to_string(),
-            "/home/u/tools".to_string(),
-        ]);
+        let names = display_names(
+            &[
+                "/home/u/a/app".to_string(),
+                "/home/u/b/app".to_string(),
+                "/home/u/tools".to_string(),
+                "/home/u/site".to_string(),
+                "/home/u/old/site".to_string(),
+                "/srv/site".to_string(),
+            ],
+            Path::new("/home/u"),
+        );
         assert_eq!(names["/home/u/a/app"], "a/app");
         assert_eq!(names["/home/u/b/app"], "b/app");
         assert_eq!(names["/home/u/tools"], "tools");
+        // Told apart without reaching the home folder's own name.
+        assert_eq!(names["/home/u/site"], "site");
+        assert_eq!(names["/home/u/old/site"], "old/site");
+        assert_eq!(names["/srv/site"], "srv/site");
 
         // two sessions in one repository (one in a worktree), one elsewhere
         let root = dir.join("projects");

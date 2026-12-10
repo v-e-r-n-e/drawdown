@@ -62,6 +62,10 @@ fn command_here(title: &str, body: &str) -> Option<NotifyCommand> {
 /// Show a notification without waiting for it. Never blocks a reading: the notifier runs on its
 /// own, and a thread collects it when it exits. Err names why nothing was shown.
 pub fn send(title: &str, body: &str) -> Result<(), String> {
+    // For trying drawdown against a copy of the data without notifications reaching the desktop.
+    if std::env::var_os("DRAWDOWN_NO_NOTIFY").is_some() {
+        return Err("desktop_off".into());
+    }
     let cmd = command_here(title, body).ok_or_else(|| "no_notifier".to_string())?;
     let mut child = Command::new(&cmd.program)
         .args(&cmd.args)

@@ -59,8 +59,12 @@ fn command_here(title: &str, body: &str) -> Option<NotifyCommand> {
     command_for(os, notify_send.as_deref(), title, body)
 }
 
-/// Show a notification without waiting for it. Never blocks a reading: the notifier runs on its
-/// own, and a thread collects it when it exits. Err names why nothing was shown.
+/// How long `send` waits to learn whether the notifier worked.
+const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Show a notification. Waits up to two seconds for the notifier to finish, so a notifier that
+/// fails is recorded as such instead of as shown; one still running after that is left to finish
+/// on its own and counted as shown. Err names why nothing was shown.
 pub fn send(title: &str, body: &str) -> Result<(), String> {
     // For trying drawdown against a copy of the data without notifications reaching the desktop.
     if std::env::var_os("DRAWDOWN_NO_NOTIFY").is_some() {
@@ -74,6 +78,15 @@ pub fn send(title: &str, body: &str) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("{}: {e}", cmd.program))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("{} failed ({status})", cmd.program)),
+            Ok(None) if started.elapsed() < SEND_WAIT => std::thread::sleep(std::time::Duration::from_millis(25)),
+            _ => break,
+        }
+    }
     std::thread::spawn(move || {
         let _ = child.wait();
     });

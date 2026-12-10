@@ -85,10 +85,12 @@ Checked against OpenRouter's API documentation on 10 December 2026:
 
 What drawdown does:
 
-- **An ordinary key**: one request, `/api/v1/key`. `spend_usd` is `usage_monthly`, with
-  `spend_period` `month` from the 1st of this UTC month. There is no `balance_usd`: an ordinary key
-  can read only its own spending limit, which is not the credit left on the account, and drawdown
-  does not report one as the other.
+- **An ordinary key**: `/api/v1/key`, then `/api/v1/credits`. `spend_usd` is `usage_monthly`, with
+  `spend_period` `month` from the 1st of this UTC month. The reference says `/credits` needs a
+  management key, but on 10 December 2026 it answered an ordinary key with the account's totals,
+  so drawdown asks: when it answers, `balance_usd` is `total_credits` minus `total_usage`; when it
+  refuses, there is no `balance_usd` and no error. The key's own spending limit
+  (`limit_remaining`) is never reported as a balance.
 - **A management key** (`is_management_key` or `is_provisioning_key` true): `/api/v1/key`, then
   `/api/v1/credits`. `balance_usd` is `total_credits` minus `total_usage`, and `spend_usd` is
   `total_usage` with `spend_period` `lifetime` and no `spend_since`. A management key cannot run
@@ -282,6 +284,7 @@ without its query, or curl's own words filled in:
 - `The value of OPENROUTER_API_KEY cannot be sent in an HTTP header (it has a line break or another control character), so OpenRouter was not asked.`
 - `Fireworks needs your account id in fireworks_account_id to read its billing summary, so it was not asked.`
 - `fireworks_account_id must be a Fireworks account id (letters, digits, hyphens and underscores), so Fireworks was not asked.`
+- `Fireworks says the account is suspended (a spending limit reached or an invoice unpaid, it says), so it gave nothing at /v1/accounts/my-account/billing/summary.` (HTTP 412 with the word "suspended" in the answer.)
 - `drawdown asks OpenRouter with the system curl, and none was found on PATH.`
 - `drawdown could not start curl to ask OpenRouter.`
 - `OpenRouter did not answer within 10 seconds.`
@@ -320,9 +323,15 @@ anything else is ignored and requests go to the provider. The tests in `src/conn
 and check that a planted key reaches the stand-in in the `Authorization` header and appears in no
 curl argument, no file drawdown writes, no error and no part of the report.
 
-## Not verified
+## What has been tried for real
 
-Every request above was made only to stand-ins; none of them has been tried against the real
-OpenRouter, Fireworks or Venice. What a live answer adds to these documented fields, what Venice's
-usage history answers to an Inference key, and the time zone of Fireworks' billing days are
-untested.
+On 10 December 2026, with one ordinary key for each provider:
+
+- **OpenRouter**: `/api/v1/key` answered as documented. `/api/v1/credits` answered the ordinary
+  key too (the reference says it needs a management key). `/api/v1/activity`, which is not used,
+  answered HTTP 403: "Only management keys can fetch activity".
+- **Fireworks**: the billing summary answered HTTP 412 for a suspended account. A successful
+  answer has not been seen, and the time zone of its billing days is still unknown.
+- **Venice**: `rate_limits` answered an Inference key with its balances. The usage history
+  answered HTTP 401, "Admin API key required", so spend needs an Admin key; a successful history
+  answer, and the sign of `amount` in it, have not been seen.

@@ -570,6 +570,10 @@ fn ask(a: &AccountConfig, s: Service, cx: &Context, walk: &mut VeniceWalk) -> (P
             200 => serde_json::from_str::<Value>(&ans.body)
                 .map_err(|_| format!("{owner} answer from {shown} was not JSON.")),
             401 | 403 => Err(format!("{name} refused the key in {var} (HTTP {}) at {shown}.", ans.status)),
+            // Said in drawdown's own words: the provider's text is never repeated (see the key rules).
+            412 if ans.body.contains("suspended") => Err(format!(
+                "{name} says the account is suspended (a spending limit reached or an invoice unpaid, it says), so it gave nothing at {shown}."
+            )),
             0 => Err(format!("{name} gave no HTTP status at {shown}.")),
             code => Err(format!("{name} answered HTTP {code} at {shown}.")),
         }
@@ -610,6 +614,9 @@ fn cents(v: f64) -> f64 {
 /// OpenRouter: `GET /api/v1/key` for an ordinary key: its credit usage this UTC month. A
 /// management key cannot run models, so its own usage says nothing; for one, `GET
 /// /api/v1/credits` gives the account's credits and usage over its lifetime, and the balance.
+/// The reference says `/credits` needs a management key, but on 10 December 2026 it answered an
+/// ordinary key too, so an ordinary key asks as well and takes the balance when it is given; a
+/// refusal there is not an error.
 fn openrouter(get: &dyn Fn(&str) -> Result<Value, String>, now_ms: i64) -> Result<Figures, String> {
     let key = get("/api/v1/key")?;
     let d = &key["data"];
@@ -630,8 +637,11 @@ fn openrouter(get: &dyn Fn(&str) -> Result<Value, String>, now_ms: i64) -> Resul
     let Some(month) = d["usage_monthly"].as_f64() else {
         return Err("OpenRouter's answer from /api/v1/key has no data.usage_monthly.".into());
     };
+    let balance_usd = get("/api/v1/credits").ok().and_then(|c| {
+        Some(c["data"]["total_credits"].as_f64()? - c["data"]["total_usage"].as_f64()?)
+    });
     Ok(Figures {
-        balance_usd: None,
+        balance_usd,
         spend_usd: Some(month),
         spend_period: Some("month"),
         spend_since_ms: Some(month_start_ms(now_ms)),
@@ -1368,6 +1378,24 @@ mod tests {
         assert_eq!(f.spend_since_ms, Some(ms("2026-12-01T00:00:00Z")));
         // `limit_remaining` is the key's own spending limit, not credit with OpenRouter.
         assert_eq!(f.balance_usd, None);
+    }
+
+    #[test]
+    fn openrouter_an_ordinary_key_takes_the_balance_when_credits_answers_it() {
+        let now = ms("2026-12-10T18:00:00Z");
+        let get = answers(vec![
+            ("/api/v1/key", Ok(openrouter_key(false))),
+            ("/api/v1/credits", Ok(serde_json::json!({"data": {"total_credits": 10, "total_usage": 2.5}}))),
+        ]);
+        let f = openrouter(&get, now).unwrap();
+        assert_eq!((f.balance_usd, f.spend_usd, f.spend_period), (Some(7.5), Some(25.5), Some("month")));
+        // A refusal at /credits leaves the month's spend standing, with no balance and no error.
+        let refused = answers(vec![
+            ("/api/v1/key", Ok(openrouter_key(false))),
+            ("/api/v1/credits", Err("OpenRouter refused the key in K (HTTP 403) at /api/v1/credits.".into())),
+        ]);
+        let f = openrouter(&refused, now).unwrap();
+        assert_eq!((f.balance_usd, f.spend_usd), (None, Some(25.5)));
     }
 
     #[test]

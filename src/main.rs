@@ -1,4 +1,5 @@
 mod config;
+mod connectors;
 mod display;
 mod insight;
 mod line;
@@ -443,6 +444,7 @@ fn run_init(
                     "Isolated Claude profile (~/.claude-{i}). Authenticate with `drawdown auth login claude-{i}`."
                 )),
                 rules: Default::default(),
+                connector: Default::default(),
             });
         }
     }
@@ -471,6 +473,7 @@ fn run_init(
                     "Isolated Codex profile (~/.codex-{i}). Authenticate with `drawdown auth login codex-{i}`."
                 )),
                 rules: Default::default(),
+                connector: Default::default(),
             });
         }
     }
@@ -635,12 +638,14 @@ fn run_accounts(
                 enabled: true,
                 notes: None,
                 rules: Default::default(),
+                connector: Default::default(),
             };
 
             if let Some(pos) = cfg.accounts.iter().position(|a| a.id == slug) {
-                // The match rules and prices are set in the config file: keep them.
+                // The match rules, prices and connector settings are set in the config file: keep them.
                 let rules = cfg.accounts[pos].rules.clone();
-                cfg.accounts[pos] = AccountConfig { rules, ..acc };
+                let connector = cfg.accounts[pos].connector.clone();
+                cfg.accounts[pos] = AccountConfig { rules, connector, ..acc };
                 save_config(&cfg, &path)?;
                 println!("Updated account `{slug}` in {}", path.display());
             } else {
@@ -752,6 +757,7 @@ fn run_connect(
         enabled: true,
         notes: None,
         rules: Default::default(),
+        connector: Default::default(),
     });
     save_config(&cfg, &path)?;
     println!("Added `{display_label}` (id: {id}) -> launching browser OAuth...");

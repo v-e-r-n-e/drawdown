@@ -349,12 +349,65 @@ fn render_account(out: &mut String, snap: &AccountSnapshot, use_color: bool) {
         ));
     }
 
+    if let Some(r) = &snap.reported {
+        out.push_str(&format!("  {}Reported:{} {}\n", c(DIM), c(RESET), reported_line(r)));
+    }
+
     if let Some(ref hint) = snap.hint {
         out.push_str(&format!("  {}→ {}{}\n", c(YELLOW), hint, c(RESET)));
     }
     for w in &snap.warnings {
         out.push_str(&format!("  {}! {}{}\n", c(DIM), w, c(RESET)));
     }
+}
+
+/// What a provider or a model server reported, beside the logs: "OpenRouter: $41.27 left · $58.73
+/// spent this month, logs $55.10, $3.63 unattributed".
+fn reported_line(r: &crate::model::Reported) -> String {
+    let who = match r.source.as_str() {
+        "openrouter" => "OpenRouter",
+        "fireworks" => "Fireworks",
+        "venice" => "Venice",
+        "metrics" => "Server metrics",
+        other => other,
+    };
+    if let Some(e) = &r.error {
+        return format!("{who}: {e}");
+    }
+    let mut parts = Vec::new();
+    if let Some(b) = r.balance_usd {
+        parts.push(format!("${b:.2} left"));
+    }
+    if let Some(s) = r.spend_usd {
+        let period = match (r.spend_period.as_deref(), r.spend_since.as_deref()) {
+            (Some("month"), _) => " this month".to_string(),
+            (Some("lifetime"), _) => " in all".to_string(),
+            (_, Some(since)) => format!(" since {since}"),
+            _ => String::new(),
+        };
+        let mut p = format!("${s:.2} spent{period}");
+        if let (Some(l), Some(u)) = (r.logs_usd, r.unattributed_usd) {
+            p.push_str(&format!(", logs ${l:.2}, ${u:.2} unattributed"));
+        }
+        parts.push(p);
+    }
+    if let Some(t) = r.served_tokens {
+        let since = r
+            .served_since
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| format!(" since {}", d.with_timezone(&chrono::Local).format("%-d %b %H:%M")))
+            .unwrap_or_default();
+        let mut p = format!("{} tokens served{since}", format_tokens(t));
+        if let (Some(l), Some(u)) = (r.logs_tokens, r.unattributed_tokens) {
+            p.push_str(&format!(", logs {}, {} unattributed", format_tokens(l), format_tokens(u)));
+        }
+        parts.push(p);
+    }
+    if parts.is_empty() {
+        parts.push("nothing to report".into());
+    }
+    format!("{who}: {}", parts.join(" · "))
 }
 
 fn render_bucket(out: &mut String, b: &QuotaBucket, use_color: bool) {

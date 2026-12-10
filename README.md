@@ -137,7 +137,13 @@ If you pass `--host` to listen on another address, the first rule is dropped and
 
 ## What leaves your machine
 
-drawdown reads your usage through each provider's own CLI, which talks to its provider as it always does, and from the logs those CLIs keep on disk. Apart from that, drawdown's own code opens no connection beyond this machine, with one exception that you start yourself: `drawdown share`, which sends your personal records to a public record board you name. It prints exactly what it will send, asks before sending, and sends with your system `curl`. The payload holds a handle, the drawdown version and, per record, a number, two dates, the providers behind it and a count of turns; never a project, path, email, account, session, model or machine name. There is no telemetry, no update check and no built-in board. Details: [docs/sharing.md](docs/sharing.md).
+drawdown reads your usage through each provider's own CLI, which talks to its provider as it always does, and from the logs those CLIs keep on disk. Apart from that, drawdown's own code opens a connection beyond this machine for three things only, each of which you set up yourself, and each sent with your system `curl` (its only arguments are `-q -K -`; the address and any key go to it on its standard input, so they never appear in a process list):
+
+1. **A metrics URL** (`metrics_url` on an `api` or `local` account), read at every reading: one GET to the address you gave, with no credentials and no body. The headers are curl's own plus `User-Agent: drawdown/<version>` and `Accept: text/plain`. What comes back is read for its token counters.
+2. **A provider's usage endpoint, with a key you name** (`api_key_env` on an `api` account whose `service` is `openrouter`, `fireworks` or `venice`), at most once every 10 minutes per account: GET requests over https to that provider's own documented usage endpoints, carrying the key from the environment variable you named in an `Authorization: Bearer` header, plus `User-Agent: drawdown/<version>` and `Accept: application/json`. The query holds only dates (Fireworks: the first of the month and tomorrow; Venice: the time the usage history was last read up to, a page size, or the continuation cursor Venice gave) and, for Fireworks, the account id you gave. OpenRouter is asked `/api/v1/key` (and `/api/v1/credits` for a management key), Fireworks `/v1/accounts/<id>/billing/summary`, Venice `/api/v1/api_keys/rate_limits` and `/api/v1/billing/usage-history`. Nothing about your usage, projects or other accounts is sent. The key is never written anywhere. Details: [docs/connectors.md](docs/connectors.md).
+3. **`drawdown share`**, which you run yourself, sends your personal records to a public record board you name. It prints exactly what it will send and asks before sending. The payload holds a handle, the drawdown version and, per record, a number, two dates, the providers behind it and a count of turns; never a project, path, email, account, session, model or machine name. Details: [docs/sharing.md](docs/sharing.md).
+
+There is no telemetry, no update check and no built-in board.
 
 ## Personal records
 
@@ -177,6 +183,25 @@ drawdown can count usage it has no built-in reader for: a coding harness's sessi
 
 `drawdown ingest scan <path>` shows what drawdown makes of a log before you add it, and suggests the accounts. Each turn is stored once in the usage ledger, however many files or sources hold it, and never when a built-in reader already counts it. An `api` turn's dollars come from the cost the log gives, then the account's own price, then drawdown's price table, and the report says how many came from each. Those dollars go into the month's actual and projected spend as usage charges. A `local` turn adds tokens and nothing else. Turns no account claims are shown as Unassigned usage. Programs can also report usage directly with `drawdown ingest usage`. [docs/sources.md](docs/sources.md) has the details: match rules, prices, the drop-in format, and how each kind of log is read.
 
+### What the provider or the server says
+
+Logs count only what was logged. To see what they miss, an account can also ask the other side, and the report sets its answer beside the logs over the same period, in the account's `reported` field (terminal: a `Reported:` line):
+
+```json
+{ "id": "openrouter", "provider": "api", "service": "openrouter", "api_key_env": "OPENROUTER_API_KEY", "low_balance_usd": 10 },
+{ "id": "rig", "provider": "local", "match": { "provider": "home-server" }, "metrics_url": "http://my-server:8000/metrics" }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `api_key_env` | The name of the environment variable holding the provider's API key (never the key). OpenRouter, Fireworks and Venice are asked for their spend this month, and for the credit left where they say: OpenRouter only for a management key, Venice always, Fireworks never. |
+| `fireworks_account_id` | Your Fireworks account id, which Fireworks needs to give its billing summary. |
+| `metrics_url` | A model server's Prometheus metrics (vLLM, Flare, llama.cpp with `--metrics`): the tokens it served, beside the tokens the logs account for. |
+| `metrics_counters` | `{"prompt": [...], "generated": [...], "prompt_includes_cache_reads": false}` to name another server's token counters. |
+| `low_balance_usd` | Raise a `low_balance` alert when the provider's reported balance falls below this. |
+
+`unattributed_usd` and `unattributed_tokens` are what the provider or server counted that the logs do not. `totals.projection.usage_charges_reported_usd` is this month's usage charges by the providers' own figures, when every connected `api` account reported one. A failure never fails a reading: it becomes one sentence in `reported.error`. [docs/connectors.md](docs/connectors.md) has every endpoint and field, the documentation each comes from, and what each provider does not offer.
+
 ## Dollar figures are estimates
 
 "At API rates" figures multiply your token counts by a price table built into drawdown (`src/pricing.rs`), last checked against the providers' published prices on 9 December 2026; the dashboard shows that date. A model released after it is priced by the nearest rule for its family until the table is updated, and the higher rate some providers charge for very long prompts is not applied. Token counts come straight from each CLI's own logs. For `api` accounts, a cost the log gives is used before the price table (see [API and local models](#api-and-local-models)).
@@ -185,7 +210,7 @@ drawdown can count usage it has no built-in reader for: a coding harness's sessi
 
 Every reading that `drawdown serve`, `tui`, `watch` or `next` takes also does three things, all from data drawdown already has:
 
-- **Alerts.** A desktop notification (macOS: `osascript`; Linux: `notify-send` if installed) when a limit is on course to run out well before it resets (`running_out`), falls below 25% and 10% (`low`), hits zero (`spent`), resets after being low (`refilled`), is a weekly window resetting within a day with much of it unused (`expiring_unused`), may be billing extra usage (`extra_usage`, below), or a subscription renews within 3 days (`renewal`). Each fires once per limit per window. When drawdown first sees a limit it only mentions that it is spent or running out. Every alert is logged to `alerts.jsonl`; `drawdown alerts` lists them.
+- **Alerts.** A desktop notification (macOS: `osascript`; Linux: `notify-send` if installed) when a limit is on course to run out well before it resets (`running_out`), falls below 25% and 10% (`low`), hits zero (`spent`), resets after being low (`refilled`), is a weekly window resetting within a day with much of it unused (`expiring_unused`), may be billing extra usage (`extra_usage`, below), a subscription renews within 3 days (`renewal`), or a provider reports a balance below an account's `low_balance_usd` (`low_balance`, once until the balance is back above it). Each fires once per limit per window. When drawdown first sees a limit it only mentions that it is spent or running out. Every alert is logged to `alerts.jsonl`; `drawdown alerts` lists them.
 - **Extra usage.** drawdown cannot see your bill, but it can see the symptom: a limit at zero while the account's token count keeps rising in the same window, or a live credit or extra-usage balance going down. It says the account *may* be billing extra usage. It does not count tokens on other models while only a model-specific limit is spent, readings either side of a change of login in a shared Claude profile, or the one turn in flight when a limit ran out.
 - **The window record.** When a limit resets, drawdown records how much of it was left (capacity that expired unused) and how long it sat at zero, in `windows.jsonl`. Windows that had already begun when drawdown first saw them are marked as such, a reset inferred from the readings either side of a refill says how far off it can be, and a figure the readings cannot support is left out. The dollar value of unused capacity is an estimate: the account's monthly price spread over its weeks, times the share of its main weekly limit left at each reset. Model-specific and 5-hour limits are never added to it, and an account without a price gets no dollar figure.
 
@@ -197,7 +222,7 @@ Alerts are on by default. To change them, add an `alerts` section to `config.jso
   "desktop": true,
   "quiet_hours": { "start": "22:00", "end": "08:00" },
   "low": true, "spent": true, "running_out": true, "refilled": true,
-  "expiring_unused": true, "extra_usage": true, "renewal": true,
+  "expiring_unused": true, "extra_usage": true, "renewal": true, "low_balance": true,
   "low_at": [25, 10],
   "running_out_early_pct": 10,
   "expiring_within_hours": 24,
@@ -278,6 +303,7 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 - **Claude live hook cache**: `~/.local/share/drawdown/claude_live/<account_id>.json`
 - **Window record**: `~/.local/share/drawdown/windows.jsonl` (one line per limit window that has reset; `windows_state.json` holds the windows still running)
 - **Alerts**: `~/.local/share/drawdown/alerts.jsonl` (every alert raised) and `alerts_state.json` (what has already fired)
+- **Connectors**: `~/.local/share/drawdown/connectors.json`, each provider's last answer (kept up to 10 minutes), the last token counts read from each metrics URL, and how far Venice's usage history has been read. Never a key or a response body. Rebuilt if deleted. `DRAWDOWN_CONNECTOR_STAND_IN=http://127.0.0.1:<port>` sends provider requests to a stand-in on this machine instead, for trying a connector without asking the provider (see [docs/connectors.md](docs/connectors.md)).
 - **Usage inbox**: `~/.local/share/drawdown/inbox/`, token usage lines in the drop-in format, read at every reading (`drawdown ingest usage` appends to it)
 - **Last reading**: `~/.local/share/drawdown/last_report.json` (the latest report, replaced whole after each reading; `drawdown line` and the menu bar read it)
 - **Usage ledger**: `~/.local/share/drawdown/ledger.db`, a SQLite file with one row per billed turn: the log folder it came from, a key for the turn, its time, model, token counts, session id and working directory, and for a turn from a raw log source, where it was sent (provider and base URL host) and the cost that log gave, if it gave one. It never holds message text, prompts or tool output. Other dollar amounts are worked out from the price table when the ledger is read. It is also the scan cache: each reading parses only what was added to the logs since the last one. Turns stay in it after Claude Code deletes old session logs, so its history goes back further than the logs do. A ledger that cannot be read is renamed `ledger.db.unreadable-<time>` and a new one is built from the logs still on disk. Set `DRAWDOWN_NO_LEDGER=1` to read the logs directly instead; `drawdown projects`, `drawdown sessions` and the report's `projects`, `sessions` and `ledger` fields need the ledger and are empty without it, and raw log sources are not read.
@@ -286,7 +312,7 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for what is planned (right-sizing advisor, leak guard alerts, API connectors, activity heatmap, and Homebrew + `drawdown share`). The scan cache, `drawdown next`, the pace forecast, per-project spend, the menu bar, `drawdown line` and the `drawdown share` client that it lists are already built; no public board is running yet.
+See [ROADMAP.md](ROADMAP.md) for what is planned (right-sizing advisor, leak guard alerts, API connectors, activity heatmap, and Homebrew + `drawdown share`). The scan cache, `drawdown next`, the pace forecast, per-project spend, the menu bar, `drawdown line`, the `drawdown share` client and the OpenRouter, Fireworks, Venice and metrics connectors that it lists are already built; no public board is running yet.
 
 ## One Claude profile, several logins
 

@@ -47,6 +47,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
                     .to_string(),
             ),
             warnings,
+            reported: None,
         };
     };
 
@@ -80,6 +81,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
                 quota_updated_at: None,
                 hint: Some(format!("Failed to execute `{}`: {err}", bin.display())),
                 warnings,
+                reported: None,
             };
         }
         Err(_) => {
@@ -100,6 +102,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
                 quota_updated_at: None,
                 hint: Some("Timed out waiting for `agy usage --json` (15s).".to_string()),
                 warnings,
+                reported: None,
             };
         }
     };
@@ -146,6 +149,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
             quota_updated_at: None,
             hint: Some(hint),
             warnings,
+            reported: None,
         };
     }
 
@@ -182,6 +186,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
                 quota_updated_at: Some(now),
                 hint: None,
                 warnings,
+                reported: None,
             }
         }
         Err(err) => {
@@ -206,6 +211,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
                         .to_string(),
                 ),
                 warnings,
+                reported: None,
             }
         }
     }

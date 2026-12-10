@@ -43,6 +43,8 @@ pub struct AlertSettings {
     pub expiring_unused: bool,
     pub extra_usage: bool,
     pub renewal: bool,
+    /// A provider's reported balance below the account's `low_balance_usd`.
+    pub low_balance: bool,
     /// Percent-left lines that raise `low`.
     pub low_at: Vec<f64>,
     /// `running_out` when the pace runs a limit dry at least this share of its window (percent)
@@ -79,6 +81,7 @@ impl Default for AlertSettings {
             expiring_unused: true,
             extra_usage: true,
             renewal: true,
+            low_balance: true,
             low_at: vec![25.0, 10.0],
             running_out_early_pct: 10.0,
             expiring_within_hours: 24.0,
@@ -104,6 +107,7 @@ impl AlertSettings {
             AlertKind::ExpiringUnused => self.expiring_unused,
             AlertKind::ExtraUsage => self.extra_usage,
             AlertKind::Renewal => self.renewal,
+            AlertKind::LowBalance => self.low_balance,
         }
     }
 
@@ -139,6 +143,7 @@ pub enum AlertKind {
     ExpiringUnused,
     ExtraUsage,
     Renewal,
+    LowBalance,
 }
 
 impl AlertKind {
@@ -151,6 +156,7 @@ impl AlertKind {
             AlertKind::ExpiringUnused => "Unused",
             AlertKind::ExtraUsage => "Extra usage",
             AlertKind::Renewal => "Renewal",
+            AlertKind::LowBalance => "Low balance",
         }
     }
 }
@@ -251,6 +257,10 @@ pub struct AlertState {
     /// When alerts were last evaluated. None before the first time.
     #[serde(default)]
     pub last_at: Option<i64>,
+    /// Accounts whose reported balance is below their `low_balance_usd` and has been announced;
+    /// an account leaves when its balance is back at or above the line.
+    #[serde(default)]
+    pub low_balances: BTreeSet<String>,
 }
 
 pub fn state_path() -> PathBuf {
@@ -574,6 +584,42 @@ pub fn evaluate(
         }
         state.renewals.insert(r.account_id.clone(), RenewalState { date, handled: handled || near });
     }
+
+    // Provider balances below the account's line: once, until the balance is back above it.
+    let mut below = BTreeSet::new();
+    for snap in &report.accounts {
+        let Some(line) = snap.account.connector.low_balance_usd.filter(|l| l.is_finite()) else {
+            continue;
+        };
+        let Some(r) = snap.reported.as_ref().filter(|r| r.error.is_none()) else {
+            // Nothing reported this time: what was announced stays announced.
+            if state.low_balances.contains(&snap.account.id) {
+                below.insert(snap.account.id.clone());
+            }
+            continue;
+        };
+        let Some(balance) = r.balance_usd else {
+            if state.low_balances.contains(&snap.account.id) {
+                below.insert(snap.account.id.clone());
+            }
+            continue;
+        };
+        if balance >= line {
+            continue;
+        }
+        if !state.low_balances.contains(&snap.account.id) {
+            let service = crate::connectors::Service::of(&snap.account).map_or(r.source.as_str(), |s| s.name());
+            emit(
+                AlertKind::LowBalance,
+                &snap.account.id,
+                None,
+                format!("{} is down to {}", snap.account.label, usd(balance)),
+                format!("{service} reports {} of credit left, below the {} set in low_balance_usd.", usd(balance), usd(line)),
+            );
+        }
+        below.insert(snap.account.id.clone());
+    }
+    state.low_balances = below;
 
     // Forget limits and accounts not seen for a month.
     state.limits.retain(|_, l| now - l.last_at < 30 * DAY);
@@ -1187,5 +1233,52 @@ mod tests {
         let cfg: crate::config::DrawdownConfig = serde_json::from_str(r#"{"accounts": []}"#).unwrap();
         assert!(cfg.alerts.is_default());
         assert!(!serde_json::to_string(&cfg).unwrap().contains("alerts"));
+    }
+
+    fn with_balance(line: Option<f64>, balance: Option<f64>) -> AccountSnapshot {
+        let mut s = account("api-or", Provider::Api, vec![]);
+        s.account.label = "OpenRouter".into();
+        s.account.rules.service = Some("openrouter".into());
+        s.account.connector.api_key_env = Some("OPENROUTER_API_KEY".into());
+        s.account.connector.low_balance_usd = line;
+        s.reported = Some(crate::model::Reported {
+            source: "openrouter".into(),
+            fetched_at: iso(NOW),
+            balance_usd: balance,
+            ..Default::default()
+        });
+        s
+    }
+
+    #[test]
+    fn a_low_balance_is_announced_once_until_it_is_topped_up() {
+        let s = quiet_settings();
+        let mut st = AlertState::default();
+        let at = |b: f64| report(vec![with_balance(Some(10.0), Some(b))]);
+        // Above the line: nothing.
+        assert!(evaluate(&at(12.0), &s, &mut st, None, NOW).is_empty());
+        // Below it: once.
+        let got = evaluate(&at(4.2), &s, &mut st, None, NOW + H);
+        assert_eq!(kinds(&got), vec![AlertKind::LowBalance]);
+        assert_eq!(got[0].title, "OpenRouter is down to $4.20");
+        assert_eq!(got[0].body, "OpenRouter reports $4.20 of credit left, below the $10 set in low_balance_usd.");
+        assert_eq!(serde_json::to_value(got[0].kind).unwrap(), "low_balance");
+        assert!(evaluate(&at(3.0), &s, &mut st, None, NOW + 2 * H).is_empty());
+        // A reading that could not ask the provider changes nothing.
+        let mut failed = with_balance(Some(10.0), None);
+        failed.reported.as_mut().unwrap().error = Some("OpenRouter did not answer within 10 seconds.".into());
+        assert!(evaluate(&report(vec![failed]), &s, &mut st, None, NOW + 3 * H).is_empty());
+        assert!(evaluate(&at(2.0), &s, &mut st, None, NOW + 4 * H).is_empty());
+        // Topped up, then low again: announced again.
+        assert!(evaluate(&at(50.0), &s, &mut st, None, NOW + 5 * H).is_empty());
+        assert_eq!(kinds(&evaluate(&at(9.0), &s, &mut st, None, NOW + 6 * H)), vec![AlertKind::LowBalance]);
+        // Already below when first seen: worth saying once.
+        let mut fresh = AlertState::default();
+        assert_eq!(kinds(&evaluate(&at(1.0), &s, &mut fresh, None, NOW)), vec![AlertKind::LowBalance]);
+        // No line set, or the kind turned off: never.
+        let mut none = AlertState::default();
+        assert!(evaluate(&report(vec![with_balance(None, Some(1.0))]), &s, &mut none, None, NOW).is_empty());
+        let off = AlertSettings { low_balance: false, ..AlertSettings::default() };
+        assert!(evaluate(&at(1.0), &off, &mut AlertState::default(), None, NOW).is_empty());
     }
 }

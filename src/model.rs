@@ -133,6 +133,11 @@ pub struct AccountConfig {
     /// how to price them (`service`, `match`, `price_per_mtok`, `price_like`; see docs/sources.md).
     #[serde(flatten)]
     pub rules: crate::sources::AccountRules,
+    /// Api and local accounts: what to ask the provider or the model server, and the balance to
+    /// warn below (`api_key_env`, `fireworks_account_id`, `metrics_url`, `metrics_counters`,
+    /// `low_balance_usd`; see docs/connectors.md). Kept apart from `rules`, which decide routing.
+    #[serde(flatten, default)]
+    pub connector: crate::connectors::ConnectorConfig,
 }
 
 fn default_true() -> bool {
@@ -433,6 +438,53 @@ pub struct AccountSnapshot {
     /// Non-fatal warnings encountered while collecting
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// What the provider or the model server itself reports, beside what the logs account for.
+    /// Present only for an `api` or `local` account with a connector or a metrics URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<Reported>,
+}
+
+/// What a provider's usage endpoint or a model server's metrics report about an account, set
+/// beside what drawdown's logs account for over the same period (docs/connectors.md). Every field
+/// but `source` and `fetched_at` is absent when unknown; when `error` is present, so are only those.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reported {
+    /// "openrouter", "fireworks", "venice" or "metrics"
+    pub source: String,
+    /// When the provider or the server was last asked (RFC 3339, UTC, whole seconds)
+    pub fetched_at: String,
+    /// Why nothing could be read, in one sentence
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Credit left with the provider, if it says
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_usd: Option<f64>,
+    /// What the provider says was spent in the period below
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_usd: Option<f64>,
+    /// "month" (this calendar month, UTC), "lifetime" or "since"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_period: Option<String>,
+    /// First day the spend figure covers (YYYY-MM-DD, UTC)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_since: Option<String>,
+    /// What drawdown's logs account for over the same period
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs_usd: Option<f64>,
+    /// spend_usd - logs_usd, never negative; absent if either is
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattributed_usd: Option<f64>,
+    /// Metrics: tokens the server counted since `served_since`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_since: Option<String>,
+    /// What the logs account for over the same span, counted the way the server counts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs_tokens: Option<u64>,
+    /// served_tokens - logs_tokens, never negative; absent if either is
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattributed_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +532,11 @@ pub struct SpendProjection {
     /// How this month's usage charges were priced; absent when there are none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_charges_basis: Option<CostBasis>,
+    /// This month's usage charges by the providers' own figures: the sum of `reported.spend_usd`
+    /// over the `api` accounts with a provider connector, present only when every one of them
+    /// reported a figure for this calendar month
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_charges_reported_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -717,8 +774,20 @@ pub struct HistoryPoint {
     /// provider said, so past windows are exact rather than inferred. Absent before December 2026.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bucket_resets: BTreeMap<String, String>,
-    /// Monthly price of the Claude, Codex and Antigravity subscriptions at this reading, when every
-    /// one of them has a known price (the `return_month` record needs it). Absent before December 2026.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subscription_usd: Option<f64>,
+    /// Monthly price of the Claude, Codex and Antigravity subscriptions at this reading (the
+    /// `return_month` record needs it): a number when every one of them has a known price, `null`
+    /// when one has none. Absent from readings taken before drawdown recorded it, which is how the
+    /// two are told apart: `Some(None)` is null, `None` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub subscription_usd: Option<Option<f64>>,
+}
+
+/// A field that may be absent, null or a value: absent stays `None` (through `default`), and
+/// anything present, null included, becomes `Some`.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }

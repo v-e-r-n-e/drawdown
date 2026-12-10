@@ -72,6 +72,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
             enabled: true,
             notes: Some("Uses `agy usage --json` via your existing Google OAuth login".to_string()),
             rules: Default::default(),
+            connector: Default::default(),
         },
         AccountConfig {
             id: "codex-default".to_string(),
@@ -92,6 +93,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
                 "Uses `codex app-server` OAuth RPC and ~/.codex/sessions logs".to_string(),
             ),
             rules: Default::default(),
+            connector: Default::default(),
         },
         AccountConfig {
             id: "claude-default".to_string(),
@@ -113,6 +115,7 @@ pub fn default_accounts() -> Vec<AccountConfig> {
                     .to_string(),
             ),
             rules: Default::default(),
+            connector: Default::default(),
         },
     ]
 }
@@ -263,7 +266,9 @@ pub fn append_history(report: &DrawdownReport) -> Result<()> {
         estimated_api_value_30d_usd: report.totals.estimated_api_value_30d_usd,
         bucket_remaining,
         bucket_resets,
-        subscription_usd: crate::records::subscription_usd(report),
+        // Always written, `null` when a plan has no price, so a reading from before drawdown
+        // recorded the price (no field) can be told from one with a price unknown.
+        subscription_usd: Some(crate::records::subscription_usd(report)),
     };
 
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;

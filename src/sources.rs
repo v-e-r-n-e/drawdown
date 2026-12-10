@@ -1855,6 +1855,7 @@ pub fn unassigned_account() -> AccountConfig {
         enabled: true,
         notes: None,
         rules: AccountRules::default(),
+        connector: Default::default(),
     }
 }
 
@@ -1976,6 +1977,7 @@ fn snapshot(account: &AccountConfig, usage: UsageSummary, warnings: Vec<String>)
         quota_updated_at: None,
         hint,
         warnings,
+        reported: None,
     }
 }
 

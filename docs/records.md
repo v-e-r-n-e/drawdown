@@ -45,8 +45,10 @@ out of every record.
 **Value at API rates.** What a turn's tokens would cost at the provider's published API prices,
 from drawdown's price table (`src/pricing.rs`): input, output, cache reads and cache writes each at
 their own rate, the one-hour part of Claude cache writes at its higher rate. It is an estimate.
-For `api` turns the value is meant to be the cost actually charged; until the ledger records that
-cost, `api` turns are valued at API rates like the rest.
+An `api` turn is valued at what it was charged, in the order the rest of drawdown uses
+([sources.md](sources.md), "Dollars"): the cost its log recorded (a logged zero is no figure),
+else the account's own price (`price_per_mtok` or `price_like`), else the price table. An `api`
+turn with none of these has no value.
 
 **Providers and turns of a record.** Each record lists the counted providers with at least one
 turn behind it, as ids in alphabetical order (`agy`, `api`, `claude`, `codex`, `local`), and how
@@ -113,9 +115,11 @@ The month's subscription dollars come from the readings in `history.jsonl`. From
 each reading records `subscription_usd`: the monthly price of every Claude, Codex and Antigravity
 account drawdown tracks at that moment (the shared Claude profile's unassigned logins excluded),
 with free plans as $0 and pay-as-you-go accounts left out. A monthly or annual plan with no price
-set or detected makes that reading's figure unknown. A reading's price holds from that reading to
-the next reading with a known price, if that comes within 7 days; readings with an unknown price
-are passed over. The month's dollars are the average of the price over every moment of the month,
+set or detected makes that reading's figure unknown, written as `null`. A reading taken before
+drawdown recorded the field has no `subscription_usd` at all; it says nothing about the price and
+is skipped as if it had not been taken. A reading's price holds from that reading to the next
+reading with a known price, if that comes within 7 days; readings with an unknown price are passed
+over. The month's dollars are the average of the price over every moment of the month,
 rounded to the cent, and the month counts only if the price is known for every moment of it.
 
 The value needs every subscription turn of the month to have a known value at API rates.
@@ -125,8 +129,12 @@ The class is the month's subscription dollars: `to-20` up to $20.00, `to-100` up
 $20 plan and a month on $300 of plans are not compared. A month whose plans cost $0 has no
 return.
 
-Absent until there is a finished month with all of the above. When the latest reading had a plan
-with no price, the reason says so, since that is the usual cause.
+Absent until there is a finished month with all of the above. The reason says which part is
+missing, in this order: the latest reading had a plan with no price (and where to give it one); no
+reading records the price yet; the readings that record it began on a given day, so the first
+month that can count is the next whole month, once it ends, if a reading comes at least every 7
+days; or the last finished month did not count, and why (the price was not known for all of it,
+the plans cost $0, or no subscription turn that month has a value).
 
 ### `quota_used`: Most of a weekly limit used
 
@@ -227,14 +235,17 @@ session, and kept in `records_cache.json` in the data folder. Every reading:
    ledger: the same ledger (its creation time and schema), the same start instant for every day
    it summed (a new time zone moves them), and for every log folder the same count of turns and
    the same sums of every figure records read (time, model, session, input, output, cache reads
-   and writes) over the summed part;
+   and writes) over the summed part, and for an `api` folder also how many turns have a recorded
+   cost and the sum of those costs (to the billionth of a dollar);
 2. sums everything again from scratch if any of that differs, so a stale cache cannot show a
    wrong record;
 3. otherwise adds the days that have since become settled to the cache, and reads only the turns
    from its end to the reading time.
 
 Dollar values are worked out when the records are read, from the price table in force, so a new
-price table needs no new cache. The subscription price history for `return_month` is kept in
+price table needs no new cache. For `api` turns the cache keeps, per day, folder and model, the
+recorded costs summed and the tokens of the turns without one, so a new account price or price
+table also needs no new cache. The subscription price history for `return_month` is kept in
 `records_prices.json`, read forward from where it stopped in `history.jsonl`, and read again
 from the start if that file is replaced. Both files can be deleted at any time; they are rebuilt.
 

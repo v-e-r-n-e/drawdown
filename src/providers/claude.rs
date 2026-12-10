@@ -253,6 +253,7 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         quota_updated_at,
         hint,
         warnings,
+        reported: None,
     }
 }
 
@@ -1050,6 +1051,7 @@ pub fn attribute_shared_profile(snapshots: &mut Vec<AccountSnapshot>) -> Option<
                 projects_dir.display()
             )),
             warnings: Vec::new(),
+            reported: None,
         });
         unassigned_account_id = Some(UNASSIGNED_ACCOUNT_ID.to_string());
     }

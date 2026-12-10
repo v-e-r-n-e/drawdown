@@ -105,6 +105,7 @@ Files under a folder a built-in reader covers are never read by a source: `~/.cl
 | `price_like` | A model name from drawdown's price table (`"claude-sonnet-4-5"`), used the same way. `api` only. |
 | `billing_cycle` | `pay_as_you_go` for usage only; `monthly` or `annual` with `monthly_cost_usd` for a fee plus usage; `free` to show the usage without counting it as spent. |
 | `monthly_cost_usd` | A fixed monthly cost. For a `local` account this is the only money it adds. |
+| `api_key_env`, `fireworks_account_id`, `metrics_url`, `metrics_counters`, `low_balance_usd` | Ask the provider or the model server what it counted, and set that beside the logs. They change no turn's account. See [connectors.md](connectors.md). |
 
 A rule has up to four fields, all of which must match:
 
@@ -291,7 +292,7 @@ Any program can report usage without writing its own log format: append lines in
 
 For each turn the ledger stores what it stores for the built-in providers: a key, the time, model, token counts, session id and working directory. From a raw source it also stores the cost the log gave, if any, and the turn's destination (provider and host). It never stores message text, prompts, tool output or anything else on the line. Raw sources are read through the ledger only: with `DRAWDOWN_NO_LEDGER=1`, they are not read and their accounts say so.
 
-drawdown makes no network request for any of this. A source is a file on this machine.
+drawdown makes no network request for any of this. A source is a file on this machine. The connectors in [connectors.md](connectors.md), which you set up per account, are the only requests: they ask a provider or a model server for its own figures and claim no turns.
 
 ## What the services document
 
@@ -331,4 +332,4 @@ Checked against each service's public API documentation on 10 December 2026.
 
 ## Not yet
 
-drawdown reads only log files. A connector that asks a service for its own usage figures (a metrics URL, or a service's usage API) would claim turns the same way, through an account's `service`, but none is built.
+Turns come only from log files. The connectors ([connectors.md](connectors.md)) report a provider's or a server's totals beside the logs, but they add no turns: a provider's usage API that listed requests one by one could fill the ledger for usage that was never logged, and none of the three is read that way.

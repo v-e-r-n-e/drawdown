@@ -112,6 +112,8 @@ drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --l
 | `drawdown run <account_id> [args...]` | Launch that account's CLI with its isolated `CLAUDE_CONFIG_DIR` / `CODEX_HOME` |
 | `drawdown setup [all\|agy\|codex\|claude]` | Check OAuth status and optionally wire Claude `statusLine` (`--apply`) |
 | `drawdown accounts list\|add\|remove\|set-credits` | Manage subscriptions, cards, credits, and multi-account profiles |
+| `drawdown projects [--days 30] [--json]` | Usage by project folder: tokens, turns, estimated cost at API rates, share, last active, and the split by tool and account |
+| `drawdown sessions [--days 7] [--project NAME] [--limit 50] [--json]` | The most expensive sessions: tool, account, project, first and last turn, turns, tokens, estimated cost at API rates, main model |
 
 ## The dashboard is local, and stays that way
 
@@ -134,6 +136,9 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 - **Config**: `~/.config/drawdown/config.json` (override with `--config` or `DRAWDOWN_CONFIG_DIR`)
 - **History**: `~/.local/share/drawdown/history.jsonl` (append-only snapshots for dashboard charts)
 - **Claude live hook cache**: `~/.local/share/drawdown/claude_live/<account_id>.json`
+- **Usage ledger**: `~/.local/share/drawdown/ledger.db`, a SQLite file with one row per billed turn: the log folder it came from, a key for the turn, its time, model, token counts, session id and working directory. It never holds message text, prompts or tool output, and it holds no dollar amounts; those are worked out from the price table when the ledger is read. It is also the scan cache: each reading parses only what was added to the logs since the last one. Turns stay in it after Claude Code deletes old session logs, so its history goes back further than the logs do. A ledger that cannot be read is renamed `ledger.db.unreadable-<time>` and a new one is built from the logs still on disk. Set `DRAWDOWN_NO_LEDGER=1` to read the logs directly instead; `drawdown projects`, `drawdown sessions` and the report's `projects`, `sessions` and `ledger` fields need the ledger and are empty without it.
+
+`drawdown projects` groups usage by git repository, worked out from folder paths and a few file checks, never by running git. A folder under `<repo>/.claude/worktrees/` counts under `<repo>`. Otherwise the nearest folder above the session's working directory (and below your home folder) that holds `.git` is the project; a linked worktree, whose `.git` file points into `<repo>/.git/worktrees/`, counts under `<repo>`. A folder in no repository, or one that no longer exists, is a project of its own. The answer for each folder is kept in the ledger, so a worktree deleted later stays with its repository.
 
 ## Roadmap
 

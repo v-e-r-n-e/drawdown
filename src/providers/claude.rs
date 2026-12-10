@@ -1,4 +1,5 @@
 use crate::config::{claude_live_path, data_dir, expand_tilde, home_dir};
+use crate::ledger::{Segment, TimeRange};
 use crate::model::{
     AccountConfig, AccountSnapshot, AuthStatus, ClaudeSharedProfile, CreditBalance, Provider,
     QuotaBucket, UsageSummary,
@@ -81,9 +82,11 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         );
     }
 
-    // 1. Scan local <claude_dir>/projects/**/*.jsonl for exact deduplicated tokens & API-equiv value
+    // 1. Count <claude_dir>/projects/**/*.jsonl (deduplicated by message id) through the usage
+    // ledger, or scan the logs directly when it is off or cannot be opened.
     let projects_dir = claude_dir.join("projects");
-    let usage = scan_claude_projects(&projects_dir);
+    let usage = crate::ledger::root_usage(Provider::Claude, &projects_dir)
+        .unwrap_or_else(|| scan_claude_projects(&projects_dir));
 
     // 2. Probe `claude auth status` + read non-secret display metadata from .claude.json
     let bin = resolve_binary("claude", account.cli_path.as_deref());
@@ -938,14 +941,15 @@ fn login_at<'a>(timeline: &'a [(DateTime<Utc>, String)], ts: DateTime<Utc>) -> O
 
 /// Emails a tracked account answers to: what its own profile reports, and what the user typed.
 fn account_emails(snap: &AccountSnapshot) -> Vec<String> {
-    let mut out = Vec::new();
-    for s in [
+    emails_of([
         snap.detected_identity.as_deref(),
         snap.account.account_identifier.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    ])
+}
+
+fn emails_of<'a>(identities: impl IntoIterator<Item = Option<&'a str>>) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in identities.into_iter().flatten() {
         // detected identities look like "name@example.com (Org name)"
         let email = s.split(" (").next().unwrap_or(s).trim().to_ascii_lowercase();
         if email.contains('@') && !out.contains(&email) {
@@ -995,26 +999,9 @@ pub fn attribute_shared_profile(snapshots: &mut Vec<AccountSnapshot>) -> Option<
             .map(|(i, _)| *i)
     };
 
-    let (turns, source) = scan_turns(&projects_dir);
-    let mut assigned: HashMap<usize, Vec<TurnRecord>> = HashMap::new();
-    let mut unassigned: Vec<TurnRecord> = Vec::new();
-    for turn in turns {
-        match login_at(&timeline, turn.ts).and_then(owner_of) {
-            Some(i) => assigned.entry(i).or_default().push(turn),
-            None => unassigned.push(turn),
-        }
-    }
-
-    for (i, mut shared_turns) in assigned {
-        // Add whatever this account logged in its own isolated profile.
-        let own_dir = resolve_claude_dir(&snapshots[i].account).join("projects");
-        let (own_turns, own_source) = scan_turns(&own_dir);
-        shared_turns.extend(own_turns);
-        let mut usage = summarize_turns(&shared_turns);
-        usage.source = match own_source {
-            Some(own) => Some(format!("{own} and {}", projects_dir.display())),
-            None => source.clone(),
-        };
+    let split = split_shared_with_ledger(&projects_dir, &timeline, &owner_of, snapshots)
+        .unwrap_or_else(|| split_shared_directly(&projects_dir, &timeline, &owner_of, snapshots));
+    for (i, usage) in split.assigned {
         snapshots[i].usage = usage;
     }
 
@@ -1026,9 +1013,7 @@ pub fn attribute_shared_profile(snapshots: &mut Vec<AccountSnapshot>) -> Option<
     let tracking_since = timeline.first().map(|(ts, _)| ts.to_rfc3339());
 
     let mut unassigned_account_id = None;
-    if !unassigned.is_empty() {
-        let mut usage = summarize_turns(&unassigned);
-        usage.source = source.clone();
+    if let Some(usage) = split.unassigned {
         let mut account = snapshots[claude_idx[0]].account.clone();
         account.id = UNASSIGNED_ACCOUNT_ID.to_string();
         account.label = "Unassigned Claude usage".to_string();
@@ -1078,6 +1063,190 @@ pub fn attribute_shared_profile(snapshots: &mut Vec<AccountSnapshot>) -> Option<
     })
 }
 
+/// The shared profile's usage divided between the accounts whose login ran it. `assigned`
+/// already includes what each of those accounts logged in its own profile; accounts with no
+/// shared turns in the reporting window are left out, as is `unassigned` when it is empty.
+struct SharedSplit {
+    assigned: Vec<(usize, UsageSummary)>,
+    unassigned: Option<UsageSummary>,
+}
+
+/// The split without the ledger: every turn in the shared logs is read and assigned one by one.
+fn split_shared_directly(
+    projects_dir: &Path,
+    timeline: &[(DateTime<Utc>, String)],
+    owner_of: &dyn Fn(&str) -> Option<usize>,
+    snapshots: &[AccountSnapshot],
+) -> SharedSplit {
+    let (turns, source) = scan_turns(projects_dir);
+    let mut assigned: HashMap<usize, Vec<TurnRecord>> = HashMap::new();
+    let mut unassigned: Vec<TurnRecord> = Vec::new();
+    for turn in turns {
+        match login_at(timeline, turn.ts).and_then(owner_of) {
+            Some(i) => assigned.entry(i).or_default().push(turn),
+            None => unassigned.push(turn),
+        }
+    }
+
+    let mut out = Vec::new();
+    for (i, mut shared_turns) in assigned {
+        // Add whatever this account logged in its own isolated profile.
+        let own_dir = resolve_claude_dir(&snapshots[i].account).join("projects");
+        let (own_turns, own_source) = scan_turns(&own_dir);
+        shared_turns.extend(own_turns);
+        let mut usage = summarize_turns(&shared_turns);
+        usage.source = match own_source {
+            Some(own) => Some(format!("{own} and {}", projects_dir.display())),
+            None => source.clone(),
+        };
+        out.push((i, usage));
+    }
+    let unassigned = (!unassigned.is_empty()).then(|| {
+        let mut usage = summarize_turns(&unassigned);
+        usage.source = source.clone();
+        usage
+    });
+    SharedSplit {
+        assigned: out,
+        unassigned,
+    }
+}
+
+/// The same split read from the ledger: the shared logs are cut at each change of login and
+/// each stretch is summed for the account that was signed in. None when the ledger is off or
+/// cannot be used.
+fn split_shared_with_ledger(
+    projects_dir: &Path,
+    timeline: &[(DateTime<Utc>, String)],
+    owner_of: &dyn Fn(&str) -> Option<usize>,
+    snapshots: &[AccountSnapshot],
+) -> Option<SharedSplit> {
+    if !crate::ledger::enabled() {
+        return None;
+    }
+    let mut owners: Vec<usize> = Vec::new();
+    let mut groups: Vec<Vec<TimeRange>> = Vec::new();
+    let mut unowned: Vec<TimeRange> = Vec::new();
+    for (range, email) in crate::ledger::login_ranges(timeline) {
+        match email.and_then(owner_of) {
+            Some(i) => {
+                let at = match owners.iter().position(|&o| o == i) {
+                    Some(at) => at,
+                    None => {
+                        owners.push(i);
+                        groups.push(Vec::new());
+                        owners.len() - 1
+                    }
+                };
+                groups[at].push(range);
+            }
+            None => unowned.push(range),
+        }
+    }
+    groups.push(unowned);
+    let (usages, recent) = crate::ledger::split_usage(Provider::Claude, projects_dir, &groups)?;
+    let source = recent.then(|| projects_dir.display().to_string());
+    let mut usages = usages.into_iter();
+
+    let mut assigned = Vec::new();
+    for &i in &owners {
+        let mut usage = usages.next()?;
+        if !crate::ledger::has_turns(&usage) {
+            continue;
+        }
+        let own_dir = resolve_claude_dir(&snapshots[i].account).join("projects");
+        let own = crate::ledger::root_usage(Provider::Claude, &own_dir)?;
+        crate::ledger::merge_usage(&mut usage, &own);
+        usage.source = match own.source {
+            Some(own) => Some(format!("{own} and {}", projects_dir.display())),
+            None => source.clone(),
+        };
+        assigned.push((i, usage));
+    }
+    let unassigned = usages
+        .next()
+        .filter(crate::ledger::has_turns)
+        .map(|mut usage| {
+            usage.source = source.clone();
+            usage
+        });
+    Some(SharedSplit {
+        assigned,
+        unassigned,
+    })
+}
+
+/// A tracked Claude account as the shared-profile split sees it.
+struct ProfileOwner {
+    id: String,
+    label: String,
+    emails: Vec<String>,
+    /// Whether the account points at the default profile itself
+    owns_default: bool,
+}
+
+/// The default profile's logs cut at each change of login, each stretch tagged with the account
+/// that was signed in, for the ledger's per-project and per-session view. The same rule as
+/// `attribute_shared_profile`; empty when no profile is shared.
+pub(crate) fn shared_profile_segments(snapshots: &[AccountSnapshot]) -> Vec<Segment> {
+    let claude: Vec<ProfileOwner> = snapshots
+        .iter()
+        .filter(|s| s.account.provider == Provider::Claude && s.account.id != UNASSIGNED_ACCOUNT_ID)
+        .map(|s| ProfileOwner {
+            id: s.account.id.clone(),
+            label: s.account.label.clone(),
+            emails: account_emails(s),
+            owns_default: resolve_claude_profile(&s.account).1.is_none(),
+        })
+        .collect();
+    shared_segments(&claude)
+}
+
+/// The same from the config alone: each account's email comes from its profile's
+/// `.claude.json` (display metadata, never the credential) and what the user typed.
+pub(crate) fn shared_profile_segments_for_config(accounts: &[&AccountConfig]) -> Vec<Segment> {
+    let claude: Vec<ProfileOwner> = accounts
+        .iter()
+        .filter(|a| a.provider == Provider::Claude)
+        .map(|a| {
+            let (dir, explicit) = resolve_claude_profile(a);
+            let meta = read_claude_profile_identity(&dir, explicit.is_some());
+            ProfileOwner {
+                id: a.id.clone(),
+                label: a.label.clone(),
+                emails: emails_of([meta.identity.as_deref(), a.account_identifier.as_deref()]),
+                owns_default: explicit.is_none(),
+            }
+        })
+        .collect();
+    shared_segments(&claude)
+}
+
+fn shared_segments(claude: &[ProfileOwner]) -> Vec<Segment> {
+    if claude.is_empty() || claude.iter().any(|c| c.owns_default) {
+        return Vec::new();
+    }
+    let projects_dir = home_dir().join(".claude").join("projects");
+    if !projects_dir.exists() {
+        return Vec::new();
+    }
+    let timeline = record_default_login(Utc::now());
+    crate::ledger::login_ranges(&timeline)
+        .into_iter()
+        .map(|(range, email)| {
+            let owner = email.and_then(|e| claude.iter().find(|c| c.emails.iter().any(|x| x == e)));
+            Segment {
+                provider: Provider::Claude,
+                root: projects_dir.clone(),
+                range,
+                account_id: owner.map_or_else(|| UNASSIGNED_ACCOUNT_ID.to_string(), |o| o.id.clone()),
+                account_label: owner
+                    .map_or_else(|| "Unassigned Claude usage".to_string(), |o| o.label.clone()),
+            }
+        })
+        .collect()
+}
+
 pub(crate) struct TurnRecord {
     pub ts: DateTime<Utc>,
     pub model: String,
@@ -1093,8 +1262,9 @@ pub(crate) struct TurnRecord {
 }
 
 /// Scans `<claude_dir>/projects/**/*.jsonl` (modified in last 31 days), deduplicating
-/// streamed assistant chunks by message ID so token counts are accurate.
-fn scan_claude_projects(projects_dir: &Path) -> UsageSummary {
+/// streamed assistant chunks by message ID so token counts are accurate. The direct scan, used
+/// when the usage ledger is off; the ledger reads lines by the same rules.
+pub(crate) fn scan_claude_projects(projects_dir: &Path) -> UsageSummary {
     let (turns, source) = scan_turns(projects_dir);
     let mut summary = summarize_turns(&turns);
     summary.source = source;
@@ -1108,7 +1278,7 @@ fn scan_turns(projects_dir: &Path) -> (Vec<TurnRecord>, Option<String>) {
         return (Vec::new(), None);
     }
 
-    let now = Utc::now();
+    let now = crate::ledger::reading_time();
     let cutoff_30d = now - ChronoDuration::days(30);
     let month_start = now
         .date_naive()
@@ -1240,7 +1410,8 @@ fn scan_turns(projects_dir: &Path) -> (Vec<TurnRecord>, Option<String>) {
 /// Rolls turns up into the today / 7-day / month-to-date / 30-day figures the report carries.
 pub(crate) fn summarize_turns(turns: &[TurnRecord]) -> UsageSummary {
     let mut summary = UsageSummary::default();
-    let now = Utc::now();
+    let as_of = crate::ledger::as_of();
+    let now = as_of.unwrap_or_else(Utc::now);
     let cutoff_30d = now - ChronoDuration::days(30);
     let cutoff_7d = now - ChronoDuration::days(7);
     let today_start = now
@@ -1256,6 +1427,9 @@ pub(crate) fn summarize_turns(turns: &[TurnRecord]) -> UsageSummary {
         .unwrap_or(cutoff_30d);
 
     for rec in turns {
+        if as_of.is_some_and(|t| rec.ts > t) {
+            continue;
+        }
         let price = lookup_price(&rec.model);
         let usd = price.estimate_usd(rec.input, rec.output, rec.cache_read, rec.cache_write)
             + rec.cache_write_1h.min(rec.cache_write) as f64 * price.input_per_mtok * 0.75

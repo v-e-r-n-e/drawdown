@@ -114,12 +114,16 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
     let today = Utc::now().date_naive();
     let totals = compute_totals_on_date(&mut snapshots, today);
 
+    // Usage by project and session, and the ledger's history; empty when the ledger is off.
+    let breakdown = crate::ledger::report_breakdown(&snapshots);
+
     DrawdownReport {
         generated_at: Utc::now().to_rfc3339(),
         config_path: config_path.display().to_string(),
         totals,
         accounts: snapshots,
         claude_shared_profile,
+        breakdown,
     }
 }
 

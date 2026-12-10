@@ -39,9 +39,11 @@ pub async fn collect(account: &AccountConfig) -> AccountSnapshot {
         credits.push(mc.clone());
     }
 
-    // 1. Scan local Codex session JSONL logs (fast, works offline, gives exact tokens & fallback rate_limits)
+    // 1. Count local Codex session JSONL logs (exact tokens & fallback rate_limits) through the
+    // usage ledger, or scan them directly when it is off or cannot be opened.
     let sessions_dir = codex_home.join("sessions");
-    let local_scan = scan_codex_sessions(&sessions_dir);
+    let local_scan = scan_codex_with_ledger(&sessions_dir)
+        .unwrap_or_else(|| scan_codex_sessions(&sessions_dir));
 
     // 2. Try live OAuth query via official `codex app-server` JSON-RPC
     let bin = resolve_binary("codex", account.cli_path.as_deref());
@@ -457,6 +459,26 @@ struct CodexLocalScan {
     latest_quota_ts: Option<String>,
 }
 
+fn scan_codex_with_ledger(sessions_dir: &Path) -> Option<CodexLocalScan> {
+    let (usage, limits) = crate::ledger::codex_usage(sessions_dir)?;
+    let (latest_buckets, latest_credits, latest_quota_ts) = match limits {
+        Some(l) => (l.buckets, l.credits, Some(l.at)),
+        None => (Vec::new(), None, None),
+    };
+    Some(CodexLocalScan {
+        usage,
+        latest_buckets,
+        latest_credits,
+        latest_quota_ts,
+    })
+}
+
+/// The direct scan's usage alone, for timing it against the ledger.
+pub(crate) fn scan_sessions_direct(sessions_dir: &Path) -> UsageSummary {
+    scan_codex_sessions(sessions_dir).usage
+}
+
+/// The direct scan, used when the usage ledger is off; the ledger reads lines by the same rules.
 fn scan_codex_sessions(sessions_dir: &Path) -> CodexLocalScan {
     let mut out = CodexLocalScan {
         usage: UsageSummary::default(),
@@ -469,7 +491,8 @@ fn scan_codex_sessions(sessions_dir: &Path) -> CodexLocalScan {
         return out;
     }
 
-    let now = Utc::now();
+    let as_of = crate::ledger::as_of();
+    let now = as_of.unwrap_or_else(Utc::now);
     let cutoff_30d = now - ChronoDuration::days(30);
     let cutoff_7d = now - ChronoDuration::days(7);
     let today_start = now.date_naive().and_hms_opt(0, 0, 0).map(|d| d.and_utc()).unwrap_or(cutoff_7d);
@@ -562,7 +585,7 @@ fn scan_codex_sessions(sessions_dir: &Path) -> CodexLocalScan {
                 let Some(event_ts) = ts else {
                     continue;
                 };
-                if event_ts < cutoff_30d {
+                if event_ts < cutoff_30d || as_of.is_some_and(|t| event_ts > t) {
                     continue;
                 }
                 let info = payload.get("info").unwrap_or(payload);

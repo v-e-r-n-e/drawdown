@@ -1,6 +1,7 @@
 mod config;
 mod display;
 mod insight;
+mod ledger;
 mod model;
 mod pricing;
 mod providers;
@@ -140,6 +141,30 @@ enum Commands {
     Ingest {
         #[command(subcommand)]
         source: IngestSource,
+    },
+    /// Usage by project folder: tokens, turns and API-rate cost per project
+    Projects {
+        /// How many days back to count
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
+    /// The most expensive sessions: account, project, turns, tokens and API-rate cost
+    Sessions {
+        /// How many days back to count
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// Only sessions in this project (its short name or its folder)
+        #[arg(long)]
+        project: Option<String>,
+        /// How many sessions to list
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Inspect or rebuild the usage ledger
+    #[command(hide = true)]
+    Ledger {
+        #[command(subcommand)]
+        action: ledger::LedgerAction,
     },
 }
 
@@ -288,6 +313,15 @@ async fn main() -> Result<()> {
                 run_ingest_claude_statusline(&account, chain.as_deref())
             }
         },
+        Some(Commands::Projects { days }) => {
+            ledger::run_projects(cli.config.as_deref(), days, cli.json)
+        }
+        Some(Commands::Sessions {
+            days,
+            project,
+            limit,
+        }) => ledger::run_sessions(cli.config.as_deref(), days, project.as_deref(), limit, cli.json),
+        Some(Commands::Ledger { action }) => ledger::run_ledger(cli.config.as_deref(), action, cli.json),
     }
 }
 

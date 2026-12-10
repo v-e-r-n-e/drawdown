@@ -481,6 +481,100 @@ pub struct DrawdownReport {
     /// Present when Claude Code's default profile (`~/.claude`) is shared by several logins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_shared_profile: Option<ClaudeSharedProfile>,
+    /// Usage by project and by session, and the ledger's history. Serialized as the top-level
+    /// keys `projects`, `sessions` and `ledger`; all three are absent when the ledger is off.
+    #[serde(flatten)]
+    pub breakdown: UsageBreakdown,
+}
+
+/// Usage the totals do not break down, read from the usage ledger (`src/ledger.rs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageBreakdown {
+    /// Every project folder with usage in the last 30 days, most expensive at API rates first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectUsage>,
+    /// The most expensive sessions of the last 7 days at API rates, at most 50.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionUsage>,
+    /// Totals over everything the ledger holds, which reaches back past what the logs keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<LedgerTotals>,
+}
+
+/// One part of a total: a provider (`id` "claude") or an account (`id` "claude-2").
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageSlice {
+    pub id: String,
+    pub label: String,
+    pub total_tokens: u64,
+    pub turns: u64,
+    pub api_rate_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectUsage {
+    /// The folder's last path component, with parent folders added when two projects share it
+    pub name: String,
+    /// The git repository root the sessions ran in, or the working directory itself when it is
+    /// not inside a repository drawdown can find. Empty when the logs recorded no directory.
+    pub path: String,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub turns: u64,
+    pub api_rate_usd: f64,
+    /// This project's part of the API-rate dollars of all projects in the window
+    pub share_pct: f64,
+    /// Time of the last turn in the window (RFC 3339, UTC)
+    pub last_active: String,
+    pub by_provider: Vec<UsageSlice>,
+    pub by_account: Vec<UsageSlice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionUsage {
+    /// The session id the CLI logged (Antigravity: the conversation id)
+    pub id: String,
+    pub provider: Provider,
+    /// The account that ran most of the session's API-rate dollars
+    pub account_id: String,
+    pub account_label: String,
+    /// Display name and folder of the session's project, as in `projects`
+    pub project: String,
+    pub project_path: String,
+    /// First and last turn inside the window (RFC 3339, UTC)
+    pub first_at: String,
+    pub last_at: String,
+    pub turns: u64,
+    pub total_tokens: u64,
+    pub api_rate_usd: f64,
+    /// The model that ran most of the session's API-rate dollars
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LedgerTotals {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_at: Option<String>,
+    pub total_tokens: u64,
+    pub turns: u64,
+    pub api_rate_usd: f64,
+    /// Calendar months (UTC), oldest first
+    pub by_month: Vec<MonthUsage>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MonthUsage {
+    /// "YYYY-MM", UTC
+    pub month: String,
+    pub total_tokens: u64,
+    pub turns: u64,
+    pub api_rate_usd: f64,
+    pub by_provider: Vec<UsageSlice>,
 }
 
 /// Claude Code's default profile, when no tracked account owns it outright. People who log in and

@@ -7,10 +7,14 @@ use crate::config::{load_config, load_history_thinned};
 use crate::display::format_tokens;
 use crate::insight::*;
 use crate::model::{
-    AccountSnapshot, DailyUsagePoint, DrawdownReport, HistoryPoint, LedgerTotals, Provider,
+    AccountSnapshot, CostBasis, DailyUsagePoint, DrawdownReport, HistoryPoint, LedgerTotals, Provider,
 };
 use crate::providers::collect_and_record;
+use crate::records::{RecordEntry, Records};
+use crate::share::ShareSettings;
+use crate::sources::{MatchRule, SourceStatus};
 use crate::windows::{WasteSummary, WasteTotals, WindowRecord};
+use std::collections::BTreeMap;
 use anyhow::Result;
 use chrono::{DateTime, Local};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -58,29 +62,35 @@ impl Pal {
             })
             .unwrap_or(false);
         if truecolor {
-            Pal {
-                ground: Color::Rgb(12, 51, 37),
-                ink: Color::Rgb(243, 242, 219),
-                ink2: Color::Rgb(206, 211, 190),
-                ink3: Color::Rgb(155, 169, 150),
-                rule: Color::Rgb(58, 89, 73),
-                rule2: Color::Rgb(114, 135, 117),
-                fill: Color::Rgb(25, 71, 54),
-                warn: Color::Rgb(250, 216, 62),
-                crit: Color::Rgb(255, 91, 75),
-            }
+            Pal::truecolor()
         } else {
-            Pal {
-                ground: Color::Reset,
-                ink: Color::Reset,
-                ink2: Color::Reset,
-                ink3: Color::DarkGray,
-                rule: Color::DarkGray,
-                rule2: Color::DarkGray,
-                fill: Color::Reset,
-                warn: Color::Yellow,
-                crit: Color::Red,
-            }
+            Pal::plain()
+        }
+    }
+    fn truecolor() -> Self {
+        Pal {
+            ground: Color::Rgb(12, 51, 37),
+            ink: Color::Rgb(243, 242, 219),
+            ink2: Color::Rgb(206, 211, 190),
+            ink3: Color::Rgb(155, 169, 150),
+            rule: Color::Rgb(58, 89, 73),
+            rule2: Color::Rgb(114, 135, 117),
+            fill: Color::Rgb(25, 71, 54),
+            warn: Color::Rgb(250, 216, 62),
+            crit: Color::Rgb(255, 91, 75),
+        }
+    }
+    fn plain() -> Self {
+        Pal {
+            ground: Color::Reset,
+            ink: Color::Reset,
+            ink2: Color::Reset,
+            ink3: Color::DarkGray,
+            rule: Color::DarkGray,
+            rule2: Color::DarkGray,
+            fill: Color::Reset,
+            warn: Color::Yellow,
+            crit: Color::Red,
         }
     }
     fn fg(&self, c: Color) -> Style {
@@ -142,6 +152,10 @@ struct App {
     history: Vec<(i64, HistoryPoint)>,
     /// The `alerts` section of the config, as read with the last reading.
     alert_settings: AlertSettings,
+    /// The `share` section of the config: the handle the records were last shared under.
+    share: Option<ShareSettings>,
+    /// What providers and servers said about the accounts, read with the last reading.
+    said: Said,
     view: View,
     filter: Option<Provider>,
     scroll: usize,
@@ -163,7 +177,14 @@ impl Drop for TerminalGuard {
     }
 }
 
-type Refresh = (DrawdownReport, Vec<(i64, HistoryPoint)>, AlertSettings);
+/// One reading, with what the dashboard keeps beside it.
+struct Refresh {
+    report: DrawdownReport,
+    history: Vec<(i64, HistoryPoint)>,
+    alert_settings: AlertSettings,
+    share: Option<ShareSettings>,
+    said: Said,
+}
 
 pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<()> {
     // Fail before taking over the screen if the config cannot be read.
@@ -182,6 +203,8 @@ pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<
         report: None,
         history: Vec::new(),
         alert_settings: AlertSettings::default(),
+        share: None,
+        said: Said::default(),
         view: View::Overview,
         filter: None,
         scroll: 0,
@@ -199,10 +222,12 @@ pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<
     spawn_refresh(custom_cfg.clone(), tx.clone(), &mut app);
 
     loop {
-        while let Ok((report, history, alert_settings)) = rx.try_recv() {
-            app.report = Some(report);
-            app.history = history;
-            app.alert_settings = alert_settings;
+        while let Ok(r) = rx.try_recv() {
+            app.report = Some(r.report);
+            app.history = r.history;
+            app.alert_settings = r.alert_settings;
+            app.share = r.share;
+            app.said = r.said;
             app.refreshing = false;
             app.last_refresh = Instant::now();
             app.updated = Some(Local::now());
@@ -288,7 +313,8 @@ fn spawn_refresh(custom_cfg: Option<PathBuf>, tx: mpsc::Sender<Refresh>, app: &m
                 .into_iter()
                 .filter_map(|h| parse_ms(&h.ts).map(|t| (t, h)))
                 .collect();
-            let _ = tx.send((report, history, cfg.alerts)).await;
+            let said = said_of(&report);
+            let _ = tx.send(Refresh { report, history, alert_settings: cfg.alerts, share: cfg.share, said }).await;
         }
     });
 }
@@ -617,7 +643,7 @@ fn columns(values: &[u64], bar: usize, gap: usize, h: usize, pal: &Pal) -> Vec<L
     let mut out = Vec::new();
     for r in 0..h {
         let k = h - 1 - r;
-        let label = if r == 0 { format_tokens(max) } else { String::new() };
+        let label = if r == 0 { tokens_in(max, GUTTER - 2) } else { String::new() };
         let mut row = RowB::new().cell_r(&label, GUTTER - 2, pal.fg(pal.ink3)).gap(2);
         let mut cells = String::new();
         for &v in values {
@@ -639,12 +665,35 @@ fn columns(values: &[u64], bar: usize, gap: usize, h: usize, pal: &Pal) -> Vec<L
     out
 }
 
+/// A token count in at most `w` characters, with fewer decimals when it needs them: "830.60M",
+/// "830.6M", "831M".
+fn tokens_in(n: u64, w: usize) -> String {
+    let full = format_tokens(n);
+    if width(&full) <= w || n < 1_000 {
+        return full;
+    }
+    let (v, unit) = match n {
+        1_000_000_000.. => (n as f64 / 1e9, "B"),
+        1_000_000.. => (n as f64 / 1e6, "M"),
+        _ => (n as f64 / 1e3, "K"),
+    };
+    (0..2)
+        .rev()
+        .map(|d| format!("{v:.d$}{unit}"))
+        .find(|s| width(s) <= w)
+        .unwrap_or(full)
+}
+
 /// Tokens per day as columns.
 fn day_chart(days: &[DailyUsagePoint], w: usize, h: usize, pal: &Pal) -> Vec<L> {
     let gutter = GUTTER;
     let room = w.saturating_sub(gutter);
     if days.is_empty() || room < days.len() {
         return vec![Line::from(sp("No usage recorded yet.", pal.fg(pal.ink3)))];
+    }
+    // Thirty days of nothing is one line, not an empty chart.
+    if days.iter().all(|d| d.total_tokens == 0) {
+        return vec![Line::from(sp("No usage recorded in the last 30 days.", pal.fg(pal.ink3)))];
     }
     let (bar, gap) = column_fit(days.len(), room);
     let values: Vec<u64> = days.iter().map(|d| d.total_tokens).collect();
@@ -665,6 +714,481 @@ fn day_chart(days: &[DailyUsagePoint], w: usize, h: usize, pal: &Pal) -> Vec<L> 
             .line(),
     );
     out
+}
+
+/// Styled parts wrapped to `w` as one paragraph: each part keeps its style on whichever line it
+/// falls, and text with no space between two parts is never broken there.
+fn wrap_spans(parts: &[(String, Style)], w: usize) -> Vec<L> {
+    // Units are what lies between spaces: (a space before it, its pieces by style).
+    let mut units: Vec<(bool, Vec<(String, Style)>)> = Vec::new();
+    let mut gap = false;
+    for (text, style) in parts {
+        for ch in text.chars() {
+            if ch == ' ' {
+                gap = true;
+                continue;
+            }
+            if gap || units.is_empty() {
+                units.push((gap && !units.is_empty(), Vec::new()));
+                gap = false;
+            }
+            let pieces = &mut units.last_mut().expect("a unit was just pushed").1;
+            if pieces.last().map(|p| p.1) != Some(*style) {
+                pieces.push((String::new(), *style));
+            }
+            pieces.last_mut().expect("a piece was just pushed").0.push(ch);
+        }
+    }
+    let mut out = Vec::new();
+    let mut row = RowB::new();
+    for (space, pieces) in units {
+        let uw: usize = pieces.iter().map(|p| width(&p.0)).sum();
+        if row.w > 0 && row.w + 1 + uw > w {
+            out.push(std::mem::take(&mut row).line());
+        } else if row.w > 0 && space {
+            row = row.put(" ", pieces[0].1);
+        }
+        for (t, st) in pieces {
+            row = row.put(t, st);
+        }
+    }
+    if row.w > 0 {
+        out.push(row.line());
+    }
+    out
+}
+
+/// A path with the home folder written as `~`.
+fn tilde(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// "1st", "2nd", "11th", "103rd" for any count.
+fn nth(n: u64) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/* ------------------------------------- what api dollars rest on, and what providers said */
+
+/// Dollars as the dashboard writes them, but never "$0" for a few tenths of a cent.
+fn cents(v: f64) -> String {
+    if v > 0.0 && v < 0.005 {
+        "under $0.01".into()
+    } else {
+        usd(v)
+    }
+}
+
+/// What an `api` dollar figure rests on, turn by turn: "$41.20 charged, $3.10 at list price, 12
+/// turns with no price". Empty when no turn is behind it.
+fn basis_text(b: &CostBasis) -> String {
+    let mut parts = Vec::new();
+    if b.logged_turns > 0 {
+        parts.push(format!("{} charged", cents(b.logged_usd)));
+    }
+    if b.configured_turns > 0 {
+        parts.push(format!("{} at the account's own price", cents(b.configured_usd)));
+    }
+    if b.list_turns > 0 {
+        parts.push(format!("{} at list price", cents(b.list_usd)));
+    }
+    if b.unpriced_turns > 0 {
+        parts.push(plural(b.unpriced_turns as usize, "turn with no price", "turns with no price"));
+    }
+    parts.join(", ")
+}
+
+/// The `api` accounts' basis over one span of their usage, added up; None when they have none.
+fn api_basis(report: &DrawdownReport, span: fn(&crate::model::UsageSummary) -> &crate::model::TokenMetrics) -> Option<CostBasis> {
+    let mut out = None;
+    for s in report.accounts.iter().filter(|s| s.account.provider == Provider::Api) {
+        CostBasis::merge(&mut out, &span(&s.usage).cost);
+    }
+    out.filter(|b| b.logged_turns + b.configured_turns + b.list_turns + b.unpriced_turns > 0)
+}
+
+/// The account that carries the raw log sources' turns that no account claims.
+fn is_unassigned(snap: &AccountSnapshot) -> bool {
+    snap.account.id == crate::sources::UNASSIGNED_ID
+}
+
+/// What a provider or a server said about an `api` or `local` account at the last reading: the
+/// report's `accounts[].reported` (docs/connectors.md). Every field but `source` and
+/// `fetched_at` may be absent, and when `error` is there every figure is absent.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+struct Reported {
+    /// "openrouter", "fireworks", "venice" or "metrics"
+    source: String,
+    fetched_at: String,
+    error: Option<String>,
+    balance_usd: Option<f64>,
+    spend_usd: Option<f64>,
+    /// "month", "lifetime" or "since"
+    spend_period: Option<String>,
+    spend_since: Option<String>,
+    logs_usd: Option<f64>,
+    unattributed_usd: Option<f64>,
+    served_tokens: Option<u64>,
+    served_since: Option<String>,
+    logs_tokens: Option<u64>,
+    unattributed_tokens: Option<u64>,
+}
+
+/// Every account's `reported`, by account id, and the month's usage charges by the providers' own
+/// figures (`totals.projection.usage_charges_reported_usd`).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Said {
+    accounts: BTreeMap<String, Reported>,
+    charges_usd: Option<f64>,
+}
+
+/// Reads what the providers said from the report's JSON, so the dashboard shows it as soon as the
+/// report carries it, whatever the Rust types are called. This is the one place to change to read
+/// the typed fields instead (`snap.reported` and `projection.usage_charges_reported_usd`).
+fn said_of(report: &DrawdownReport) -> Said {
+    let accounts = report
+        .accounts
+        .iter()
+        .filter_map(|s| Some((s.account.id.clone(), reported_in(&serde_json::to_value(s).ok()?)?)))
+        .collect();
+    let charges_usd = serde_json::to_value(&report.totals.projection)
+        .ok()
+        .and_then(|p| p.get("usage_charges_reported_usd")?.as_f64());
+    Said { accounts, charges_usd }
+}
+
+/// An account's `reported`, from its snapshot as JSON.
+fn reported_in(snap: &serde_json::Value) -> Option<Reported> {
+    serde_json::from_value(snap.get("reported")?.clone()).ok()
+}
+
+/// "OpenRouter", or "the server" for a metrics URL.
+fn reporter_name(source: &str) -> String {
+    match source {
+        "openrouter" => "OpenRouter".into(),
+        "fireworks" => "Fireworks".into(),
+        "venice" => "Venice".into(),
+        "metrics" => "the server".into(),
+        other => other.to_string(),
+    }
+}
+
+/// What a provider or server said, as the Accounts view's label-and-value lines: the balance, the
+/// provider's spend beside what the logs account for, the tokens a server served beside the
+/// logs, or, when it could not be asked, why.
+fn reported_lines(r: &Reported, now: i64) -> Vec<(&'static str, String)> {
+    let who = reporter_name(&r.source);
+    let metrics = r.source == "metrics";
+    if let Some(e) = &r.error {
+        return vec![(if metrics { "Server" } else { "Provider" }, e.clone())];
+    }
+    let at = parse_ms(&r.fetched_at).map(|t| format!(", at {}", short_time(t, now))).unwrap_or_default();
+    let mut out = Vec::new();
+    if let Some(b) = r.balance_usd {
+        out.push(("Balance", format!("{} left with {who}{at}.", cents(b))));
+    }
+    // What the logs account for, and what is left over: (logs, the rest, and none left over).
+    let against = |logs: String, rest: Option<(String, bool)>| match rest {
+        Some((_, true)) => format!(" The logs account for all of it, {logs}."),
+        Some((rest, false)) => format!(" The logs account for {logs}; {rest} not in them."),
+        None => format!(" The logs account for {logs}."),
+    };
+    if let Some(s) = r.spend_usd {
+        let since = r.spend_since.as_deref().and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+        let period = match (r.spend_period.as_deref(), since) {
+            (Some("month"), _) => " this month".to_string(),
+            (Some("lifetime"), _) => " since the account began".to_string(),
+            (_, Some(d)) => format!(" since {}", d.format("%-d %b")),
+            _ => String::new(),
+        };
+        let mut text = format!("{}{period} by {who}'s count.", cents(s));
+        if let Some(l) = r.logs_usd {
+            let rest = r.unattributed_usd.map(|u| (format!("{} is", cents(u)), u < 0.005));
+            text.push_str(&against(cents(l), rest));
+        }
+        out.push(("Spent", text));
+    }
+    if let Some(n) = r.served_tokens {
+        let since = r.served_since.as_deref().and_then(parse_ms).map(|t| format!(" since {}", short_time(t, now))).unwrap_or_default();
+        let mut text = format!("{} tokens{since} by {who}'s count.", format_tokens(n));
+        if let Some(l) = r.logs_tokens {
+            let rest = r.unattributed_tokens.map(|u| (format!("{} are", format_tokens(u)), u == 0));
+            text.push_str(&against(format_tokens(l), rest));
+        }
+        out.push(("Served", text));
+    }
+    out
+}
+
+/* ------------------------------------------------------------------ records */
+
+/// Rows a record list shows before it says how many more there are.
+const RECORDS_TOP: usize = 12;
+
+fn record_title(e: &RecordEntry) -> String {
+    let class = match e.class.as_deref() {
+        None => return e.title.clone(),
+        Some("to-20") => "up to $20",
+        Some("to-100") => "up to $100",
+        Some("to-200") => "up to $200",
+        Some(_) => "over $200",
+    };
+    format!("{} {class}", e.title)
+}
+
+/// When the record was set, as `drawdown records` writes it: a month still running ends ", so far".
+fn record_period(e: &RecordEntry, today: &str) -> String {
+    let t = crate::records::period_text(&e.start, &e.end);
+    let running = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.succ_opt())
+        .is_some_and(|next| chrono::Datelike::day(&next) != 1);
+    if (e.event == "output_month" || e.event == "return_month") && e.end == today && running {
+        format!("{t}, so far")
+    } else {
+        t
+    }
+}
+
+fn record_providers(ids: &[String]) -> String {
+    ids.iter()
+        .map(|p| Provider::from_str_loose(p).map(provider_name).unwrap_or(p.as_str()).to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// How today stands against a record, where the record says: today's place among all days, or
+/// the streak still running.
+fn record_now(e: &RecordEntry) -> Option<String> {
+    use crate::records::value_text;
+    if let Some(t) = &e.today {
+        let rank = t.rank.filter(|_| t.turns > 0)?;
+        return Some(if rank == 1 {
+            "Today, your biggest day yet".to_string()
+        } else {
+            format!("Today {}, your {} biggest day", value_text(&e.unit, t.value), nth(rank))
+        });
+    }
+    let c = e.current.as_ref()?;
+    let same = c.end == e.end && c.value == e.value;
+    match e.event.as_str() {
+        "streak_days" if same => Some("Still running".into()),
+        "streak_days" => Some(format!("Current streak {}", value_text("days", c.value))),
+        _ if same => None,
+        _ => Some(format!("Latest {}", value_text(&e.unit, c.value))),
+    }
+}
+
+/// The Overview's line about records, in parts (a figure, and what it is), when today holds a
+/// record or is among the three biggest days of a day event. Empty otherwise.
+fn today_parts(r: &Records) -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    for e in &r.entries {
+        let Some(t) = &e.today else {
+            continue;
+        };
+        let Some(rank) = t.rank.filter(|n| *n <= 3 && t.turns > 0) else {
+            continue;
+        };
+        let what = match e.event.as_str() {
+            "output_day" => "of output",
+            "value_day" => "at API rates",
+            "local_output_day" => "on your own hardware",
+            _ => continue,
+        };
+        let place = if rank == 1 { "your biggest day yet".to_string() } else { format!("your {} biggest day", nth(rank)) };
+        parts.push((crate::records::value_text(&e.unit, t.value), format!("{what}, {place}")));
+    }
+    parts
+}
+
+/// The Overview's line about today's records, wrapped to `w`; nothing when today has none.
+fn today_line(r: &Records, w: usize, pal: &Pal) -> Vec<L> {
+    let parts = today_parts(r);
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = vec![("Today so far:".to_string(), pal.fg(pal.ink2))];
+    for (i, (figure, what)) in parts.iter().enumerate() {
+        let end = if i + 1 == parts.len() { "." } else { ";" };
+        spans.push((format!(" {figure}"), pal.bold(pal.ink)));
+        spans.push((format!(" {what}{end}"), pal.fg(pal.ink2)));
+    }
+    wrap_spans(&spans, w)
+}
+
+/// One record as the Usage view lists it.
+struct RecordRow {
+    title: String,
+    value: String,
+    period: String,
+    providers: String,
+    now: Option<String>,
+}
+
+/// The Usage view's records: one row per record, the bold figure the headline blocks use, then a
+/// quiet line for each event that has none yet, and how to share them.
+fn records_section(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
+    let pal = &app.pal;
+    let Some(r) = report.records.as_ref() else {
+        return Vec::new();
+    };
+    let since = r
+        .first_day
+        .as_deref()
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        .map(|d| format!(", since {}", d.format("%-d %b %Y")))
+        .unwrap_or_default();
+    let mut out = section("Records", &format!("Personal bests over everything the ledger holds{since}."), w, pal);
+    if r.entries.is_empty() {
+        let text = "None yet. Each appears once the ledger holds enough to set it; drawdown records says what each one needs.";
+        for l in wrap(text, w) {
+            out.push(Line::from(sp(l, pal.fg(pal.ink3))));
+        }
+        out.push(blank());
+        return out;
+    }
+    let rows: Vec<RecordRow> = r
+        .entries
+        .iter()
+        .take(RECORDS_TOP)
+        .map(|e| RecordRow {
+            title: record_title(e),
+            value: crate::records::value_text(&e.unit, e.value),
+            period: record_period(e, &r.today),
+            providers: record_providers(&e.providers),
+            now: record_now(e),
+        })
+        .collect();
+    let most = |f: fn(&RecordRow) -> usize| rows.iter().map(f).max().unwrap_or(0);
+    let tw = (most(|r| width(&r.title)) + 3).min(46);
+    let vw = most(|r| width(&r.value));
+    let pw = most(|r| width(&r.period));
+    let prw = most(|r| width(&r.providers));
+    let now_w = most(|r| r.now.as_deref().map_or(0, width));
+    // Title, figure and period on one line when they fit; then the providers and how today
+    // stands, on the line or under the period.
+    let base = tw + vw + 3 + pw;
+    let wide = base <= w;
+    let with_providers = wide && base + 3 + prw <= w;
+    let now_inline = with_providers && base + 3 + prw + 3 + now_w <= w;
+    let under = tw + vw + 3;
+    for row in &rows {
+        if wide {
+            let mut line = RowB::new()
+                .cell(&row.title, tw, pal.fg(pal.ink))
+                .cell_r(&row.value, vw, pal.bold(pal.ink))
+                .gap(3)
+                .cell(&row.period, pw, pal.fg(pal.ink2));
+            if with_providers {
+                line = line.gap(3).cell(&row.providers, prw, pal.fg(pal.ink3));
+            }
+            if let (true, Some(now)) = (now_inline, &row.now) {
+                line = line.gap(3).put(now.clone(), pal.fg(pal.ink));
+            }
+            out.push(line.line());
+            if let (false, Some(now)) = (now_inline, &row.now) {
+                out.push(RowB::new().gap(under).put(clip(now, w.saturating_sub(under)), pal.fg(pal.ink)).line());
+            }
+        } else {
+            // The figure at the right edge, beside the title when it fits there and otherwise
+            // beside the period under it; how today stands under that.
+            let value_w = width(&row.value);
+            let period_w = width(&row.period);
+            if width(&row.title) + 2 + value_w <= w {
+                out.push(
+                    RowB::new()
+                        .put(row.title.clone(), pal.fg(pal.ink))
+                        .to(w - value_w)
+                        .put(row.value.clone(), pal.bold(pal.ink))
+                        .line(),
+                );
+                out.push(RowB::new().gap(2).put(clip(&row.period, w.saturating_sub(2)), pal.fg(pal.ink2)).line());
+            } else {
+                for l in wrap(&row.title, w) {
+                    out.push(Line::from(sp(l, pal.fg(pal.ink))));
+                }
+                if 2 + period_w + 2 + value_w <= w {
+                    out.push(
+                        RowB::new()
+                            .gap(2)
+                            .put(row.period.clone(), pal.fg(pal.ink2))
+                            .to(w - value_w)
+                            .put(row.value.clone(), pal.bold(pal.ink))
+                            .line(),
+                    );
+                } else {
+                    out.push(RowB::new().gap(2).put(clip(&row.value, w.saturating_sub(2)), pal.bold(pal.ink)).line());
+                    out.push(RowB::new().gap(2).put(clip(&row.period, w.saturating_sub(2)), pal.fg(pal.ink2)).line());
+                }
+            }
+            if let Some(now) = &row.now {
+                for l in wrap(now, w.saturating_sub(2)) {
+                    out.push(RowB::new().gap(2).put(l, pal.fg(pal.ink)).line());
+                }
+            }
+        }
+    }
+    out.extend(more_line(r.entries.len() - rows.len(), "record", "records", "drawdown records", w, pal));
+
+    // The events with no record yet, each with why, quietly.
+    if !r.absent.is_empty() {
+        out.push(blank());
+        let lead = if wide { tw } else { 2 };
+        for a in &r.absent {
+            let title = crate::records::event(&a.event).map_or(a.event.as_str(), |e| e.title);
+            let text = format!("None yet. {}", a.reason);
+            let mut lines = wrap(&text, w.saturating_sub(lead)).into_iter();
+            if wide {
+                out.push(
+                    RowB::new()
+                        .cell(title, tw, pal.fg(pal.ink3))
+                        .put(lines.next().unwrap_or_default(), pal.fg(pal.ink3))
+                        .line(),
+                );
+            } else {
+                out.push(Line::from(sp(clip(title, w), pal.fg(pal.ink3))));
+            }
+            for l in lines {
+                out.push(RowB::new().gap(lead).put(l, pal.fg(pal.ink3)).line());
+            }
+        }
+    }
+
+    out.push(blank());
+    let (text, cmd) = share_sentence(app.share.as_ref());
+    out.extend(sentence_with_command(&text, cmd, w, pal.fg(pal.ink3), pal.fg(pal.ink)));
+    out.push(blank());
+    out
+}
+
+/// Under the records: the handle they are shared under, or how to share them.
+fn share_sentence(share: Option<&ShareSettings>) -> (String, &'static str) {
+    let handle = share.and_then(|s| s.handle.as_deref()).filter(|h| !h.is_empty());
+    let host = share
+        .and_then(|s| s.board_url.as_deref())
+        .map(|u| u.split("://").last().unwrap_or(u).split('/').next().unwrap_or("").to_string())
+        .filter(|h| !h.is_empty());
+    match (handle, host) {
+        (Some(h), Some(b)) => (format!("Shared on {b} as {h}. To send the latest:"), "drawdown share"),
+        (Some(h), None) => (format!("Shared on the record board as {h}. To send the latest:"), "drawdown share"),
+        _ => (
+            "To put these on a public record board, after seeing exactly what is sent:".to_string(),
+            "drawdown share",
+        ),
+    }
 }
 
 /* -------------------------------------------------------------------- views */
@@ -695,9 +1219,22 @@ fn overview(app: &App, w: usize) -> Vec<L> {
         return loading_lines(app, w);
     };
     let now = now_ms();
+    let mut out = vec![blank()];
+    // API and local accounts have no limits to judge, so with one of them shown alone the
+    // headline is what they used.
+    if let Some(p) = app.filter.filter(|p| p.is_metered()) {
+        let (head, sub) = metered_headline(report, p);
+        out.push(Line::from(sp(head, pal.bold(pal.ink))));
+        for l in wrap(&sub, w.min(92)) {
+            out.push(Line::from(sp(l, pal.fg(pal.ink2))));
+        }
+        out.push(blank());
+        out.extend(recent_alerts(app, report, w, now));
+        out.extend(trio(app, report, w));
+        return out;
+    }
     let v = verdict(app.report.as_ref(), app.filter, now);
     let next = next_lines(report, &v.sub, app.filter);
-    let mut out = vec![blank()];
     for l in wrap(&v.head, w) {
         out.push(Line::from(sp(l, pal.bold(pal.tone(v.tone)))));
     }
@@ -708,9 +1245,17 @@ fn overview(app: &App, w: usize) -> Vec<L> {
     for (text, cmd) in &next.lines {
         out.extend(sentence_with_command(text, cmd, w.min(92), pal.fg(pal.ink2), pal.fg(pal.ink)));
     }
-    if let Some(aside) = v.aside {
+    if let Some(aside) = v.aside.and_then(|_| silent_aside(report, app.filter)) {
         for l in wrap(&aside, w.min(92)) {
             out.push(Line::from(sp(l, pal.fg(pal.ink3))));
+        }
+    }
+    // Records are over every provider, so the line is left out when one is shown alone.
+    if let (None, Some(r)) = (app.filter, report.records.as_ref()) {
+        let line = today_line(r, w.min(92), pal);
+        if !line.is_empty() {
+            out.push(blank());
+            out.extend(line);
         }
     }
     out.push(blank());
@@ -722,6 +1267,54 @@ fn overview(app: &App, w: usize) -> Vec<L> {
     out.extend(recent_alerts(app, report, w, now));
     out.extend(trio(app, report, w));
     out
+}
+
+/// The verdict's note on accounts with no live reading, counting only accounts that could have
+/// one: `api` and `local` accounts have no limits to read.
+fn silent_aside(report: &DrawdownReport, filter: Option<Provider>) -> Option<String> {
+    let silent = real_accounts(report, filter)
+        .iter()
+        .filter(|s| !s.account.provider.is_metered() && s.buckets.is_empty())
+        .count();
+    (silent > 0).then(|| {
+        format!(
+            "{} no live reading, so {} not counted here.",
+            plural(silent, "account has", "accounts have"),
+            if silent == 1 { "it is" } else { "they are" }
+        )
+    })
+}
+
+/// The Overview's headline with only API or only local accounts shown: they have no limits, so
+/// it says what they used this month instead.
+fn metered_headline(report: &DrawdownReport, p: Provider) -> (String, String) {
+    let accounts: Vec<&AccountSnapshot> =
+        real_accounts(report, Some(p)).into_iter().filter(|s| !is_unassigned(s)).collect();
+    let head = format!("{} accounts have no limits.", provider_name(p));
+    let kind = if p == Provider::Api { "API" } else { "local" };
+    if accounts.is_empty() {
+        return (head, format!("No {kind} account is set up. docs/sources.md says how to add one."));
+    }
+    let turns: u64 = accounts.iter().map(|s| s.usage.month_to_date.turns).sum();
+    let tokens: u64 = accounts.iter().map(|s| s.usage.month_to_date.total_tokens).sum();
+    let pr = &report.totals.projection;
+    let sub = match p {
+        Provider::Api if pr.usage_charges_mtd_usd > 0.0 => format!(
+            "{} of usage charges so far this month, over {}; about {} by the month's end.",
+            cents(pr.usage_charges_mtd_usd),
+            plural(turns as usize, "turn", "turns"),
+            usd(pr.usage_charges_projected_usd)
+        ),
+        Provider::Api if turns > 0 => format!("{} so far this month, with no dollar figure.", plural(turns as usize, "turn", "turns")),
+        Provider::Api => "No usage charges so far this month.".into(),
+        _ if turns > 0 => format!(
+            "{} tokens on your own hardware so far this month, over {}.",
+            format_tokens(tokens),
+            plural(turns as usize, "turn", "turns")
+        ),
+        _ => "No turns on your own hardware so far this month.".into(),
+    };
+    (head, sub)
 }
 
 /// What the Overview says under the verdict about which account to use next.
@@ -1048,14 +1641,15 @@ fn trio(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     let t = &report.totals;
     let (p, ts) = (&t.projection, &t.token_spend);
 
+    let (fixed_in, all_fixed) = fixed_words(report);
     let mut month = if p.projected_variable_overage_usd > 0.005 {
         format!(
-            "{} in subscriptions plus about {} of metered use.",
+            "{} {fixed_in} plus about {} of metered use.",
             usd(p.fixed_monthly_subscriptions_usd),
             usd(p.projected_variable_overage_usd)
         )
     } else if p.fixed_monthly_subscriptions_usd > 0.0 {
-        format!("All of it subscriptions. Day {} of {}.", p.day_of_month, p.days_in_month)
+        format!("{all_fixed} Day {} of {}.", p.day_of_month, p.days_in_month)
     } else {
         "No monthly prices are set yet.".to_string()
     };
@@ -1075,9 +1669,15 @@ fn trio(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
         } else {
             format!("That is {} less than paying per token.", usd(worth - paid))
         };
+        // API usage charges count on both sides: say so rather than hide them in the totals.
+        let charges = api_basis(report, |u| &u.last_30d)
+            .map(|b| b.total_usd())
+            .filter(|c| *c > 0.0)
+            .map(|c| format!(" Both include {} of API usage charges.", cents(c)))
+            .unwrap_or_default();
         (
             times(worth / paid),
-            format!("{} of usage at API rates for {} paid. {diff}", usd(worth), usd(paid)),
+            format!("{} of usage at API rates for {} paid. {diff}{charges}", usd(worth), usd(paid)),
         )
     } else if worth > 0.0 {
         (usd(worth), "of usage at API rates. Add what each plan costs to see whether it pays for itself.".into())
@@ -1104,6 +1704,67 @@ fn trio(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     ];
     let mut out = vec![Line::from(sp("━".repeat(w), pal.fg(pal.ink)))];
     out.extend(fact_blocks(facts, w, pal));
+    out
+}
+
+/// How the month's fixed costs are named: "in subscriptions", or, when a `local` account's monthly
+/// cost is among them, "in monthly costs".
+fn fixed_words(report: &DrawdownReport) -> (&'static str, &'static str) {
+    if local_costs(report).is_empty() {
+        ("in subscriptions", "All of it subscriptions.")
+    } else {
+        ("in monthly costs", "All of it fixed monthly costs.")
+    }
+}
+
+/// The `local` accounts with a monthly cost: power, hardware, rent.
+fn local_costs(report: &DrawdownReport) -> Vec<&AccountSnapshot> {
+    real_accounts(report, Some(Provider::Local))
+        .into_iter()
+        .filter(|s| s.effective_monthly_cost_usd > 0.0)
+        .collect()
+}
+
+/// The month's spend line by line, for the Budget view: the subscriptions, the usage charges of
+/// `api` accounts with what they rest on and what the providers say, and each `local` account's
+/// monthly cost. Each line is a name, a figure and a note. Nothing when subscriptions are all
+/// there is, since the headline already says so.
+fn spend_lines(report: &DrawdownReport, said: &Said) -> Vec<(String, String, String)> {
+    let p = &report.totals.projection;
+    let accounts = real_accounts(report, None);
+    let locals = local_costs(report);
+    let has_api = accounts.iter().any(|s| s.account.provider == Provider::Api && !is_unassigned(s))
+        || p.usage_charges_mtd_usd > 0.0;
+    if locals.is_empty() && !has_api {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let local_usd: f64 = locals.iter().map(|s| s.effective_monthly_cost_usd).sum();
+    let plans = accounts
+        .iter()
+        .filter(|s| s.account.provider != Provider::Local && s.effective_monthly_cost_usd > 0.0)
+        .count();
+    if plans > 0 {
+        let subs = (p.fixed_monthly_subscriptions_usd - local_usd).max(0.0);
+        out.push(("Subscriptions".to_string(), usd(subs), format!("{}.", plural(plans, "plan", "plans"))));
+    }
+    if has_api {
+        let mut note = if p.usage_charges_mtd_usd > 0.0 {
+            format!("So far this month; about {} by its end.", usd(p.usage_charges_projected_usd))
+        } else {
+            "None so far this month.".to_string()
+        };
+        if let Some(b) = p.usage_charges_basis.as_ref().map(basis_text).filter(|t| !t.is_empty()) {
+            note.push_str(&format!(" {}.", capitalised(&b)));
+        }
+        if let Some(r) = said.charges_usd {
+            note.push_str(&format!(" The providers' own figure is {}.", cents(r)));
+        }
+        out.push(("Usage charges".to_string(), cents(p.usage_charges_mtd_usd), note));
+    }
+    for s in locals {
+        out.push((s.account.label.clone(), usd(s.effective_monthly_cost_usd), "A month, for your own hardware.".to_string()));
+    }
     out
 }
 
@@ -1505,64 +2166,106 @@ fn budget_view(app: &App, w: usize) -> Vec<L> {
 
     out.extend(section("This month", &format!("Day {} of {}.", p.day_of_month, p.days_in_month), w, pal));
     out.push(Line::from(sp(usd(p.projected_monthly_spend_usd), pal.bold(pal.ink))));
+    let (fixed_in, all_fixed) = fixed_words(report);
     let note = if p.projected_variable_overage_usd > 0.005 {
         format!(
-            "{} in subscriptions plus about {} of metered use. {} a year at this rate.",
+            "{} {fixed_in} plus about {} of metered use. {} a year at this rate.",
             usd(p.fixed_monthly_subscriptions_usd),
             usd(p.projected_variable_overage_usd),
             usd(p.projected_annual_spend_usd)
         )
+    } else if p.projected_monthly_spend_usd < 0.005 {
+        "Nothing paid this month: no account has a price set.".to_string()
     } else {
-        format!("All of it subscriptions. {} a year at this rate.", usd(p.projected_annual_spend_usd))
+        format!("{all_fixed} {} a year at this rate.", usd(p.projected_annual_spend_usd))
     };
-    out.push(Line::from(sp(note, pal.fg(pal.ink2))));
-    out.push(blank());
-
-    out.extend(section("Subscriptions", "What each account costs and when it renews.", w, pal));
-    let nw = (w / 4).clamp(14, 28);
-    let pw = (w / 5).clamp(10, 22);
-    let head = pal.fg(pal.ink3);
-    out.push(
-        RowB::new()
-            .cell("Account", nw, head)
-            .cell("Plan", pw, head)
-            .cell_r("Per month", 11, head)
-            .gap(4)
-            .cell("Renews", 22, head)
-            .cell("Card", w.saturating_sub(nw + pw + 37), head)
-            .line(),
-    );
-    out.push(hairline(w, pal));
-    for snap in real_accounts(report, app.filter) {
-        let renews = snap.account.renewal_day.or(snap.detected_renewal_day);
-        let due = p.upcoming_renewals.iter().find(|r| r.account_id == snap.account.id);
-        let renew_text = match (renews, due) {
-            (Some(d), Some(r)) if r.days_until == 0 => format!("the {}, today", ordinal(d)),
-            (Some(d), Some(r)) => format!("the {}, in {}", ordinal(d), plural(r.days_until.max(0) as usize, "day", "days")),
-            (Some(d), None) => format!("the {}", ordinal(d)),
-            _ => "—".into(),
-        };
-        let cost = if snap.effective_monthly_cost_usd > 0.0 {
-            usd(snap.effective_monthly_cost_usd)
-        } else {
-            "—".into()
-        };
-        out.push(
-            RowB::new()
-                .cell(&snap.account.label, nw, pal.bold(pal.ink))
-                .cell(&plan_of(snap), pw, pal.fg(pal.ink2))
-                .cell_r(&cost, 11, pal.fg(pal.ink))
-                .gap(4)
-                .cell(&renew_text, 22, pal.fg(pal.ink2))
-                .cell(
-                    snap.account.payment_method.as_deref().unwrap_or(""),
-                    w.saturating_sub(nw + pw + 37),
-                    pal.fg(pal.ink3),
-                )
-                .line(),
-        );
+    for l in wrap(&note, w) {
+        out.push(Line::from(sp(l, pal.fg(pal.ink2))));
     }
     out.push(blank());
+    let nw = (w / 4).clamp(14, 28);
+    let pw = (w / 5).clamp(10, 22);
+    // The month's spend line by line, in the Subscriptions table's columns: a name, the figure
+    // under "Per month", and a note where the renewal would be.
+    let lines = spend_lines(report, &app.said);
+    if !lines.is_empty() {
+        let fig = lines.iter().map(|l| width(&l.1)).max().unwrap_or(0).max(11);
+        let (lead, narrow) = if w >= nw + pw + fig + 4 + 24 { (nw + pw, false) } else { (nw.min(16), true) };
+        for (name, figure, note) in &lines {
+            let row = RowB::new().cell(name, lead, pal.bold(pal.ink)).cell_r(figure, fig, pal.fg(pal.ink));
+            let at = row.w + 4;
+            let room = w.saturating_sub(at);
+            if narrow && room < 24 {
+                out.push(row.line());
+                for l in wrap(note, w.saturating_sub(2)) {
+                    out.push(RowB::new().gap(2).put(l, pal.fg(pal.ink3)).line());
+                }
+                continue;
+            }
+            let mut notes = wrap(note, room).into_iter();
+            out.push(row.gap(4).put(notes.next().unwrap_or_default(), pal.fg(pal.ink3)).line());
+            for l in notes {
+                out.push(RowB::new().gap(at).put(l, pal.fg(pal.ink3)).line());
+            }
+        }
+        out.push(blank());
+    }
+
+    // Plans with a fixed price: an API account billed only per token, and a local account (its
+    // cost is a line of its own above), are not subscriptions.
+    let subs: Vec<&AccountSnapshot> = real_accounts(report, app.filter)
+        .into_iter()
+        .filter(|s| match s.account.provider {
+            Provider::Local => false,
+            Provider::Api => s.effective_monthly_cost_usd > 0.0,
+            _ => true,
+        })
+        .collect();
+    let head = pal.fg(pal.ink3);
+    if !subs.is_empty() {
+        out.extend(section("Subscriptions", "What each account costs and when it renews.", w, pal));
+        out.push(
+            RowB::new()
+                .cell("Account", nw, head)
+                .cell("Plan", pw, head)
+                .cell_r("Per month", 11, head)
+                .gap(4)
+                .cell("Renews", 22, head)
+                .cell("Card", w.saturating_sub(nw + pw + 37), head)
+                .line(),
+        );
+        out.push(hairline(w, pal));
+        for snap in subs {
+            let renews = snap.account.renewal_day.or(snap.detected_renewal_day);
+            let due = p.upcoming_renewals.iter().find(|r| r.account_id == snap.account.id);
+            let renew_text = match (renews, due) {
+                (Some(d), Some(r)) if r.days_until == 0 => format!("the {}, today", ordinal(d)),
+                (Some(d), Some(r)) => format!("the {}, in {}", ordinal(d), plural(r.days_until.max(0) as usize, "day", "days")),
+                (Some(d), None) => format!("the {}", ordinal(d)),
+                _ => "—".into(),
+            };
+            let cost = if snap.effective_monthly_cost_usd > 0.0 {
+                usd(snap.effective_monthly_cost_usd)
+            } else {
+                "—".into()
+            };
+            out.push(
+                RowB::new()
+                    .cell(&snap.account.label, nw, pal.bold(pal.ink))
+                    .cell(&plan_of(snap), pw, pal.fg(pal.ink2))
+                    .cell_r(&cost, 11, pal.fg(pal.ink))
+                    .gap(4)
+                    .cell(&renew_text, 22, pal.fg(pal.ink2))
+                    .cell(
+                        snap.account.payment_method.as_deref().unwrap_or(""),
+                        w.saturating_sub(nw + pw + 37),
+                        pal.fg(pal.ink3),
+                    )
+                    .line(),
+            );
+        }
+        out.push(blank());
+    }
 
     out.extend(section(
         "Paid against API rates",
@@ -1573,43 +2276,17 @@ fn budget_view(app: &App, w: usize) -> Vec<L> {
         w,
         pal,
     ));
-    out.push(
-        RowB::new()
-            .cell("Provider", nw, head)
-            .cell_r("Paid", 12, head)
-            .cell_r("At API rates", 16, head)
-            .cell_r("Value", 10, head)
-            .cell_r("Tokens", 12, head)
-            .line(),
-    );
-    out.push(hairline(w, pal));
-    let value = |paid: f64, worth: f64| if paid > 0.0 && worth > 0.0 { times(worth / paid) } else { "—".into() };
-    for r in &t.by_provider {
-        if app.filter.is_some_and(|f| f != r.provider) {
-            continue;
-        }
-        out.push(
-            RowB::new()
-                .cell(provider_name(r.provider), nw, pal.bold(pal.ink))
-                .cell_r(&usd(r.actual_spend_30d_usd), 12, pal.fg(pal.ink2))
-                .cell_r(&usd(r.api_equiv_30d_usd), 16, pal.fg(pal.ink))
-                .cell_r(&value(r.actual_spend_30d_usd, r.api_equiv_30d_usd), 10, pal.fg(pal.ink))
-                .cell_r(&format_tokens(r.tokens_30d), 12, pal.fg(pal.ink2))
-                .line(),
-        );
-    }
-    if app.filter.is_none() {
-        let ts = &t.token_spend;
-        out.push(hairline(w, pal));
-        out.push(
-            RowB::new()
-                .cell("All", nw, pal.bold(pal.ink))
-                .cell_r(&usd(ts.actual_spend_30d_usd), 12, pal.bold(pal.ink))
-                .cell_r(&usd(ts.api_rate_30d_usd), 16, pal.bold(pal.ink))
-                .cell_r(&value(ts.actual_spend_30d_usd, ts.api_rate_30d_usd), 10, pal.bold(pal.ink))
-                .cell_r(&format_tokens(ts.last_30d.total_tokens), 12, pal.bold(pal.ink))
-                .line(),
-        );
+    // A provider with neither usage nor spend in the 30 days has nothing to compare.
+    let rows: Vec<&crate::model::ProviderRollup> = t
+        .by_provider
+        .iter()
+        .filter(|r| app.filter.is_none_or(|f| f == r.provider))
+        .filter(|r| r.tokens_30d > 0 || r.actual_spend_30d_usd > 0.0 || r.api_equiv_30d_usd > 0.0)
+        .collect();
+    if rows.is_empty() {
+        out.push(Line::from(sp("No usage and nothing paid in the last 30 days.", head)));
+    } else {
+        out.extend(paid_table(app, report, &rows, nw, w));
     }
     out.push(blank());
 
@@ -1630,6 +2307,80 @@ fn budget_view(app: &App, w: usize) -> Vec<L> {
     out
 }
 
+/// What each provider's last 30 days were paid and would have cost per token, and the total.
+fn paid_table(app: &App, report: &DrawdownReport, rows: &[&crate::model::ProviderRollup], nw: usize, w: usize) -> Vec<L> {
+    let pal = &app.pal;
+    let t = &report.totals;
+    let head = pal.fg(pal.ink3);
+    // Paid, At API rates, Value and Tokens; tokens go first on a narrow terminal, then value.
+    // With only API or local usage in view, the columns they leave empty go.
+    let subscribed = rows.iter().any(|r| !r.provider.is_metered());
+    let priced = rows.iter().any(|r| r.provider != Provider::Local);
+    let cols = [
+        (12, 0),
+        if priced { (16, 1) } else { (0, 99) },
+        if subscribed { (10, 2) } else { (0, 99) },
+        (12, 3),
+    ];
+    let (nw, keep) = table_fit(w, 10, nw, &cols);
+    let row_of = |name: &str, figures: [String; 4], name_style: Style, styles: [Style; 4]| -> L {
+        let mut row = RowB::new().cell(name, nw, name_style);
+        for i in 0..4 {
+            if keep[i] && cols[i].0 > 0 {
+                row = row.cell_r(&figures[i], cols[i].0, styles[i]);
+            }
+        }
+        row.line()
+    };
+    let mut out = vec![
+        row_of("Provider", ["Paid", "At API rates", "Value", "Tokens"].map(String::from), head, [head; 4]),
+        hairline(w, pal),
+    ];
+    let value = |paid: f64, worth: f64| if paid > 0.0 && worth > 0.0 { times(worth / paid) } else { "—".into() };
+    for r in rows {
+        // Local turns have no dollar figure: what they would cost is not shown as $0.
+        let local = r.provider == Provider::Local;
+        let worth = if local { String::new() } else { usd(r.api_equiv_30d_usd) };
+        // Paying per token is paying the API rate: a multiple of it says nothing.
+        let times_text = if r.provider.is_metered() { String::new() } else { value(r.actual_spend_30d_usd, r.api_equiv_30d_usd) };
+        out.push(row_of(
+            provider_name(r.provider),
+            [usd(r.actual_spend_30d_usd), worth, times_text, format_tokens(r.tokens_30d)],
+            pal.bold(pal.ink),
+            [pal.fg(pal.ink2), pal.fg(pal.ink), pal.fg(pal.ink), pal.fg(pal.ink2)],
+        ));
+        // An API service's dollars are what it charged, on both sides: say what they rest on.
+        let note = match r.provider {
+            Provider::Api => api_basis(report, |u| &u.last_30d)
+                .map(|b| format!("What the usage cost: {}.", basis_text(&b))),
+            Provider::Local => Some("Your own hardware: its monthly cost, and no per-token price.".to_string()),
+            _ => None,
+        };
+        if let Some(note) = note {
+            let indent = if w >= nw + 30 { nw } else { 2 };
+            for l in wrap(&note, w.saturating_sub(indent)) {
+                out.push(RowB::new().gap(indent).put(l, pal.fg(pal.ink3)).line());
+            }
+        }
+    }
+    if app.filter.is_none() {
+        let ts = &t.token_spend;
+        out.push(hairline(w, pal));
+        out.push(row_of(
+            "All",
+            [
+                usd(ts.actual_spend_30d_usd),
+                usd(ts.api_rate_30d_usd),
+                value(ts.actual_spend_30d_usd, ts.api_rate_30d_usd),
+                format_tokens(ts.last_30d.total_tokens),
+            ],
+            pal.bold(pal.ink),
+            [pal.bold(pal.ink); 4],
+        ));
+    }
+    out
+}
+
 fn usage_view(app: &App, w: usize) -> Vec<L> {
     let pal = &app.pal;
     let Some(report) = app.report.as_ref() else {
@@ -1640,12 +2391,22 @@ fn usage_view(app: &App, w: usize) -> Vec<L> {
     let head = pal.fg(pal.ink3);
     let mut out = vec![blank()];
 
-    out.extend(section("Last 30 days", "Counted from each CLI's own session logs on this machine.", w, pal));
+    let caption = if report.sources.is_empty() {
+        "Counted from each CLI's own session logs on this machine."
+    } else {
+        "Counted from each CLI's own session logs and your log sources, on this machine."
+    };
+    out.extend(section("Last 30 days", caption, w, pal));
     out.push(Line::from(sp(format!("{} tokens", format_tokens(m.total_tokens)), pal.bold(pal.ink))));
-    out.push(Line::from(sp(
-        format!("{} at API rates over {} turns.", usd(ts.api_rate_30d_usd), commas(m.turns)),
-        pal.fg(pal.ink2),
-    )));
+    // API usage charges are in the dollar figure: say how much, and what it rests on.
+    let charged = api_basis(report, |u| &u.last_30d)
+        .filter(|b| b.total_usd() > 0.0)
+        .map(|b| format!(" {} of it is API usage charges: {}.", cents(b.total_usd()), basis_text(&b)))
+        .unwrap_or_default();
+    let note = format!("{} at API rates over {} turns.{charged}", usd(ts.api_rate_30d_usd), commas(m.turns));
+    for l in wrap(&note, w) {
+        out.push(Line::from(sp(l, pal.fg(pal.ink2))));
+    }
     out.push(blank());
     let total = m.total_tokens.max(1) as f64;
     let barw = w.saturating_sub(16 + 10 + 8 + 4 + 44).clamp(10, 48);
@@ -1670,76 +2431,124 @@ fn usage_view(app: &App, w: usize) -> Vec<L> {
     }
     out.push(blank());
 
+    out.extend(records_section(app, report, w));
+
     out.extend(section("Day by day", "Tokens per day, all accounts.", w, pal));
     out.extend(day_chart(&ts.daily_30d, w, 8, pal));
     out.push(blank());
 
     out.extend(section("By model", "", w, pal));
     let mw = (w / 3).clamp(18, 36);
-    let sharew = w.saturating_sub(mw + 12 + 14 + 10 + 8 + 4).clamp(8, 40);
-    out.push(
-        RowB::new()
-            .cell("Model", mw, head)
-            .cell_r("Tokens", 12, head)
-            .cell_r("At API rates", 14, head)
-            .cell_r("Turns", 10, head)
-            .cell_r("Share", 8, head)
-            .line(),
-    );
-    out.push(hairline(w, pal));
+    // Tokens, At API rates, Turns, Share and its meter; on a narrow terminal the meter goes
+    // first, then the turns.
+    let model_cols = [(12, 1), (14, 0), (10, 3), (8, 2), (2 + 8, 4)];
+    let (nw, keep) = table_fit(w, 14, mw, &model_cols);
+    let used: usize = nw + model_cols.iter().zip(&keep).take(4).filter(|(_, k)| **k).map(|(c, _)| c.0).sum::<usize>();
+    let sharew = w.saturating_sub(used + 4).clamp(8, 40);
+    if ts.by_model_30d.is_empty() {
+        out.push(Line::from(sp("No usage recorded in the last 30 days.", pal.fg(pal.ink3))));
+    } else {
+        let mut h = RowB::new().cell("Model", nw, head);
+        for (i, text) in ["Tokens", "At API rates", "Turns", "Share"].into_iter().enumerate() {
+            if keep[i] {
+                h = h.cell_r(text, model_cols[i].0, head);
+            }
+        }
+        out.push(h.line());
+        out.push(hairline(w, pal));
+    }
+    let local = local_models(report);
     for row in ts.by_model_30d.iter().take(12) {
-        out.push(
-            RowB::new()
-                .cell(&row.model, mw, pal.bold(pal.ink))
-                .cell_r(&format_tokens(row.total_tokens), 12, pal.fg(pal.ink))
-                .cell_r(&usd(row.api_rate_usd), 14, pal.fg(pal.ink))
-                .cell_r(&commas(row.turns), 10, pal.fg(pal.ink2))
-                .cell_r(
-                    &if row.share_of_api_spend_pct > 0.0 && row.share_of_api_spend_pct < 0.5 {
-                        "<1%".to_string()
-                    } else {
-                        format!("{:.0}%", row.share_of_api_spend_pct)
-                    },
-                    8,
-                    pal.fg(pal.ink2),
-                )
-                .gap(2)
-                .extend(meter(row.share_of_api_spend_pct / 100.0, sharew, pal.ink, pal))
-                .line(),
-        );
+        // A model run only on your own hardware has no dollar figure, rather than $0.
+        let priced = row.api_rate_usd > 0.0 || !local.contains(&row.model);
+        let mut line = RowB::new().cell(&row.model, nw, pal.bold(pal.ink));
+        if keep[0] {
+            line = line.cell_r(&format_tokens(row.total_tokens), 12, pal.fg(pal.ink));
+        }
+        if keep[1] {
+            line = line.cell_r(if priced { usd(row.api_rate_usd) } else { String::new() }.as_str(), 14, pal.fg(pal.ink));
+        }
+        if keep[2] {
+            line = line.cell_r(&commas(row.turns), 10, pal.fg(pal.ink2));
+        }
+        if priced {
+            if keep[3] {
+                line = line.cell_r(&share_text(row.share_of_api_spend_pct), 8, pal.fg(pal.ink2));
+            }
+            if keep[4] {
+                line = line.gap(2).extend(meter(row.share_of_api_spend_pct / 100.0, sharew, pal.ink, pal));
+            }
+        } else {
+            // In line with the meters, or just after the last figure when they are gone.
+            let gap = if keep[3] { 8 + 2 } else { 2 };
+            if w > line.w + gap + 8 {
+                let room = w - line.w - gap;
+                line = line.gap(gap).put(clip("your own hardware", room), pal.fg(pal.ink3));
+            }
+        }
+        out.push(line.line());
     }
     out.push(blank());
 
     out.extend(section("By account", "", w, pal));
-    out.push(
-        RowB::new()
-            .cell("Account", mw, head)
-            .cell_r("Tokens", 12, head)
-            .cell_r("At API rates", 14, head)
-            .cell_r("Turns", 10, head)
-            .cell_r("Today", 10, head)
-            .line(),
-    );
-    out.push(hairline(w, pal));
+    let money = Money::of(app.filter);
+    // Tokens, the dollars, Turns, Today, and the provider; the provider goes first, as the
+    // view's filter may already say it.
+    let acc_cols = [(12, 1), if money == Money::None { (0, 99) } else { (14, 0) }, (10, 3), (10, 2), (3 + 11, 4)];
+    let (nw, keep) = table_fit(w, 14, mw, &acc_cols);
     let mut rows: Vec<&AccountSnapshot> = report
         .accounts
         .iter()
         .filter(|s| app.filter.is_none_or(|p| p == s.account.provider))
         .collect();
+    if rows.is_empty() {
+        out.push(Line::from(sp("No account to show. Add one with: drawdown connect", head)));
+    } else {
+        let mut h = RowB::new().cell("Account", nw, head);
+        for (i, text) in ["Tokens", money.head(), "Turns", "Today"].into_iter().enumerate() {
+            if keep[i] && acc_cols[i].0 > 0 {
+                h = h.cell_r(text, acc_cols[i].0, head);
+            }
+        }
+        out.push(h.line());
+        out.push(hairline(w, pal));
+    }
     rows.sort_by(|a, b| b.usage.last_30d.total_tokens.cmp(&a.usage.last_30d.total_tokens));
     for snap in rows {
         let u = &snap.usage;
-        out.push(
-            RowB::new()
-                .cell(&snap.account.label, mw, pal.bold(pal.ink))
-                .cell_r(&format_tokens(u.last_30d.total_tokens), 12, pal.fg(pal.ink))
-                .cell_r(&usd(u.last_30d.estimated_api_value_usd), 14, pal.fg(pal.ink))
-                .cell_r(&commas(u.last_30d.turns), 10, pal.fg(pal.ink2))
-                .cell_r(&format_tokens(u.today.total_tokens), 10, pal.fg(pal.ink2))
-                .gap(3)
-                .put(provider_name(snap.account.provider), pal.fg(pal.ink3))
-                .line(),
-        );
+        // Local turns and turns no account claims have no dollar figure: nothing, not $0.
+        let dollars = match snap.account.provider {
+            Provider::Local => String::new(),
+            Provider::Api if is_unassigned(snap) => String::new(),
+            _ => cents(u.last_30d.estimated_api_value_usd),
+        };
+        let mut row = RowB::new().cell(&snap.account.label, nw, pal.bold(pal.ink));
+        if keep[0] {
+            row = row.cell_r(&format_tokens(u.last_30d.total_tokens), 12, pal.fg(pal.ink));
+        }
+        if keep[1] && money != Money::None {
+            row = row.cell_r(&dollars, 14, pal.fg(pal.ink));
+        }
+        if keep[2] {
+            row = row.cell_r(&commas(u.last_30d.turns), 10, pal.fg(pal.ink2));
+        }
+        if keep[3] {
+            row = row.cell_r(&format_tokens(u.today.total_tokens), 10, pal.fg(pal.ink2));
+        }
+        if keep[4] {
+            row = row.gap(3).put(provider_name(snap.account.provider), pal.fg(pal.ink3));
+        }
+        out.push(row.line());
+        // An API account's dollars are what the usage cost: say what that rests on.
+        if let Some(b) = u.last_30d.cost.as_ref().filter(|_| snap.account.provider == Provider::Api && keep[1]) {
+            let text = basis_text(b);
+            if !text.is_empty() {
+                let indent = if w >= nw + 30 { nw } else { 2 };
+                for l in wrap(&format!("{}.", capitalised(&text)), w.saturating_sub(indent)) {
+                    out.push(RowB::new().gap(indent).put(l, pal.fg(pal.ink3)).line());
+                }
+            }
+        }
     }
     out.push(blank());
     let now = now_ms();
@@ -1747,6 +2556,49 @@ fn usage_view(app: &App, w: usize) -> Vec<L> {
     out.extend(by_session(app, report, w, now));
     out.extend(by_month(app, report, w));
     out
+}
+
+/// Models that ran on a `local` account in the last 30 days: their turns have no dollar figure.
+fn local_models(report: &DrawdownReport) -> Vec<String> {
+    report
+        .accounts
+        .iter()
+        .filter(|s| s.account.provider == Provider::Local)
+        .flat_map(|s| s.usage.by_model_30d.keys().cloned())
+        .collect()
+}
+
+/// What the dollar columns of the usage tables show for the provider in view: the API-rate
+/// value, what `api` usage cost, or nothing for `local` turns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Money {
+    ApiRates,
+    Cost,
+    None,
+}
+
+impl Money {
+    fn of(filter: Option<Provider>) -> Money {
+        match filter {
+            Some(Provider::Api) => Money::Cost,
+            Some(Provider::Local) => Money::None,
+            _ => Money::ApiRates,
+        }
+    }
+    fn head(self) -> &'static str {
+        match self {
+            Money::Cost => "Cost",
+            _ => "At API rates",
+        }
+    }
+    /// "most expensive at API rates first", in the tables' captions.
+    fn order(self) -> &'static str {
+        match self {
+            Money::ApiRates => "most expensive at API rates first",
+            Money::Cost => "most expensive first, at what the usage cost",
+            Money::None => "most tokens first",
+        }
+    }
 }
 
 /// A table's first column, which takes what room is left between `min` and `max`, and the rest,
@@ -1837,6 +2689,9 @@ struct ProjectRow {
     /// Only when every provider is shown: the project's last turn on any of them.
     last: Option<i64>,
     accounts: Vec<String>,
+    /// False when all of it ran on your own hardware (or no account claimed it), so it has no
+    /// dollar figure at all.
+    priced: bool,
 }
 
 /// The projects to list, most expensive first. With one provider shown, each project's figures are
@@ -1854,6 +2709,7 @@ fn project_rows(report: &DrawdownReport, filter: Option<Provider>) -> Vec<Projec
                 share: p.share_pct,
                 last: parse_ms(&p.last_active),
                 accounts: p.by_account.iter().map(|a| a.label.clone()).collect(),
+                priced: p.api_rate_usd > 0.0 || p.by_provider.iter().any(|s| s.id != "local" && s.id != "unassigned"),
             })
             .collect();
     };
@@ -1874,9 +2730,19 @@ fn project_rows(report: &DrawdownReport, filter: Option<Provider>) -> Vec<Projec
                     .filter(|a| provider_of(report, &a.id) == Some(f))
                     .map(|a| a.label.clone())
                     .collect(),
+                priced: f != Provider::Local,
             })
         })
         .collect();
+    // Local turns have no dollars, so their shares are of tokens.
+    if Money::of(filter) == Money::None {
+        let total: u64 = rows.iter().map(|r| r.tokens).sum();
+        for r in &mut rows {
+            r.share = if total > 0 { r.tokens as f64 / total as f64 * 100.0 } else { 0.0 };
+        }
+        rows.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+        return rows;
+    }
     let total: f64 = rows.iter().map(|r| r.usd).sum();
     for r in &mut rows {
         r.share = if total > 0.0 { r.usd / total * 100.0 } else { 0.0 };
@@ -1891,10 +2757,13 @@ const TOP: usize = 12;
 fn by_project(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
     let pal = &app.pal;
     let head = pal.fg(pal.ink3);
-    let mut out = section("By project", "The last 30 days, most expensive at API rates first.", w, pal);
+    let money = Money::of(app.filter);
+    let mut out = section("By project", &format!("The last 30 days, {}.", money.order()), w, pal);
     let rows = project_rows(report, app.filter);
     if rows.is_empty() {
-        out.push(Line::from(sp("No usage recorded in a project folder in the last 30 days.", head)));
+        for l in wrap("No usage recorded in a project folder in the last 30 days.", w) {
+            out.push(Line::from(sp(l, head)));
+        }
         out.push(blank());
         return out;
     }
@@ -1905,7 +2774,7 @@ fn by_project(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> 
     // when the project was last active, and which accounts ran it.
     let cols = [
         (12, 1),
-        (14, 0),
+        if money == Money::None { (0, 99) } else { (14, 0) },
         (10, 5),
         (8, 2),
         (2 + 14, 6),
@@ -1921,7 +2790,7 @@ fn by_project(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> 
     let mut h = RowB::new().cell("Project", nw, head);
     for (i, (text, right)) in [
         ("Tokens", true),
-        ("At API rates", true),
+        (money.head(), true),
         ("Turns", true),
         ("Share", true),
         ("", false),
@@ -1948,17 +2817,19 @@ fn by_project(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> 
         if keep[0] {
             row = row.cell_r(&format_tokens(r.tokens), 12, pal.fg(pal.ink));
         }
-        if keep[1] {
-            row = row.cell_r(&usd(r.usd), 14, pal.fg(pal.ink));
+        // A share of the dollars means nothing for a project with none.
+        let has_share = r.priced || money == Money::None;
+        if keep[1] && money != Money::None {
+            row = row.cell_r(if r.priced { cents(r.usd) } else { String::new() }.as_str(), 14, pal.fg(pal.ink));
         }
         if keep[2] {
             row = row.cell_r(&commas(r.turns), 10, pal.fg(pal.ink2));
         }
         if keep[3] {
-            row = row.cell_r(&share_text(r.share), 8, pal.fg(pal.ink2));
+            row = row.cell_r(if has_share { share_text(r.share) } else { String::new() }.as_str(), 8, pal.fg(pal.ink2));
         }
         if keep[4] {
-            row = row.gap(2).extend(meter(r.share / 100.0, 14, pal.ink, pal));
+            row = if has_share { row.gap(2).extend(meter(r.share / 100.0, 14, pal.ink, pal)) } else { row.gap(16) };
         }
         if keep[5] && with_last {
             let last = r.last.map(|t| short_time(t, now)).unwrap_or_default();
@@ -1977,8 +2848,9 @@ fn by_project(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> 
 fn by_session(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
     let pal = &app.pal;
     let head = pal.fg(pal.ink3);
-    let mut out = section("Sessions", "The last 7 days, most expensive at API rates first.", w, pal);
-    let rows: Vec<&crate::model::SessionUsage> = report
+    let money = Money::of(app.filter);
+    let mut out = section("Sessions", &format!("The last 7 days, {}.", money.order()), w, pal);
+    let mut rows: Vec<&crate::model::SessionUsage> = report
         .breakdown
         .sessions
         .iter()
@@ -1989,10 +2861,14 @@ fn by_session(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> 
         out.push(blank());
         return out;
     }
+    if money == Money::None {
+        rows.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+    }
     let shown = &rows[..rows.len().min(TOP)];
     let mw = (w / 3).clamp(18, 36);
     let accw = shown.iter().map(|s| width(&s.account_label)).max().unwrap_or(0).clamp(8, 24);
-    let cols = [(12, 1), (14, 0), (10, 5), (3 + 10, 2), (3 + accw, 3), (3 + 16, 4)];
+    let dollars = if money == Money::None { (0, 99) } else { (14, 0) };
+    let cols = [(12, 1), dollars, (10, 5), (3 + 10, 2), (3 + accw, 3), (3 + 16, 4)];
     let longest = shown.iter().map(|s| width(&s.project)).max().unwrap_or(0);
     let models = shown.iter().map(|s| width(&s.model)).max().unwrap_or(0).min(32);
     let natural: usize = cols[..5].iter().map(|c| c.0).sum::<usize>() + 3 + models;
@@ -2000,9 +2876,9 @@ fn by_session(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> 
     let (nw, keep) = table_fit(w, lo, hi, &cols);
     let modelw = w.saturating_sub(nw + cols.iter().zip(&keep).take(5).filter(|(_, k)| **k).map(|(c, _)| c.0).sum::<usize>() + 3);
     let mut h = RowB::new().cell("Project", nw, head);
-    let heads = ["Tokens", "At API rates", "Turns", "Last turn", "Account", "Model"];
+    let heads = ["Tokens", money.head(), "Turns", "Last turn", "Account", "Model"];
     for (i, text) in heads.into_iter().enumerate() {
-        if !keep[i] {
+        if !keep[i] || cols[i].0 == 0 {
             continue;
         }
         h = match i {
@@ -2018,8 +2894,10 @@ fn by_session(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> 
         if keep[0] {
             row = row.cell_r(&format_tokens(s.total_tokens), 12, pal.fg(pal.ink));
         }
-        if keep[1] {
-            row = row.cell_r(&usd(s.api_rate_usd), 14, pal.fg(pal.ink));
+        if keep[1] && money != Money::None {
+            // A session on your own hardware has no dollar figure in a mixed list either.
+            let d = if s.provider == Provider::Local { String::new() } else { cents(s.api_rate_usd) };
+            row = row.cell_r(&d, 14, pal.fg(pal.ink));
         }
         if keep[2] {
             row = row.cell_r(&commas(s.turns), 10, pal.fg(pal.ink2));
@@ -2116,13 +2994,25 @@ fn by_month(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
         format!("Tokens per month since {first}, kept after the logs are gone.")
     };
     let mut out = section("By month", &caption, w, pal);
+    let money = Money::of(app.filter);
+    // What a month's dollars are, after the figure: none for local turns.
+    let what = |v: f64| match money {
+        Money::ApiRates => format!("{} at API rates", usd(v)),
+        Money::Cost => format!("{} in usage charges", cents(v)),
+        Money::None => String::new(),
+    };
     if months.len() < 2 {
         let text = match months.first() {
+            Some(m) if money == Money::None => format!(
+                "Only {} so far: {} tokens. Earlier months appear here as they pass.",
+                month_label(&m.month, true),
+                format_tokens(m.tokens)
+            ),
             Some(m) => format!(
-                "Only {} so far: {} tokens, {} at API rates. Earlier months appear here as they pass.",
+                "Only {} so far: {} tokens, {}. Earlier months appear here as they pass.",
                 month_label(&m.month, true),
                 format_tokens(m.tokens),
-                usd(m.usd)
+                what(m.usd)
             ),
             None => "No usage recorded yet.".to_string(),
         };
@@ -2137,7 +3027,23 @@ fn by_month(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     let turns: u64 = months.iter().map(|m| m.turns).sum();
     let dollars: f64 = months.iter().map(|m| m.usd).sum();
     out.push(Line::from(sp(format!("{} tokens", format_tokens(tokens)), pal.bold(pal.ink))));
-    let note = format!("{} at API rates over {} turns. The last column is this month so far.", usd(dollars), commas(turns));
+    let charges: f64 = report
+        .breakdown
+        .ledger
+        .iter()
+        .flat_map(|l| l.by_month.iter().filter_map(|m| m.usage_charges.as_ref()))
+        .map(CostBasis::total_usd)
+        .sum();
+    let note = match money {
+        Money::None => format!("Over {} turns. The last column is this month so far.", commas(turns)),
+        Money::ApiRates if charges > 0.0 => format!(
+            "{} over {} turns, {} of it API usage charges. The last column is this month so far.",
+            what(dollars),
+            commas(turns),
+            cents(charges)
+        ),
+        _ => format!("{} over {} turns. The last column is this month so far.", what(dollars), commas(turns)),
+    };
     for l in wrap(&note, w) {
         out.push(Line::from(sp(l, pal.fg(pal.ink2))));
     }
@@ -2160,7 +3066,7 @@ fn by_month(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
                     // The caption has the first month's year when the column is too narrow for it.
                     0 => month_label(&m.month, i == 0 && cell >= 10),
                     1 if m.turns > 0 => format_tokens(m.tokens),
-                    2 if m.turns > 0 => usd(m.usd),
+                    2 if m.turns > 0 && money != Money::None => cents(m.usd),
                     _ => String::new(),
                 };
                 row = row.to(GUTTER + i * cell).cell(&text, cell, style);
@@ -2189,11 +3095,11 @@ fn by_month(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     }
     out.push(blank());
     let head = pal.fg(pal.ink3);
-    let cols = [(12, 0), (14, 1), (10, 2)];
+    let cols = [(12, 0), if money == Money::None { (0, 99) } else { (14, 1) }, (10, 2)];
     let (nw, keep) = table_fit(w, 10, 18, &cols);
     let mut h = RowB::new().cell("Month", nw, head);
-    for (i, text) in ["Tokens", "At API rates", "Turns"].into_iter().enumerate() {
-        if keep[i] {
+    for (i, text) in ["Tokens", money.head(), "Turns"].into_iter().enumerate() {
+        if keep[i] && cols[i].0 > 0 {
             h = h.cell_r(text, cols[i].0, head);
         }
     }
@@ -2202,9 +3108,9 @@ fn by_month(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
     let start = n.saturating_sub(TOP);
     for (i, m) in months.iter().enumerate().skip(start) {
         let mut row = RowB::new().cell(&month_label(&m.month, i == start), nw, pal.bold(pal.ink));
-        let figures = [format_tokens(m.tokens), usd(m.usd), commas(m.turns)];
+        let figures = [format_tokens(m.tokens), cents(m.usd), commas(m.turns)];
         for (k, f) in figures.iter().enumerate() {
-            if keep[k] {
+            if keep[k] && cols[k].0 > 0 {
                 let f = if m.turns > 0 { f.as_str() } else { "" };
                 row = row.cell_r(f, cols[k].0, pal.fg(if k == 2 { pal.ink2 } else { pal.ink }));
             }
@@ -2223,8 +3129,11 @@ fn accounts_view(app: &App, w: usize) -> Vec<L> {
     let Some(report) = app.report.as_ref() else {
         return loading_lines(app, w);
     };
-    let accounts = real_accounts(report, app.filter);
+    // Turns no account claims are shown with the log sources they came from.
+    let accounts: Vec<&AccountSnapshot> =
+        real_accounts(report, app.filter).into_iter().filter(|s| !is_unassigned(s)).collect();
     let active = report.claude_shared_profile.as_ref().and_then(|sp| sp.active_account_id.clone());
+    let now = now_ms();
     let mut out = vec![blank()];
     out.extend(section(
         "Accounts",
@@ -2259,11 +3168,22 @@ fn accounts_view(app: &App, w: usize) -> Vec<L> {
             let field = |name: &str, value: String, c: Color| {
                 RowB::new().cell(name, lw, pal.fg(pal.ink3)).put(clip(&value, w.saturating_sub(lw)), pal.fg(c)).line()
             };
+            // A sentence too long for one line carries on under itself.
+            let fields = |name: &str, value: &str, c: Color| -> Vec<L> {
+                wrap(value, w.saturating_sub(lw))
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, l)| field(if i == 0 { name } else { "" }, l, c))
+                    .collect()
+            };
+            let metered = snap.account.provider.is_metered();
             let plan = plan_of(snap);
-            let cost = if snap.effective_monthly_cost_usd > 0.0 {
-                format!("{} a month", usd(snap.effective_monthly_cost_usd))
-            } else {
-                "no price set".into()
+            let cost = match (snap.account.provider, snap.effective_monthly_cost_usd > 0.0) {
+                (Provider::Api, true) => format!("billed per token, plus {} a month", usd(snap.effective_monthly_cost_usd)),
+                (Provider::Api, false) => "billed per token".into(),
+                (Provider::Local, false) => "no monthly cost set".into(),
+                (_, true) => format!("{} a month", usd(snap.effective_monthly_cost_usd)),
+                (_, false) => "no price set".into(),
             };
             let renews = snap
                 .account
@@ -2276,14 +3196,33 @@ fn accounts_view(app: &App, w: usize) -> Vec<L> {
                 format!("{}, {cost}{renews}", if plan.is_empty() { "No plan set" } else { plan.as_str() }),
                 pal.ink2,
             ));
-            out.push(field("Signed in as", ident_of(snap), pal.ink2));
-            out.push(field("Reading", why, pal.ink2));
+            if metered {
+                // Which turns of the log sources are this account's, rather than a sign-in.
+                let rules = rules_text(&snap.account.rules.effective_rules());
+                if !rules.is_empty() {
+                    out.extend(fields("Claims", &format!("Turns with {rules}."), pal.ink2));
+                }
+            } else {
+                out.push(field("Signed in as", ident_of(snap), pal.ink2));
+            }
+            out.extend(fields("Reading", &why, pal.ink2));
             if let Some(dir) = &snap.account.profile_dir {
                 out.push(field("Profile", dir.clone(), pal.ink2));
             }
-            out.push(field("Start it", format!("drawdown run {}", snap.account.id), pal.ink));
+            if let Some(r) = app.said.accounts.get(&snap.account.id) {
+                let calm = r.error.is_some();
+                for (name, text) in reported_lines(r, now) {
+                    out.extend(fields(name, &text, if calm { pal.ink3 } else { pal.ink }));
+                }
+            }
+            // An API or local account has no CLI of its own to start.
+            if !metered {
+                out.push(field("Start it", format!("drawdown run {}", snap.account.id), pal.ink));
+            }
             if let Some(hint) = &snap.hint {
-                for (i, l) in wrap(hint, w.saturating_sub(lw)).into_iter().enumerate() {
+                // Some hints mark a command with backticks, for the web page; here it is plain text.
+                let hint = hint.replace('`', "");
+                for (i, l) in wrap(&hint, w.saturating_sub(lw)).into_iter().enumerate() {
                     out.push(field(if i == 0 { "Note" } else { "" }, l, pal.ink3));
                 }
             }
@@ -2295,7 +3234,147 @@ fn accounts_view(app: &App, w: usize) -> Vec<L> {
             out.push(blank());
         }
     }
+    out.extend(sources_block(app, report, w));
     out.extend(alerts_block(app, report, w));
+    out
+}
+
+/// An account's match rules in words: "provider openrouter, or host openrouter.ai".
+fn rules_text(rules: &[MatchRule]) -> String {
+    rules
+        .iter()
+        .map(|r| {
+            [("source", &r.source), ("provider", &r.provider), ("host", &r.host), ("model", &r.model)]
+                .into_iter()
+                .filter_map(|(name, v)| v.as_ref().map(|v| format!("{name} {}", v.items().join(" or "))))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        })
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(", or ")
+}
+
+/// What one log source held at the last reading, as label-and-value lines.
+fn source_lines(s: &SourceStatus) -> Vec<(&'static str, String)> {
+    let mut files = if s.files_read == 0 {
+        format!("{}. Nothing new at the last reading.", plural(s.files, "file", "files"))
+    } else {
+        format!(
+            "{}; {} read at the last reading, adding {}.",
+            plural(s.files, "file", "files"),
+            s.files_read,
+            plural(s.turns_added, "turn", "turns")
+        )
+    };
+    if s.files_not_logs > 0 {
+        files.push_str(&format!(" {} no JSON.", plural(s.files_not_logs, "file holds", "files hold")));
+    }
+    if s.files_read_by_another_source > 0 {
+        files.push_str(&format!(" {} read by another source.", plural(s.files_read_by_another_source, "file is", "files are")));
+    }
+    if s.turns_rerouted > 0 {
+        files.push_str(&format!(
+            " {} moved to another account because the match rules changed.",
+            plural(s.turns_rerouted, "turn", "turns")
+        ));
+    }
+    let mut out = vec![("Files", files)];
+    if !s.skipped.is_empty() {
+        let mut why: Vec<(&String, &u64)> = s.skipped.iter().collect();
+        why.sort_by(|a, b| b.1.cmp(a.1));
+        let text = why
+            .iter()
+            .map(|(reason, n)| format!("{reason}, {}", plural(**n as usize, "time", "times")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        out.push(("Not counted", capitalised(&text) + "."));
+    }
+    for warning in &s.warnings {
+        out.push(("Warning", warning.clone()));
+    }
+    out
+}
+
+/// The Accounts view's record of the raw log sources: each source and what it held, the turns no
+/// account claims, and how to add one. Read-only: sources are set in the config file.
+fn sources_block(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
+    let pal = &app.pal;
+    // Log sources feed only API and local accounts.
+    if app.filter.is_some_and(|p| !p.is_metered()) {
+        return Vec::new();
+    }
+    let lw = 14;
+    let mut out = section("Log sources", "Other tools' logs, read for API and local accounts. Set in the config file.", w, pal);
+    let field = |name: &str, value: &str, c: Color| -> Vec<L> {
+        wrap(value, w.saturating_sub(lw))
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| RowB::new().cell(if i == 0 { name } else { "" }, lw, pal.fg(pal.ink3)).put(l, pal.fg(c)).line())
+            .collect()
+    };
+    let unassigned = report.accounts.iter().find(|s| is_unassigned(s)).filter(|s| s.usage.last_30d.turns > 0);
+    if report.sources.is_empty() && unassigned.is_none() {
+        out.extend(sentence_with_command(
+            "None. To count another tool's usage from its logs, start with:",
+            "drawdown ingest scan <path>",
+            w,
+            pal.fg(pal.ink3),
+            pal.fg(pal.ink),
+        ));
+        out.push(blank());
+        return out;
+    }
+    for s in &report.sources {
+        let path = tilde(&s.path);
+        // An empty drop-in folder is one quiet line, or two when its path is long.
+        if s.files == 0 && s.skipped.is_empty() && s.warnings.is_empty() {
+            let one = format!("{path}, no files yet");
+            if width(&one) <= w.saturating_sub(lw) {
+                out.push(RowB::new().cell(&s.name, lw, pal.bold(pal.ink)).put(one, pal.fg(pal.ink3)).line());
+            } else {
+                out.push(
+                    RowB::new()
+                        .cell(&s.name, lw, pal.bold(pal.ink))
+                        .put(clip(&path, w.saturating_sub(lw)), pal.fg(pal.ink3))
+                        .line(),
+                );
+                out.extend(field("Files", "None yet.", pal.ink3));
+            }
+            out.push(blank());
+            continue;
+        }
+        out.push(
+            RowB::new()
+                .cell(&s.name, lw, pal.bold(pal.ink))
+                .put(clip(&path, w.saturating_sub(lw)), pal.fg(pal.ink2))
+                .line(),
+        );
+        for (name, text) in source_lines(s) {
+            let c = match name {
+                "Warning" => pal.warn,
+                "Files" => pal.ink2,
+                _ => pal.ink3,
+            };
+            out.extend(field(name, &text, c));
+        }
+        out.push(blank());
+    }
+    if let Some(u) = unassigned {
+        let m = &u.usage.last_30d;
+        let text = format!(
+            "{} and {} tokens in the last 30 days that no account claims.",
+            plural(m.turns as usize, "turn", "turns"),
+            format_tokens(m.total_tokens)
+        );
+        out.extend(field("Unassigned", &text, pal.ink));
+    }
+    out.extend(field(
+        "Add one",
+        "drawdown ingest scan <path> reads a log, records nothing, and says which accounts and config to add.",
+        pal.ink2,
+    ));
+    out.push(blank());
     out
 }
 
@@ -2338,11 +3417,7 @@ fn alert_lines(s: &AlertSettings, config_path: &str) -> Vec<(&'static str, Strin
         let raised = if on.is_empty() { "Nothing: every kind is switched off.".to_string() } else { capitalised(&on.join(", ")) + "." };
         out.push(("Raised for", raised));
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let path = match config_path.strip_prefix(&home) {
-        Some(rest) if !home.is_empty() => format!("~{rest}"),
-        _ => config_path.to_string(),
-    };
+    let path = tilde(config_path);
     out.push(("Change them", format!("Add an \"alerts\" section to {path}. Every field is optional; the README lists them.")));
     out.push(("See them", "drawdown alerts lists the latest. drawdown alerts test sends a sample.".to_string()));
     out
@@ -2929,23 +4004,7 @@ mod tests {
 
     #[test]
     fn thin_data_gets_one_calm_line_not_a_table() {
-        let p = pal();
-        let r = report(vec![]);
-        let app = App {
-            report: Some(r),
-            history: Vec::new(),
-            alert_settings: AlertSettings::default(),
-            view: View::Usage,
-            filter: None,
-            scroll: 0,
-            show_help: false,
-            refreshing: false,
-            last_refresh: Instant::now(),
-            updated: None,
-            interval_secs: 60,
-            tick: 0,
-            pal: p,
-        };
+        let app = app_with(report(vec![]), None);
         let r = app.report.as_ref().unwrap();
         for (lines, says) in [
             (by_project(&app, r, 100, NOW), "No usage recorded in a project folder in the last 30 days."),
@@ -2997,5 +4056,610 @@ mod tests {
         let l = alert_lines(&off, "c");
         assert_eq!(l[0], ("Status", "Off. None are raised or logged.".to_string()));
         assert_eq!(l.len(), 3);
+    }
+
+    /* ---------------------------- records, api and local accounts, what providers said */
+
+    use crate::model::{CostBasis, TokenMetrics};
+    use serde_json::json;
+
+    fn app_with(r: DrawdownReport, filter: Option<Provider>) -> App {
+        App {
+            report: Some(r),
+            history: Vec::new(),
+            alert_settings: AlertSettings::default(),
+            share: None,
+            said: Said::default(),
+            view: View::Usage,
+            filter,
+            scroll: 0,
+            show_help: false,
+            refreshing: false,
+            last_refresh: Instant::now(),
+            updated: None,
+            interval_secs: 60,
+            tick: 0,
+            pal: Pal::truecolor(),
+        }
+    }
+
+    fn metrics(tokens: u64, turns: u64, usd: f64, cost: Option<CostBasis>) -> TokenMetrics {
+        TokenMetrics {
+            input_tokens: tokens / 2,
+            output_tokens: tokens / 10,
+            cache_read_tokens: tokens - tokens / 2 - tokens / 10,
+            total_tokens: tokens,
+            turns,
+            estimated_api_value_usd: usd,
+            cost,
+            ..Default::default()
+        }
+    }
+
+    /// An `api` or `local` account as the raw log sources report it.
+    fn metered(id: &str, provider: Provider, label: &str, rules: serde_json::Value, month: TokenMetrics) -> AccountSnapshot {
+        let mut s = account(id, provider, vec![]);
+        s.account.label = label.into();
+        s.account.rules = serde_json::from_value(rules).unwrap();
+        s.auth_status = crate::model::AuthStatus::LocalOnly;
+        s.detected_plan = Some(if provider == Provider::Local { "Local models".into() } else { "API usage".into() });
+        s.usage.month_to_date = month.clone();
+        s.usage.last_30d = month;
+        s
+    }
+
+    fn basis() -> CostBasis {
+        CostBasis {
+            logged_usd: 41.2,
+            logged_turns: 380,
+            configured_usd: 0.0,
+            configured_turns: 0,
+            list_usd: 3.1,
+            list_turns: 12,
+            unpriced_turns: 12,
+        }
+    }
+
+    fn records_fixture() -> Records {
+        serde_json::from_value(json!({
+            "version": 1, "as_of": "2026-12-10T19:30:00Z", "today": "2026-12-10", "first_day": "2026-03-03",
+            "entries": [
+                { "event": "output_day", "title": "Most output in a day", "unit": "tokens", "value": 4812300,
+                  "start": "2026-11-17", "end": "2026-11-17", "class": null, "providers": ["claude", "codex"], "turns": 3904,
+                  "today": { "value": 1204551, "turns": 1187, "rank": 2 } },
+                { "event": "output_month", "title": "Most output in a month", "unit": "tokens", "value": 58003442,
+                  "start": "2026-12-01", "end": "2026-12-10", "class": null, "providers": ["api", "claude"], "turns": 41876 },
+                { "event": "value_day", "title": "Biggest day at API rates", "unit": "usd", "value": 412.37,
+                  "start": "2026-12-10", "end": "2026-12-10", "class": null, "providers": ["claude"], "turns": 1187,
+                  "today": { "value": 412.37, "turns": 1187, "rank": 1 } },
+                { "event": "streak_days", "title": "Longest streak", "unit": "days", "value": 26,
+                  "start": "2026-11-09", "end": "2026-12-04", "class": null, "providers": ["agy", "claude", "codex"], "turns": 52317,
+                  "current": { "value": 3, "start": "2026-12-08", "end": "2026-12-10", "turns": 1500 } },
+                { "event": "return_month", "title": "Best return on a plan", "unit": "ratio", "value": 3.25,
+                  "start": "2026-11-01", "end": "2026-11-30", "class": "to-200", "providers": ["claude"], "turns": 41000 },
+                { "event": "local_output_day", "title": "Most output from your own hardware in a day", "unit": "tokens", "value": 1780212,
+                  "start": "2026-08-26", "end": "2026-08-26", "class": null, "providers": ["local"], "turns": 2072,
+                  "today": { "value": 0, "turns": 0 } }
+            ],
+            "absent": [
+                { "event": "quota_used", "reason": "It needs four weekly windows in a row on one account, each with the share left at its reset known; the most drawdown has recorded on one account so far is 1." }
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn rollup(p: Provider, tokens: u64, paid: f64, worth: f64) -> crate::model::ProviderRollup {
+        serde_json::from_value(json!({
+            "provider": p, "display_name": p.display_name(), "account_count": 1, "live_count": 0,
+            "monthly_cost_usd": paid, "projected_monthly_spend_usd": paid, "usd_credits_remaining": 0.0,
+            "non_usd_credits_remaining": 0.0, "tokens_today": 0, "tokens_7d": tokens, "tokens_mtd": tokens,
+            "tokens_30d": tokens, "api_equiv_30d_usd": worth, "api_equiv_mtd_usd": worth,
+            "actual_spend_30d_usd": paid
+        }))
+        .unwrap()
+    }
+
+    /// A Claude subscription, an OpenRouter account with charged and list-priced usage, a
+    /// Fireworks account, a rig at home, unassigned turns, records, two sources, and what the
+    /// providers said. Invented names throughout.
+    fn rich() -> (DrawdownReport, Said) {
+        let mut c1 = account("c1", Provider::Claude, vec![rbucket("claude-7d", "Claude", "weekly", 60.0, Some(6 * H))]);
+        c1.effective_monthly_cost_usd = 200.0;
+        c1.usage.last_30d = metrics(9_000_000, 900, 310.0, None);
+        let or = metered("or", Provider::Api, "OpenRouter", json!({"service": "openrouter"}), metrics(2_400_000, 404, 44.3, Some(basis())));
+        let fw = metered("fw", Provider::Api, "Fireworks", json!({"service": "fireworks"}), TokenMetrics::default());
+        let mut rig = metered("rig", Provider::Local, "Rig at home", json!({"match": {"source": "harness", "provider": "home-server"}}), metrics(1_100_000, 77, 0.0, None));
+        rig.effective_monthly_cost_usd = 25.0;
+        rig.usage.by_model_30d.insert("local-model-q4".into(), metrics(1_100_000, 77, 0.0, None));
+        let mut un = metered(crate::sources::UNASSIGNED_ID, Provider::Api, "Unassigned usage", json!({}), metrics(300_000, 41, 0.0, None));
+        un.hint = Some("Turns from raw log sources that no api or local account claims.".into());
+        let mut r = report(vec![c1, or, fw, rig, un]);
+        let p = &mut r.totals.projection;
+        p.fixed_monthly_subscriptions_usd = 225.0;
+        p.projected_variable_overage_usd = 38.44;
+        p.projected_monthly_spend_usd = 263.44;
+        p.usage_charges_mtd_usd = 12.4;
+        p.usage_charges_projected_usd = 38.44;
+        p.usage_charges_basis = Some(CostBasis { logged_usd: 11.2, logged_turns: 120, list_usd: 1.2, list_turns: 4, ..Default::default() });
+        r.totals.by_provider = vec![
+            rollup(Provider::Claude, 9_000_000, 200.0, 310.0),
+            rollup(Provider::Codex, 0, 0.0, 0.0),
+            rollup(Provider::Api, 2_400_000, 44.3, 44.3),
+            rollup(Provider::Local, 1_100_000, 25.0, 0.0),
+        ];
+        r.records = Some(records_fixture());
+        r.sources = vec![
+            SourceStatus {
+                name: "harness".into(),
+                path: "/home/u/logs/harness".into(),
+                files: 12,
+                files_read: 2,
+                turns_added: 140,
+                skipped: [(crate::sources::SKIP_ZERO.to_string(), 12), (crate::sources::SKIP_NO_CHANGE.to_string(), 3)].into(),
+                warnings: vec!["harness: \"map\" names fields drawdown does not read (tokns).".into()],
+                ..Default::default()
+            },
+            SourceStatus { name: "inbox".into(), path: "/home/u/.local/share/drawdown/inbox".into(), ..Default::default() },
+        ];
+        let said = Said {
+            accounts: [
+                (
+                    "or".to_string(),
+                    Reported {
+                        source: "openrouter".into(),
+                        fetched_at: "2026-11-29T23:00:00Z".into(),
+                        balance_usd: Some(41.27),
+                        spend_usd: Some(58.73),
+                        spend_period: Some("month".into()),
+                        spend_since: Some("2026-11-01".into()),
+                        logs_usd: Some(55.1),
+                        unattributed_usd: Some(3.63),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "fw".to_string(),
+                    Reported {
+                        source: "fireworks".into(),
+                        fetched_at: "2026-11-29T23:00:00Z".into(),
+                        error: Some("FIREWORKS_KEY is not set, so drawdown could not ask Fireworks.".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "rig".to_string(),
+                    Reported {
+                        source: "metrics".into(),
+                        fetched_at: "2026-11-29T23:00:00Z".into(),
+                        served_tokens: Some(1_250_000),
+                        served_since: Some("2026-11-27T09:00:00Z".into()),
+                        logs_tokens: Some(1_100_000),
+                        unattributed_tokens: Some(150_000),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            charges_usd: Some(13.2),
+        };
+        (r, said)
+    }
+
+    #[test]
+    fn api_dollars_say_what_they_rest_on() {
+        assert_eq!(basis_text(&basis()), "$41.20 charged, $3.10 at list price, 12 turns with no price");
+        let one = CostBasis { configured_usd: 0.004, configured_turns: 1, unpriced_turns: 1, ..Default::default() };
+        assert_eq!(basis_text(&one), "under $0.01 at the account's own price, 1 turn with no price");
+        assert_eq!(basis_text(&CostBasis::default()), "");
+        let (r, _) = rich();
+        // The two API accounts' last 30 days, added up; the unassigned turns have no basis.
+        let b = api_basis(&r, |u| &u.last_30d).unwrap();
+        assert_eq!((b.logged_turns, b.list_turns, b.unpriced_turns), (380, 12, 12));
+        assert!(api_basis(&report(vec![]), |u| &u.last_30d).is_none());
+    }
+
+    #[test]
+    fn what_a_provider_said_reads_in_plain_words() {
+        let (_, said) = rich();
+        let or = reported_lines(&said.accounts["or"], NOW);
+        assert_eq!(or[0].0, "Balance");
+        assert!(or[0].1.starts_with("$41.27 left with OpenRouter, at "), "{}", or[0].1);
+        assert_eq!(
+            or[1],
+            ("Spent", "$58.73 this month by OpenRouter's count. The logs account for $55.10; $3.63 is not in them.".to_string())
+        );
+        // An error is the one sentence, and no figure.
+        assert_eq!(
+            reported_lines(&said.accounts["fw"], NOW),
+            vec![("Provider", "FIREWORKS_KEY is not set, so drawdown could not ask Fireworks.".to_string())]
+        );
+        let rig = reported_lines(&said.accounts["rig"], NOW);
+        assert_eq!(rig.len(), 1);
+        assert_eq!(rig[0].0, "Served");
+        assert!(rig[0].1.starts_with("1.25M tokens since "), "{}", rig[0].1);
+        assert!(rig[0].1.ends_with("by the server's count. The logs account for 1.10M; 150.0K are not in them."), "{}", rig[0].1);
+
+        // All of it in the logs; a figure for the account's whole life; nothing known but the source.
+        let all = Reported {
+            source: "venice".into(),
+            spend_usd: Some(10.0),
+            spend_period: Some("lifetime".into()),
+            logs_usd: Some(10.0),
+            unattributed_usd: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            reported_lines(&all, NOW),
+            vec![("Spent", "$10 since the account began by Venice's count. The logs account for all of it, $10.".to_string())]
+        );
+        assert!(reported_lines(&Reported { source: "openrouter".into(), ..Default::default() }, NOW).is_empty());
+        let down = Reported { source: "metrics".into(), error: Some("The server did not answer.".into()), ..Default::default() };
+        assert_eq!(reported_lines(&down, NOW)[0].0, "Server");
+    }
+
+    #[test]
+    fn what_providers_said_is_read_by_its_json_shape() {
+        let snap = json!({
+            "account": {"id": "or"},
+            "reported": { "source": "openrouter", "fetched_at": "2026-12-10T18:00:00Z", "balance_usd": 41.27 }
+        });
+        let r = reported_in(&snap).unwrap();
+        assert_eq!((r.source.as_str(), r.balance_usd, r.spend_usd), ("openrouter", Some(41.27), None));
+        assert!(reported_in(&json!({"account": {"id": "c1"}})).is_none());
+        // Until the report carries the field, nothing is said and nothing is shown.
+        let (r, _) = rich();
+        assert_eq!(said_of(&r), Said::default());
+    }
+
+    #[test]
+    fn records_say_when_they_were_set_and_how_today_stands() {
+        let r = records_fixture();
+        let e = |id: &str| r.entries.iter().find(|e| e.event == id).unwrap();
+        assert_eq!(record_title(e("return_month")), "Best return on a plan up to $200");
+        assert_eq!(record_title(e("output_day")), "Most output in a day");
+        // A month still running says so.
+        assert_eq!(record_period(e("output_month"), &r.today), "1–10 Dec 2026, so far");
+        assert_eq!(record_period(e("output_month"), "2026-12-31"), "1–10 Dec 2026");
+        assert_eq!(record_period(e("output_day"), &r.today), "Tue 17 Nov 2026");
+        assert_eq!(record_providers(&e("streak_days").providers), "Antigravity, Claude, Codex");
+        assert_eq!(record_providers(&e("output_month").providers), "API, Claude");
+
+        assert_eq!(record_now(e("output_day")).as_deref(), Some("Today 1,204,551 tokens, your 2nd biggest day"));
+        assert_eq!(record_now(e("value_day")).as_deref(), Some("Today, your biggest day yet"));
+        assert_eq!(record_now(e("streak_days")).as_deref(), Some("Current streak 3 days"));
+        // Nothing today on your own hardware: nothing said.
+        assert_eq!(record_now(e("local_output_day")), None);
+
+        // The Overview's line: the day events where today is in the top three, biggest first in
+        // the order of the events.
+        let parts = today_parts(&r);
+        assert_eq!(
+            parts,
+            vec![
+                ("1,204,551 tokens".to_string(), "of output, your 2nd biggest day".to_string()),
+                ("$412.37".to_string(), "at API rates, your biggest day yet".to_string()),
+            ]
+        );
+        let line = text(&today_line(&r, 200, &Pal::truecolor()));
+        assert_eq!(
+            line,
+            vec!["Today so far: 1,204,551 tokens of output, your 2nd biggest day; $412.37 at API rates, your biggest day yet."]
+        );
+        // Fourth biggest is not news.
+        let mut fourth = records_fixture();
+        for e in &mut fourth.entries {
+            if let Some(t) = e.today.as_mut() {
+                t.rank = t.rank.map(|_| 4);
+            }
+        }
+        assert!(today_parts(&fourth).is_empty());
+    }
+
+    #[test]
+    fn the_records_section_gives_figures_presence_and_absences_one_quiet_line() {
+        let (r, _) = rich();
+        let mut app = app_with(r, None);
+        let r = app.report.as_ref().unwrap();
+        for w in [170, 120, 84, 50] {
+            let lines = records_section(&app, r, w);
+            let t = text(&lines);
+            assert!(t.iter().all(|l| width(l) <= w), "{w}: {t:#?}");
+            assert!(t[1].starts_with("Records"), "{w}: {t:#?}");
+            assert!(t.iter().any(|l| l.contains("4,812,300 tokens")), "{w}");
+            assert!(t.iter().any(|l| l.contains("3.25x the plan price")), "{w}");
+            assert!(t.iter().any(|l| l.contains("Most of a weekly limit used")), "{w}");
+            assert!(t.iter().any(|l| l.contains("None yet. It needs four weekly windows")), "{w}");
+            assert!(t.iter().any(|l| l.contains("drawdown share")), "{w}");
+            // The figure is in the headline blocks' bold.
+            let figure = lines.iter().flat_map(|l| l.spans.iter()).find(|s| s.content.contains("4,812,300 tokens")).unwrap();
+            assert!(figure.style.add_modifier.contains(Modifier::BOLD));
+        }
+        // Wide: each record on one line, with how today stands at its end.
+        let t = text(&records_section(&app, r, 170));
+        let day = t.iter().find(|l| l.starts_with("Most output in a day")).unwrap();
+        assert!(day.contains("Tue 17 Nov 2026") && day.contains("Claude, Codex") && day.ends_with("Today 1,204,551 tokens, your 2nd biggest day"), "{day}");
+
+        // Shared: the handle, and the board's host.
+        app.share = Some(ShareSettings { handle: Some("a-name".into()), board_url: Some("https://board.example/x".into()) });
+        let t = text(&records_section(&app, app.report.as_ref().unwrap(), 120));
+        assert!(t.iter().any(|l| l == "Shared on board.example as a-name. To send the latest: drawdown share"), "{t:#?}");
+
+        // No records yet: one calm line, not ten.
+        let mut none = report(vec![]);
+        none.records = Some(Records { entries: vec![], ..records_fixture() });
+        let t = text(&records_section(&app_with(none.clone(), None), &none, 120));
+        assert_eq!(t.len(), 5, "{t:#?}");
+        assert!(t[3].starts_with("None yet."));
+        // The ledger off: no records at all, and no section.
+        assert!(records_section(&app_with(report(vec![]), None), &report(vec![]), 100).is_empty());
+    }
+
+    #[test]
+    fn the_month_is_spent_line_by_line() {
+        let (r, said) = rich();
+        let lines = spend_lines(&r, &said);
+        assert_eq!(lines[0], ("Subscriptions".to_string(), "$200".to_string(), "1 plan.".to_string()));
+        assert_eq!(lines[1].0, "Usage charges");
+        assert_eq!(lines[1].1, "$12.40");
+        assert_eq!(
+            lines[1].2,
+            "So far this month; about $38.44 by its end. $11.20 charged, $1.20 at list price. The providers' own figure is $13.20."
+        );
+        assert_eq!(lines[2], ("Rig at home".to_string(), "$25".to_string(), "A month, for your own hardware.".to_string()));
+        assert_eq!(fixed_words(&r), ("in monthly costs", "All of it fixed monthly costs."));
+
+        // Subscriptions alone: the headline says it all.
+        let subs = report(vec![account("c1", Provider::Claude, vec![])]);
+        assert!(spend_lines(&subs, &Said::default()).is_empty());
+        assert_eq!(fixed_words(&subs).0, "in subscriptions");
+        // An API account with no charges yet still has its line, and no providers' figure.
+        let mut api = subs.clone();
+        api.accounts.push(metered("or", Provider::Api, "OpenRouter", json!({"service": "openrouter"}), TokenMetrics::default()));
+        let l = spend_lines(&api, &Said::default());
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0], ("Usage charges".to_string(), "$0".to_string(), "None so far this month.".to_string()));
+    }
+
+    #[test]
+    fn match_rules_sources_and_paths_in_plain_words() {
+        let rules = |v: serde_json::Value| rules_text(&serde_json::from_value::<crate::sources::AccountRules>(v).unwrap().effective_rules());
+        assert_eq!(rules(json!({"service": "openrouter"})), "provider openrouter, or host openrouter.ai");
+        assert_eq!(
+            rules(json!({"match": {"source": "harness", "provider": ["home-server", "rig"]}})),
+            "source harness and provider home-server or rig"
+        );
+        assert_eq!(rules(json!({})), "");
+
+        let (r, _) = rich();
+        let s = source_lines(&r.sources[0]);
+        assert_eq!(s[0], ("Files", "12 files; 2 read at the last reading, adding 140 turns.".to_string()));
+        assert_eq!(
+            s[1],
+            (
+                "Not counted",
+                "Usage of zeros (a failed or aborted request), 12 times; a running total that did not change, 3 times.".to_string()
+            )
+        );
+        assert_eq!(s[2].0, "Warning");
+        assert_eq!(source_lines(&r.sources[1])[0].1, "0 files. Nothing new at the last reading.");
+
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            assert_eq!(tilde(&format!("{home}/logs")), "~/logs");
+            assert_eq!(tilde(&format!("{home}x/logs")), format!("{home}x/logs"));
+        }
+        assert_eq!(tilde("/srv/logs"), "/srv/logs");
+    }
+
+    #[test]
+    fn api_and_local_shown_alone_say_what_they_used() {
+        let (r, _) = rich();
+        assert_eq!(
+            metered_headline(&r, Provider::Api),
+            (
+                "API accounts have no limits.".to_string(),
+                "$12.40 of usage charges so far this month, over 404 turns; about $38.44 by the month's end.".to_string()
+            )
+        );
+        assert_eq!(
+            metered_headline(&r, Provider::Local).1,
+            "1.10M tokens on your own hardware so far this month, over 77 turns."
+        );
+        let none = report(vec![account("c1", Provider::Claude, vec![])]);
+        assert_eq!(metered_headline(&none, Provider::Local).1, "No local account is set up. docs/sources.md says how to add one.");
+        // The verdict's note on accounts with no reading leaves out those that never have one.
+        assert_eq!(silent_aside(&r, None), None);
+        let mut quiet = r.clone();
+        quiet.accounts.push(account("x1", Provider::Codex, vec![]));
+        assert_eq!(silent_aside(&quiet, None).as_deref(), Some("1 account has no live reading, so it is not counted here."));
+    }
+
+    #[test]
+    fn local_turns_have_no_dollar_figure_anywhere() {
+        let (mut r, said) = rich();
+        r.breakdown.projects = vec![ProjectUsage {
+            name: "bench".into(),
+            total_tokens: 1000,
+            turns: 10,
+            api_rate_usd: 0.0,
+            last_active: "2026-11-29T23:00:00Z".into(),
+            by_provider: vec![slice("local", 1000, 0.0)],
+            by_account: vec![slice("rig", 1000, 0.0)],
+            ..Default::default()
+        }];
+        let mut app = app_with(r, None);
+        app.said = said;
+        let rows = project_rows(app.report.as_ref().unwrap(), None);
+        assert!(!rows[0].priced);
+        let local = project_rows(app.report.as_ref().unwrap(), Some(Provider::Local));
+        assert_eq!((local[0].share, local[0].priced), (100.0, false));
+        for filter in [None, Some(Provider::Local)] {
+            app.filter = filter;
+            let t = text(&usage_view(&app, 170)).join("\n");
+            let bench = t.lines().find(|l| l.starts_with("bench")).unwrap();
+            assert!(!bench.contains('$'), "{bench}");
+            let rig = t.lines().find(|l| l.starts_with("Rig at home")).unwrap();
+            assert!(!rig.contains('$'), "{rig}");
+        }
+        app.filter = None;
+        let t = text(&budget_view(&app, 120));
+        let local_row = t.iter().find(|l| l.starts_with("Local ")).unwrap();
+        assert!(!local_row.contains("$0") && local_row.contains("$25"), "{local_row}");
+        // The API row says what its dollars rest on.
+        let i = t.iter().position(|l| l.starts_with("API ")).unwrap();
+        assert!(t[i + 1].trim_start().starts_with("What the usage cost: $41.20 charged"), "{:?}", &t[i..i + 2]);
+    }
+
+    #[test]
+    fn the_accounts_view_shows_sources_and_what_providers_said() {
+        let (r, said) = rich();
+        let mut app = app_with(r, None);
+        app.said = said;
+        let t = text(&accounts_view(&app, 120));
+        let joined = t.join("\n");
+        assert!(joined.contains("Claims        Turns with provider openrouter, or host openrouter.ai."), "{joined}");
+        assert!(joined.contains("Balance       $41.27 left with OpenRouter"), "{joined}");
+        assert!(joined.contains("Provider      FIREWORKS_KEY is not set"), "{joined}");
+        assert!(joined.contains("Served        1.25M tokens since"), "{joined}");
+        // No CLI to start for an API or local account; the unassigned turns are with the sources.
+        assert!(!joined.contains("drawdown run or") && !joined.contains("drawdown run rig"), "{joined}");
+        assert!(joined.contains("drawdown run c1"));
+        assert!(joined.contains("Log sources"));
+        assert!(joined.contains("harness       /home/u/logs/harness"), "{joined}");
+        assert!(joined.contains("Unassigned    41 turns and 300.0K tokens in the last 30 days that no account claims."), "{joined}");
+        assert!(!t.iter().any(|l| l.starts_with("Unassigned usage")), "{joined}");
+        // One provider with limits shown: no log sources.
+        app.filter = Some(Provider::Claude);
+        assert!(!text(&accounts_view(&app, 120)).join("\n").contains("Log sources"));
+        // No sources at all: one line on how to add one.
+        let bare = app_with(report(vec![account("c1", Provider::Claude, vec![])]), None);
+        let t = text(&sources_block(&bare, bare.report.as_ref().unwrap(), 100));
+        assert_eq!(t.len(), 5, "{t:#?}");
+        assert_eq!(t[3], "None. To count another tool's usage from its logs, start with: drawdown ingest scan <path>");
+    }
+
+    #[test]
+    fn styled_parts_wrap_without_losing_their_style() {
+        let p = Pal::truecolor();
+        let parts = vec![
+            ("Today so far:".to_string(), p.fg(p.ink2)),
+            (" 1,204,551 tokens".to_string(), p.bold(p.ink)),
+            (" of output;".to_string(), p.fg(p.ink2)),
+        ];
+        let lines = wrap_spans(&parts, 24);
+        assert_eq!(text(&lines), vec!["Today so far: 1,204,551", "tokens of output;"]);
+        assert!(lines[1].spans[0].style.add_modifier.contains(Modifier::BOLD));
+        // Text with no space between two parts stays together.
+        let glued = vec![("$412.37".to_string(), p.bold(p.ink)), (";".to_string(), p.fg(p.ink2))];
+        assert_eq!(text(&wrap_spans(&glued, 4)), vec!["$412.37;"]);
+        assert_eq!(tokens_in(830_600_000, 6), "830.6M");
+        assert_eq!(tokens_in(4_480_000_000, 6), "4.48B");
+        assert_eq!(tokens_in(999, 2), "999");
+        assert_eq!(nth(2), "2nd");
+        assert_eq!(nth(112), "112th");
+        assert_eq!(nth(103), "103rd");
+    }
+
+    /// Every view, every filter, every width from 44 to 170: nothing panics, with the full
+    /// fixture and with nothing at all.
+    #[test]
+    fn every_view_renders_at_every_width_with_and_without_data() {
+        let (r, said) = rich();
+        let mut empty = report(vec![]);
+        empty.records = Some(Records { entries: vec![], ..records_fixture() });
+        for (r, said) in [(r, said), (empty, Said::default())] {
+            let mut app = app_with(r, None);
+            app.said = said;
+            for filter in [None, Some(Provider::Claude), Some(Provider::Codex), Some(Provider::Agy), Some(Provider::Api), Some(Provider::Local)] {
+                app.filter = filter;
+                for w in [44, 50, 63, 84, 95, 96, 120, 170] {
+                    for view in [overview, limits_view, budget_view, usage_view, accounts_view] {
+                        let lines = view(&app, w);
+                        assert!(!lines.is_empty());
+                    }
+                    // The new sections stay inside the width.
+                    let rp = app.report.as_ref().unwrap();
+                    for lines in [records_section(&app, rp, w), sources_block(&app, rp, w)] {
+                        for l in text(&lines) {
+                            assert!(width(&l) <= w, "{w} {filter:?}: {l}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_at_all_is_said_in_calm_lines() {
+        let mut r = report(vec![]);
+        r.totals.token_spend.daily_30d =
+            vec![DailyUsagePoint { date: "2026-12-10".into(), ..Default::default() }; 30];
+        let app = app_with(r, None);
+        let usage = text(&usage_view(&app, 84)).join("\n");
+        // The chart and the model table: one line each; no header over no rows.
+        assert_eq!(usage.matches("No usage recorded in the last 30 days.").count(), 2, "{usage}");
+        assert!(usage.contains("No account to show. Add one with: drawdown connect"), "{usage}");
+        assert!(!usage.contains("At API rates     Turns"), "{usage}");
+        let budget = text(&budget_view(&app, 84)).join("\n");
+        assert!(budget.contains("Nothing paid this month: no account has a price set."), "{budget}");
+    }
+
+    /// Writes every view of the fixture as ANSI text, for looking at: set DRAWDOWN_TUI_DUMP to a
+    /// folder and run `cargo test --release -- --ignored dump_fixture_views`.
+    #[test]
+    #[ignore]
+    fn dump_fixture_views() {
+        let Some(dir) = std::env::var_os("DRAWDOWN_TUI_DUMP") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let (r, said) = rich();
+        let mut app = app_with(r, None);
+        app.said = said;
+        app.share = None;
+        let ansi = |lines: &[L]| -> String {
+            let sgr = |c: Color, bg: bool| match c {
+                Color::Rgb(r, g, b) => format!("\x1b[{};2;{r};{g};{b}m", if bg { 48 } else { 38 }),
+                Color::DarkGray => "\x1b[90m".into(),
+                Color::Yellow => "\x1b[33m".into(),
+                Color::Red => "\x1b[31m".into(),
+                _ => String::new(),
+            };
+            let mut out = String::new();
+            for l in lines {
+                for s in &l.spans {
+                    let mut pre = String::new();
+                    if let Some(c) = s.style.fg {
+                        pre.push_str(&sgr(c, false));
+                    }
+                    if let Some(c) = s.style.bg {
+                        pre.push_str(&sgr(c, true));
+                    }
+                    if s.style.add_modifier.contains(Modifier::BOLD) {
+                        pre.push_str("\x1b[1m");
+                    }
+                    out.push_str(&format!("{pre}{}\x1b[0m", s.content));
+                }
+                out.push('\n');
+            }
+            out
+        };
+        for (pal_name, pal) in [("tc", Pal::truecolor()), ("plain", Pal::plain())] {
+            app.pal = pal;
+            for (fname, filter) in [("all", None), ("api", Some(Provider::Api)), ("local", Some(Provider::Local))] {
+                app.filter = filter;
+                for w in [170, 120, 84, 50] {
+                    for (vname, view) in [
+                        ("ov", overview as fn(&App, usize) -> Vec<L>),
+                        ("bud", budget_view),
+                        ("use", usage_view),
+                        ("acc", accounts_view),
+                    ] {
+                        let path = dir.join(format!("fx-{pal_name}-{fname}-{w}-{vname}.ansi"));
+                        std::fs::write(path, ansi(&view(&app, w))).unwrap();
+                    }
+                }
+            }
+        }
     }
 }

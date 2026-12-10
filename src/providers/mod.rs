@@ -72,6 +72,15 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Collect snapshots for all enabled accounts concurrently, preserving config ordering.
+/// One reading of every account, recorded. Every surface that polls goes through here, so a step
+/// that belongs after each reading (history, alerts, the snapshot other commands read) is added
+/// in this one place.
+pub async fn collect_and_record(accounts: &[AccountConfig], config_path: &Path) -> DrawdownReport {
+    let report = collect_all(accounts, config_path).await;
+    let _ = crate::config::append_history(&report);
+    report
+}
+
 pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> DrawdownReport {
     let mut set: JoinSet<(usize, AccountSnapshot)> = JoinSet::new();
 

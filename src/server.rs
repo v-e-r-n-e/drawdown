@@ -1,8 +1,8 @@
 use crate::config::{
-    append_history, expand_tilde, load_history_thinned, save_config, slugify, DrawdownConfig,
+    expand_tilde, load_history_thinned, save_config, slugify, DrawdownConfig,
 };
 use crate::model::{AccountConfig, BillingCycle, Provider, DrawdownReport};
-use crate::providers::{claude, codex, collect_all, resolve_binary};
+use crate::providers::{claude, codex, collect_all, collect_and_record, resolve_binary};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -102,8 +102,7 @@ pub async fn run_server(
         let bg_state = Arc::clone(&state);
         tokio::spawn(async move {
             let accounts = bg_state.config.read().await.accounts.clone();
-            let report = collect_all(&accounts, &bg_state.config_path).await;
-            let _ = append_history(&report);
+            let report = collect_and_record(&accounts, &bg_state.config_path).await;
             *bg_state.latest_report.write().await = report;
             *bg_state.initial_loading.write().await = false;
 
@@ -113,8 +112,7 @@ pub async fn run_server(
                 loop {
                     ticker.tick().await;
                     let accounts = bg_state.config.read().await.accounts.clone();
-                    let report = collect_all(&accounts, &bg_state.config_path).await;
-                    let _ = append_history(&report);
+                    let report = collect_and_record(&accounts, &bg_state.config_path).await;
                     *bg_state.latest_report.write().await = report;
                 }
             }
@@ -290,8 +288,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
         ("GET", "/api/report") => {
             if query.contains("refresh=1") {
                 let accounts = state.config.read().await.accounts.clone();
-                let report = collect_all(&accounts, &state.config_path).await;
-                let _ = append_history(&report);
+                let report = collect_and_record(&accounts, &state.config_path).await;
                 *state.latest_report.write().await = report.clone();
                 *state.initial_loading.write().await = false;
                 let payload = serde_json::to_vec(&report)?;
@@ -313,8 +310,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
         }
         ("POST", "/api/refresh") => {
             let accounts = state.config.read().await.accounts.clone();
-            let report = collect_all(&accounts, &state.config_path).await;
-            let _ = append_history(&report);
+            let report = collect_and_record(&accounts, &state.config_path).await;
             *state.latest_report.write().await = report.clone();
             let payload = serde_json::to_vec(&report)?;
             write_response(&mut stream, 200, "application/json", &payload).await?;
@@ -386,8 +382,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                         cfg.accounts.clone()
                     };
 
-                    let report = collect_all(&updated_accounts, &state.config_path).await;
-                    let _ = append_history(&report);
+                    let report = collect_and_record(&updated_accounts, &state.config_path).await;
                     *state.latest_report.write().await = report.clone();
                     let payload = serde_json::to_vec(&report)?;
                     write_response(&mut stream, 200, "application/json", &payload).await?;
@@ -590,8 +585,7 @@ async fn spawn_browser_oauth_login(state: Arc<ServerState>, acc: AccountConfig) 
             Ok(msg) => {
                 // Immediately refresh live report so new email/status appears in UI
                 let accounts = state.config.read().await.accounts.clone();
-                let report = collect_all(&accounts, &state.config_path).await;
-                let _ = append_history(&report);
+                let report = collect_and_record(&accounts, &state.config_path).await;
                 *state.latest_report.write().await = report;
                 state.login_jobs.write().await.insert(
                     acc.id.clone(),

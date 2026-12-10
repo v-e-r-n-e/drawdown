@@ -1,5 +1,6 @@
 mod config;
 mod display;
+mod insight;
 mod model;
 mod pricing;
 mod providers;
@@ -10,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use config::{append_history, expand_tilde, load_config, save_config, slugify, DrawdownConfig};
 use model::{AccountConfig, BillingCycle, CreditBalance, Provider};
-use providers::{claude, codex, collect_all, resolve_binary};
+use providers::{claude, codex, collect_all, collect_and_record, resolve_binary};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -396,8 +397,7 @@ async fn run_watch(custom_cfg: Option<&std::path::Path>, interval_secs: u64) -> 
     let use_color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     loop {
         let (cfg, path, _) = load_config(custom_cfg)?;
-        let report = collect_all(&cfg.accounts, &path).await;
-        let _ = append_history(&report);
+        let report = collect_and_record(&cfg.accounts, &path).await;
         print!("\x1b[2J\x1b[H");
         print!("{}", display::render_terminal_report(&report, use_color));
         println!("Watching every {interval_secs}s (Ctrl+C to exit)...");

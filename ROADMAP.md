@@ -1,6 +1,6 @@
 # drawdown Roadmap — Top 10 Hit List
 
-Prioritized feature roadmap for evolving `drawdown` from a local-first subscription & quota tracker into a fast, ambient, shareable control plane for multi-account AI usage.
+Prioritized feature roadmap for evolving `drawdown` from a local-first subscription & quota tracker into a fast, ambient control plane for multi-account AI usage that stays entirely on your machine.
 
 ---
 
@@ -63,12 +63,10 @@ Prioritized feature roadmap for evolving `drawdown` from a local-first subscript
 - **Plan:** Render a GitHub-style 24-hour × 7-day usage heatmap in the web dashboard and highlight accounts with expiring weekly headroom to guide scheduling of overnight/background agent runs.
 - **Target:** Visual burn rhythm + smarter utilization of existing subscriptions.
 
-## 10. Zero-Friction Sharing: Homebrew / Releases & PII-Scrubbed Share Card (`drawdown share`)
-- **Problem:** Sharing a Rust tool requires prebuilt binaries for non-Rust users, and sharing usage stats risks leaking emails, org names, or repo paths.
-- **Plan:**
-  - GitHub Actions release pipeline publishing prebuilt macOS (`arm64`/`x64`) & Linux binaries plus a Homebrew formula (`brew install <tap>/drawdown`).
-  - `drawdown share` (and a **"Copy Share Card"** button in the Web UI) generating a clean, **PII-scrubbed** SVG/PNG/Markdown summary card (no emails, no repo names, no payment card names) showing monthly spend, 30d tokens, effective `$/MTok`, and ROI multiplier.
-- **Target:** One-line install for anyone + safe, clean sharing.
+## 10. Zero-Friction Install: Homebrew / Releases
+- **Problem:** Installing a Rust tool requires prebuilt binaries for non-Rust users.
+- **Plan:** GitHub Actions release pipeline publishing prebuilt macOS (`arm64`/`x64`) & Linux binaries plus a Homebrew formula (`brew install <tap>/drawdown`).
+- **Target:** One-line install for anyone.
 
 ---
 

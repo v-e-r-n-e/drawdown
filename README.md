@@ -121,7 +121,6 @@ drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --l
 | `drawdown projects [--days 30] [--json]` | Usage by project folder: tokens, turns, estimated cost at API rates, share, last active, and the split by tool and account |
 | `drawdown sessions [--days 7] [--project NAME] [--limit 50] [--json]` | The most expensive sessions: tool, account, project, first and last turn, turns, tokens, estimated cost at API rates, main model |
 | `drawdown records [--json]` | Your personal records over the whole ledger, with today's figure and where it ranks (see [Personal records](#personal-records)) |
-| `drawdown share [--handle NAME] [--event ID]... [--board URL] [--dry-run] [--yes] [--delete]` | Send your records to a public record board you name, after printing exactly what is sent and asking; `--delete` takes them off again (see [docs/sharing.md](docs/sharing.md)) |
 | `drawdown ingest scan <path>... [--json]` | Read token usage logs without recording anything: which fields were read and why, where the turns went, what was not counted, and the config to add (see [docs/sources.md](docs/sources.md)) |
 | `drawdown ingest usage [--source NAME] [--json]` | Append token usage lines in the drop-in format from standard input to the inbox, which every reading reads; nothing is written if any line is unusable |
 
@@ -137,13 +136,12 @@ If you pass `--host` to listen on another address, the first rule is dropped and
 
 ## What leaves your machine
 
-drawdown reads your usage through each provider's own CLI, which talks to its provider as it always does, and from the logs those CLIs keep on disk. Apart from that, drawdown's own code opens a connection beyond this machine for three things only, each of which you set up yourself, and each sent with your system `curl` (its only arguments are `-q -K -`; the address and any key go to it on its standard input, so they never appear in a process list):
+drawdown reads your usage through each provider's own CLI, which talks to its provider as it always does, and from the logs those CLIs keep on disk. Apart from that, drawdown's own code opens a connection beyond this machine for two things only, both off until you set them up on an account, and each sent with your system `curl` (its only arguments are `-q -K -`; the address and any key go to it on its standard input, so they never appear in a process list):
 
 1. **A metrics URL** (`metrics_url` on an `api` or `local` account), read at every reading: one GET to the address you gave, with no credentials and no body. The headers are curl's own plus `User-Agent: drawdown/<version>` and `Accept: text/plain`. What comes back is read for its token counters.
 2. **A provider's usage endpoint, with a key you name** (`api_key_env` on an `api` account whose `service` is `openrouter`, `fireworks` or `venice`), at most once every 10 minutes per account: GET requests over https to that provider's own documented usage endpoints, carrying the key from the environment variable you named in an `Authorization: Bearer` header, plus `User-Agent: drawdown/<version>` and `Accept: application/json`. The query holds only dates (Fireworks: the first of the month and tomorrow; Venice: the time the usage history was last read up to, a page size, or the continuation cursor Venice gave) and, for Fireworks, the account id you gave. OpenRouter is asked `/api/v1/key` (and `/api/v1/credits` for a management key), Fireworks `/v1/accounts/<id>/billing/summary`, Venice `/api/v1/api_keys/rate_limits` and `/api/v1/billing/usage-history`. Nothing about your usage, projects or other accounts is sent. The key is never written anywhere. Details: [docs/connectors.md](docs/connectors.md).
-3. **`drawdown share`**, which you run yourself, sends your personal records to a public record board you name. It prints exactly what it will send and asks before sending. The payload holds a handle, the drawdown version and, per record, a number, two dates, the providers behind it and a count of turns; never a project, path, email, account, session, model or machine name. Details: [docs/sharing.md](docs/sharing.md).
 
-There is no telemetry, no update check and no built-in board.
+With neither configured, drawdown's own code makes no network request at all; only the provider CLIs it runs talk to their providers, as they always do. Everything else, your personal records included, is worked out and kept on this machine. There is no telemetry and no update check.
 
 ## Personal records
 
@@ -299,7 +297,6 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 - **Config**: `~/.config/drawdown/config.json` (override with `--config` or `DRAWDOWN_CONFIG_DIR`)
 - **History**: `~/.local/share/drawdown/history.jsonl` (append-only snapshots for dashboard charts; from December 2026 each also records the subscriptions' monthly price, for the best-return record)
 - **Records cache**: `~/.local/share/drawdown/records_cache.json` (the ledger's turns older than two days, summed by day and session, with a check that is repeated at every reading) and `records_prices.json` (the subscription price over time, read from the history). Both are rebuilt if deleted.
-- **Record board token**: `~/.local/share/drawdown/share_token.json` (mode 0600), written only by `drawdown share`: the token that proves a board handle is yours
 - **Claude live hook cache**: `~/.local/share/drawdown/claude_live/<account_id>.json`
 - **Window record**: `~/.local/share/drawdown/windows.jsonl` (one line per limit window that has reset; `windows_state.json` holds the windows still running)
 - **Alerts**: `~/.local/share/drawdown/alerts.jsonl` (every alert raised) and `alerts_state.json` (what has already fired)
@@ -312,7 +309,7 @@ drawdown was called `tally` until December 2026. If `~/.config/tally` or `~/.loc
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for what is planned (right-sizing advisor, leak guard alerts, API connectors, activity heatmap, and Homebrew + `drawdown share`). The scan cache, `drawdown next`, the pace forecast, per-project spend, the menu bar, `drawdown line`, the `drawdown share` client and the OpenRouter, Fireworks, Venice and metrics connectors that it lists are already built; no public board is running yet.
+See [ROADMAP.md](ROADMAP.md) for what is planned (right-sizing advisor, leak guard alerts, API connectors, activity heatmap, and Homebrew). The scan cache, `drawdown next`, the pace forecast, per-project spend, the menu bar, `drawdown line` and the OpenRouter, Fireworks, Venice and metrics connectors that it lists are already built.
 
 ## One Claude profile, several logins
 

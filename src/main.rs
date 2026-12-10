@@ -17,7 +17,6 @@ mod signals;
 mod sources;
 mod windows;
 mod records;
-mod share;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -204,8 +203,6 @@ enum Commands {
     },
     /// Your personal records over the whole ledger: biggest day, week, month, session, streak
     Records,
-    /// Send your records to a public record board, after showing exactly what is sent
-    Share(share::ShareArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -400,7 +397,6 @@ async fn async_main(cli: Cli) -> Result<()> {
         }) => ledger::run_sessions(cli.config.as_deref(), days, project.as_deref(), limit, cli.json),
         Some(Commands::Ledger { action }) => ledger::run_ledger(cli.config.as_deref(), action, cli.json),
         Some(Commands::Records) => records::run_records(cli.config.as_deref(), cli.json),
-        Some(Commands::Share(args)) => share::run(cli.config.as_deref(), args, cli.json),
     }
 }
 

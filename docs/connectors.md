@@ -7,8 +7,8 @@ usage your logs do not account for: a script that does not log, a second machine
 with someone else.
 
 Each account with a connector gets a `reported` object in the report (below). Nothing is asked
-unless you configure it, and each is one of the three things that leave your machine (see the
-README, "What leaves your machine").
+unless you configure it, and connectors are the only requests drawdown's own code sends beyond
+this machine (see the README, "What leaves your machine").
 
 ## Config
 

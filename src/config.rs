@@ -19,9 +19,6 @@ pub struct DrawdownConfig {
     /// Desktop alerts: optional, and left out of the file while it holds the defaults.
     #[serde(default, skip_serializing_if = "crate::alerts::AlertSettings::is_default")]
     pub alerts: crate::alerts::AlertSettings,
-    /// `drawdown share`: the handle and board last used. Left out of the file until it is used.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share: Option<crate::share::ShareSettings>,
     /// Raw logs to read token usage from, for `api` and `local` accounts (docs/sources.md).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<crate::sources::SourceConfig>,
@@ -47,7 +44,6 @@ impl Default for DrawdownConfig {
             currency: "USD".to_string(),
             accounts: default_accounts(),
             alerts: Default::default(),
-            share: None,
             sources: Vec::new(),
         }
     }
@@ -451,6 +447,31 @@ mod tests {
         let s = serde_json::to_string_pretty(&cfg).unwrap();
         let parsed: DrawdownConfig = serde_json::from_str(&s).unwrap();
         assert_eq!(parsed.accounts.len(), 3);
+    }
+
+    /// Earlier versions kept a `share` section for a feature that has since been removed. A file
+    /// that still has one loads as before, and the section is left out when it is saved.
+    #[test]
+    fn a_share_section_left_from_an_older_version_loads_and_is_dropped_on_save() {
+        let dir = std::env::temp_dir().join(format!("drawdown-old-share-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"poll_interval_seconds":300,"accounts":[],"share":{"handle":"a-name","board_url":"https://board.example"}}"#,
+        )
+        .unwrap();
+        let (cfg, _, exists) = load_config(Some(&path)).unwrap();
+        assert!(exists);
+        assert_eq!(cfg.poll_interval_seconds, 300);
+        assert!(cfg.accounts.is_empty());
+        save_config(&cfg, &path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("\"share\""), "{saved}");
+        let (again, _, _) = load_config(Some(&path)).unwrap();
+        assert_eq!(again.poll_interval_seconds, 300);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

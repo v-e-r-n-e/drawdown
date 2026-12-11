@@ -316,7 +316,8 @@ pub async fn run_tui(custom_cfg: Option<PathBuf>, interval_secs: u64) -> Result<
                     None => Some(Provider::Claude),
                     Some(Provider::Claude) => Some(Provider::Codex),
                     Some(Provider::Codex) => Some(Provider::Agy),
-                    Some(Provider::Agy) => Some(Provider::Api),
+                    Some(Provider::Agy) => Some(Provider::Grok),
+                    Some(Provider::Grok) => Some(Provider::Api),
                     Some(Provider::Api) => Some(Provider::Local),
                     Some(Provider::Local) => None,
                 };
@@ -4705,7 +4706,7 @@ mod tests {
         for (r, said) in [(r, said), (empty, Said::default())] {
             let mut app = app_with(r, None);
             app.said = said;
-            for filter in [None, Some(Provider::Claude), Some(Provider::Codex), Some(Provider::Agy), Some(Provider::Api), Some(Provider::Local)] {
+            for filter in [None, Some(Provider::Claude), Some(Provider::Codex), Some(Provider::Agy), Some(Provider::Grok), Some(Provider::Api), Some(Provider::Local)] {
                 app.filter = filter;
                 for w in [44, 50, 63, 84, 95, 96, 120, 170] {
                     for view in [overview, limits_view, budget_view, usage_view, accounts_view] {
@@ -4737,6 +4738,34 @@ mod tests {
         assert!(!usage.contains("At API rates     Turns"), "{usage}");
         let budget = text(&budget_view(&app, 84)).join("\n");
         assert!(budget.contains("Nothing paid this month: no account has a price set."), "{budget}");
+    }
+
+    #[test]
+    fn a_grok_account_shows_in_every_view_with_its_own_state() {
+        let grok = || {
+            let mut g1 = account("g1", Provider::Grok, vec![rbucket("grok-weekly", "Grok", "weekly", 59.0, Some(29 * H))]);
+            g1.usage.last_30d = metrics(375_600, 8, 0.43, None);
+            let mut g2 = account("g2", Provider::Grok, vec![]);
+            g2.auth_status = crate::model::AuthStatus::LocalOnly;
+            let c1 = account("c1", Provider::Claude, vec![rbucket("claude-7d", "Claude", "weekly", 60.0, Some(6 * H))]);
+            report(vec![c1, g1, g2])
+        };
+        for filter in [None, Some(Provider::Grok)] {
+            let app = app_with(grok(), filter);
+            for w in [44, 84, 120] {
+                for view in [overview, limits_view, budget_view, usage_view, accounts_view] {
+                    let t = text(&view(&app, w)).join("\n");
+                    assert!(t.contains("G1") || t.contains("Grok"), "{t}");
+                }
+            }
+        }
+        let app = app_with(grok(), Some(Provider::Grok));
+        let limits = text(&limits_view(&app, 120)).join("\n");
+        assert!(limits.contains("59%") && !limits.contains("C1"), "{limits}");
+        let accounts = text(&accounts_view(&app, 120)).join("\n");
+        assert!(accounts.contains("As of last use") && accounts.contains("Waiting for a reading"), "{accounts}");
+        // Named for the provider, the limit reads as the account's weekly limit, with no model family.
+        assert!(!limits.contains("Grok weekly on"), "{limits}");
     }
 
     /// Writes every view of the fixture as ANSI text, for looking at: set DRAWDOWN_TUI_DUMP to a

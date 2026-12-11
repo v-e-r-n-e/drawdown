@@ -61,6 +61,7 @@
     --claude: #e8875c;
     --codex: #f3f2ed;
     --agy: #62d2df;
+    --grok: #7466b5;
     --api: #e070e6;
     --local: #6fd08c;
   }
@@ -82,6 +83,7 @@
     --claude: #bf5a2a;
     --codex: #050608;
     --agy: #0d8495;
+    --grok: #937bd3;
     --api: #a8309f;
     --local: #23824a;
   }
@@ -285,7 +287,7 @@
   .sec-band { margin-top: clamp(56px, 6vw, 96px); padding-bottom: clamp(20px, 2.6vw, 40px); }
 
   .logo { width: 1em; height: 1em; flex: none; fill: currentColor; vertical-align: -0.14em; }
-  .logo.claude { color: var(--claude); } .logo.agy { color: var(--agy); }
+  .logo.claude { color: var(--claude); } .logo.agy { color: var(--agy); } .logo.grok { color: var(--grok); }
   /* API and local accounts have no maker's mark: a square of their chart colour stands in. */
   .logo.api { color: var(--api); } .logo.local { color: var(--local); }
   td .logo, .linkish .logo { margin-right: 9px; font-size: 1.05em; }
@@ -313,7 +315,7 @@
   .lrow + .lrow { margin-top: 28px; }
   .lname { align-self: center; font: 400 12px/1.3 var(--mono); color: var(--ink-3); }
   .chip { width: 9px; height: 9px; flex: none; background: var(--c, var(--ink)); }
-  .chip.claude { --c: var(--claude); } .chip.codex { --c: var(--codex); } .chip.agy { --c: var(--agy); } .chip.api { --c: var(--api); } .chip.local { --c: var(--local); }
+  .chip.claude { --c: var(--claude); } .chip.codex { --c: var(--codex); } .chip.agy { --c: var(--agy); } .chip.grok { --c: var(--grok); } .chip.api { --c: var(--api); } .chip.local { --c: var(--local); }
   .who { text-decoration: none; display: block; min-width: 0; color: var(--ink); }
   .who:hover { text-decoration: none; }
   .who-name { display: block; font: 500 15px/1.3 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -493,7 +495,7 @@
   .chart .axis { stroke: var(--rule-2); stroke-width: 1; shape-rendering: crispEdges; }
   .chart .hit { fill: transparent; }
   .chart g.day.hot .hit { fill: var(--rule); }
-  .s-claude { fill: var(--claude); } .s-codex { fill: var(--codex); } .s-agy { fill: var(--agy); } .s-api { fill: var(--api); } .s-local { fill: var(--local); }
+  .s-claude { fill: var(--claude); } .s-codex { fill: var(--codex); } .s-agy { fill: var(--agy); } .s-grok { fill: var(--grok); } .s-api { fill: var(--api); } .s-local { fill: var(--local); }
   .s-output { fill: var(--ink); } .s-input { fill: var(--ink); opacity: 0.68; } .s-cache_write { fill: var(--ink); opacity: 0.42; } .s-cache_read { fill: var(--ink); opacity: 0.22; }
   .chart .line { fill: none; stroke: var(--rule-2); stroke-width: 1; stroke-linejoin: round; }
   .chart .line.hot { stroke: var(--c, var(--ink)); stroke-width: 2; }
@@ -503,7 +505,7 @@
   .legend-row { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 16px; font: 400 12px/1.3 var(--mono); color: var(--ink-2); }
   .legend-row span { display: inline-flex; align-items: center; gap: 8px; }
   .legend-row i { width: 9px; height: 9px; background: var(--ink); }
-  .legend-row i.claude { background: var(--claude); } .legend-row i.agy { background: var(--agy); } .legend-row i.codex { background: var(--codex); } .legend-row i.api { background: var(--api); } .legend-row i.local { background: var(--local); }
+  .legend-row i.claude { background: var(--claude); } .legend-row i.agy { background: var(--agy); } .legend-row i.codex { background: var(--codex); } .legend-row i.grok { background: var(--grok); } .legend-row i.api { background: var(--api); } .legend-row i.local { background: var(--local); }
   .legend-row i.input { opacity: 0.68; } .legend-row i.cache_write { opacity: 0.42; } .legend-row i.cache_read { opacity: 0.22; }
   #tip {
     position: fixed; z-index: 30; pointer-events: none; display: none;
@@ -884,6 +886,8 @@
   <pattern id="dd-hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="2.5" y1="0" x2="2.5" y2="5"/></pattern>
   <symbol id="logo-claude" viewBox="0 0 24 24"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></symbol>
   <symbol id="logo-codex" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/></symbol>
+  <!-- Grok: drawdown's own drawing of a slashed ring, square-ended, not xAI's artwork. -->
+  <symbol id="logo-grok" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.8"><path d="M19.73 9.93A8 8 0 1 1 14.07 4.27"/><path d="M2.5 21.5 21.5 2.5"/></g></symbol>
   <symbol id="logo-agy" viewBox="0 0 24 24"><path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></symbol>
 </svg>
 <a class="skip" href="#main">Skip to content</a>
@@ -990,6 +994,7 @@
             <option value="claude">Claude</option>
             <option value="codex">OpenAI Codex</option>
             <option value="agy">AGY / Antigravity</option>
+            <option value="grok">Grok</option>
           </select>
         </div>
         <div class="field">
@@ -1036,7 +1041,7 @@
         <div class="field wide">
           <label for="f-profile">Profile folder</label>
           <input id="f-profile" autocomplete="off" spellcheck="false" placeholder="Blank for the default profile">
-          <small>A second or third login needs its own folder, such as ~/.claude-2 or ~/.codex-work.</small>
+          <small>A second or third login needs its own folder, such as ~/.claude-2, ~/.codex-work or ~/.grok-work.</small>
         </div>
         <div class="field">
           <label for="f-cli">CLI path</label>
@@ -1105,12 +1110,13 @@ const PROVIDERS = {
   claude: { name: 'Claude', cli: 'claude' },
   codex: { name: 'Codex', cli: 'codex' },
   agy: { name: 'Antigravity', cli: 'agy' },
+  grok: { name: 'Grok', cli: 'grok' },
   api: { name: 'API', cli: '' },
   local: { name: 'Local', cli: '' },
 };
 // Providers with plan limits. API and local accounts have none: their usage comes from the raw
 // log sources in the config, so they join only the usage, budget, history and accounts views.
-const PROVIDER_ORDER = ['claude', 'codex', 'agy'];
+const PROVIDER_ORDER = ['claude', 'codex', 'agy', 'grok'];
 const USAGE_ORDER = [...PROVIDER_ORDER, 'api', 'local'];
 // A provider's name on a chart of dollars: an API account's dollars are what it was charged.
 function seriesName(p, dollars) { return dollars && p === 'api' ? 'API, as charged' : PROVIDERS[p]?.name || p; }
@@ -1291,7 +1297,7 @@ function statusOf(b, p) {
 }
 function groupLabel(snap, b) {
   const g = String(b.group || '').trim();
-  if (!g || /^(claude|codex)$/i.test(g)) return '';
+  if (!g || /^(claude|codex|grok)$/i.test(g)) return '';
   if (snap.account.provider === 'claude' && /^claude /i.test(g)) return g.replace(/^claude /i, '') + ' only';
   return g.replace(/ models$/i, '');
 }
@@ -1347,6 +1353,7 @@ function stateOf(snap) {
     return n > 0 ? ['In use', 'ok', `Counted from the log sources at every reading: ${plural(n, 'turn')} in the last 30 days.`]
       : ['No recent use', 'idle', 'No turn in the log sources has matched it in the last 30 days.'];
   }
+  if (snap.account.provider === 'grok') return grokState(snap);
   switch (snap.auth_status) {
     case 'live_oauth': return ['Live', 'ok', 'Limits are read straight from the provider.'];
     case 'local_and_hook': return ['Live', 'ok', 'Limits come from this profile\'s own CLI: after each turn, and on request when it is idle.'];
@@ -1356,6 +1363,19 @@ function stateOf(snap) {
     default: return ['Could not read', 'crit', 'The provider did not answer the last check.'];
   }
 }
+// Grok's limit is not asked for: it is read from the plan reading Grok Build writes to its log
+// each time it is used, so it is as fresh as the last Grok session. insight.rs says the same.
+function grokState(snap) {
+  switch (snap.auth_status) {
+    case 'live_oauth':
+    case 'local_and_hook': return ['As of last use', 'ok', 'The limit is read from the log Grok Build writes each time you use it, so it is as fresh as your last Grok session.'];
+    case 'local_only': return ['Waiting for a reading', 'idle', 'Signed in. The limit appears after your next Grok session: it is read from the log Grok Build writes each time you use it.'];
+    case 'needs_auth': return ['Sign-in needed', 'warn', 'This Grok Build home has no login. Run grok login in a terminal.'];
+    case 'not_installed': return ['CLI not found', 'idle', 'drawdown could not find the grok command or a Grok Build home folder.'];
+    default: return ['Could not read', 'crit', snap.hint || 'Grok Build\'s files are not in the form drawdown knows.'];
+  }
+}
+// Grok Build signs in from its own CLI, so its accounts get no button.
 function canSignIn(snap) { return snap.account.provider === 'claude' || snap.account.provider === 'codex'; }
 
 /* ------------------------------------------------------------ components */
@@ -2783,7 +2803,7 @@ function sourcesBlock(r) {
   const list = (r.sources || []).filter(src => !(src.name === 'inbox' && !src.files));
   const un = r.accounts.find(isUnclaimed), u30 = un?.usage?.last_30d;
   const scan = copyCode('drawdown ingest scan <path>');
-  const head = `<div class="block-head"><h2>Log sources</h2><p>Logs from other tools that drawdown reads for API and local accounts, beside the Claude, Codex and Antigravity logs it finds by itself.</p></div>`;
+  const head = `<div class="block-head"><h2>Log sources</h2><p>Logs from other tools that drawdown reads for API and local accounts, beside the ${r.accounts.some(s => s.account.provider === 'grok') ? 'Claude, Codex, Antigravity and Grok' : 'Claude, Codex and Antigravity'} logs it finds by itself.</p></div>`;
   if (!list.length && !un) {
     return `<section class="block" id="sources" style="padding-bottom:28px">${head}
       <p class="note" style="margin-top:0">None yet. A harness sending requests to OpenRouter, or a model server at home, can be counted too: ${scan} checks a file or folder without storing anything, and prints the entry to add to the settings file.</p>
@@ -2835,7 +2855,8 @@ function viewAccounts(r) {
       // A login that works needs no button on its row: signing in again is kept with the details.
       const signedIn = canSignIn(s) && ['live_oauth', 'local_and_hook', 'local_only', 'error'].includes(s.auth_status);
       const who = a.account_identifier || s.detected_identity || '';
-      const sub = identOf(s) ? esc(identOf(s)) : isMetered(s) ? esc(claimText(a)) : s.account.provider === 'agy' ? (isLive(s) ? 'Signed in with Google' : 'Not signed in') : 'No email detected';
+      const sub = identOf(s) ? esc(identOf(s)) : isMetered(s) ? esc(claimText(a)) : s.account.provider === 'agy' ? (isLive(s) ? 'Signed in with Google' : 'Not signed in')
+        : s.account.provider === 'grok' ? (['local_and_hook', 'local_only'].includes(s.auth_status) ? 'Signed in to Grok Build' : 'Not signed in') : 'No email detected';
       // API and local accounts: read-only, from the settings file and the log sources.
       const m30 = s.usage?.last_30d || {}, low = lowBalanceOf(a);
       const meteredMore = () => `<div class="acct-more" id="more-${esc(id)}">
@@ -3159,7 +3180,7 @@ function route() {
 // ticks to ink with its lowest level, the marker settles at the tightest limit, and the pane
 // drains away. Under a second from the data to the page; with reduced motion, no movement at all.
 const Loader = (() => {
-  const NAMES = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', api: 'API', local: 'Local' };
+  const NAMES = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', grok: 'Grok', api: 'API', local: 'Local' };
   const SETTLE = 560;  // the level falls and the list ticks
   const DRAIN = 380;   // matches ld-drain
   const el = document.getElementById('loader');

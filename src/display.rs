@@ -208,11 +208,18 @@ fn render_account(out: &mut String, snap: &AccountSnapshot, use_color: bool) {
         crate::model::Provider::Agy => c(BLUE),
         crate::model::Provider::Codex => c(GREEN),
         crate::model::Provider::Claude => c(MAGENTA),
+        // Every basic terminal colour is taken: Grok's name is printed plain.
+        crate::model::Provider::Grok => "",
         crate::model::Provider::Api => c(CYAN),
         crate::model::Provider::Local => c(DIM),
     };
 
     let (status_color, status_label) = match snap.auth_status {
+        // Grok's limit is read from the log Grok Build writes each time it is used: as fresh as
+        // the last Grok session, so not called live.
+        AuthStatus::LocalAndHook if snap.account.provider == crate::model::Provider::Grok => {
+            (c(CYAN), "FROM GROK LOG")
+        }
         AuthStatus::LiveOauth => (c(GREEN), "LIVE OAUTH"),
         AuthStatus::LocalAndHook => (c(CYAN), "LIVE HOOK"),
         AuthStatus::LocalOnly => (c(YELLOW), "LOCAL LOGS"),

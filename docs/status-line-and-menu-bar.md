@@ -13,7 +13,7 @@ $ drawdown line --compact
 Cl 62% · Cx 12%! · Ag 100%
 ```
 
-Each provider shows its tightest limit: the percent left and the time until that limit resets. `!` marks a limit that is low or on course to run out before it resets. `spent` replaces the percent when a limit is used up. `--provider claude` shows one provider. When the saved reading is older than `--stale-after` minutes (15 by default), the line says how old it is (`drawdown: last read 42m ago`) instead of showing old numbers. `--format json` prints the same answer with every field. The exit code lets a script react without parsing:
+Each provider shows its tightest limit: the percent left and the time until that limit resets. `!` marks a limit that is low or on course to run out before it resets. `spent` replaces the percent when a limit is used up. `--provider claude` shows one provider. Grok shows as `Grok` (`Gk` with `--compact`), with the percent as of your last Grok session: drawdown reads it from the log Grok Build writes each time you use it. When the saved reading is older than `--stale-after` minutes (15 by default), the line says how old it is (`drawdown: last read 42m ago`) instead of showing old numbers. `--format json` prints the same answer with every field. The exit code lets a script react without parsing:
 
 | Exit | Meaning |
 | --- | --- |

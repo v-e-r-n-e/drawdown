@@ -26,7 +26,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use config::{expand_tilde, load_config, save_config, slugify, DrawdownConfig};
 use model::{AccountConfig, BillingCycle, CreditBalance, Provider};
-use providers::{claude, codex, collect_all, collect_and_record, resolve_binary};
+use providers::{claude, codex, collect_all, collect_and_record, grok, resolve_binary};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -38,7 +38,7 @@ use std::time::Duration;
 #[command(
     name = "drawdown",
     version,
-    about = "Track AI subscriptions, live OAuth quotas, credits, and projected spend across AGY, Codex, and Claude"
+    about = "Track AI subscriptions, live OAuth quotas, credits, and projected spend across Claude, Codex, AGY and Grok"
 )]
 struct Cli {
     /// Custom path to config.json (defaults to ~/.config/drawdown/config.json)
@@ -133,7 +133,7 @@ enum Commands {
         #[arg(long)]
         card: Option<String>,
     },
-    /// Launch a tracked account's CLI (`claude`, `codex`, or `agy`) with its isolated profile env
+    /// Launch a tracked account's CLI (`claude`, `codex`, `agy` or `grok`) with its isolated profile env
     Run {
         /// Account ID from `drawdown accounts list`
         account_id: String,
@@ -143,7 +143,7 @@ enum Commands {
     },
     /// Check OAuth login status and optionally configure Claude Code's official statusLine hook
     Setup {
-        /// Provider to inspect or configure: all, claude, codex, agy
+        /// Provider to inspect or configure: all, claude, codex, agy, grok
         #[arg(default_value = "all")]
         provider: String,
         /// Specific Claude account ID (omit to configure ALL Claude accounts)
@@ -169,7 +169,7 @@ enum Commands {
     },
     /// Suggest which account to use next (drawdown never switches accounts for you)
     Next {
-        /// Only rank this provider's accounts: claude, codex or agy
+        /// Only rank this provider's accounts: claude, codex, agy or grok
         #[arg(long)]
         provider: Option<String>,
     },
@@ -224,7 +224,7 @@ enum AccountAction {
     List,
     /// Add or update a subscription/profile
     Add {
-        /// Provider: agy, codex, or claude
+        /// Provider: claude, codex, agy, grok, api or local
         #[arg(long)]
         provider: String,
         /// Display name (e.g. "Claude Max #2")
@@ -251,7 +251,7 @@ enum AccountAction {
         /// Payment card or funding label (e.g. "Amex Gold ••1004")
         #[arg(long)]
         card: Option<String>,
-        /// Custom profile dir (e.g. ~/.claude-2, ~/.codex-work). Auto-assigned if adding a 2nd/3rd account!
+        /// Custom profile dir (e.g. ~/.claude-2, ~/.codex-work, or a Grok account's GROK_HOME). Auto-assigned if adding a 2nd/3rd account!
         #[arg(long)]
         profile_dir: Option<String>,
         /// Custom CLI binary path override
@@ -575,7 +575,7 @@ fn run_accounts(
             credits_unit,
         } => {
             let Some(prov) = Provider::from_str_loose(&provider) else {
-                bail!("Unknown provider `{provider}`. Use one of: agy, codex, claude, api, local.");
+                bail!("Unknown provider `{provider}`. Use one of: claude, codex, agy, grok, api, local.");
             };
             let Some(cycle) = BillingCycle::from_str_loose(&billing_cycle) else {
                 bail!("Unknown billing cycle `{billing_cycle}`. Use: monthly, annual, payg, free.");
@@ -588,18 +588,19 @@ fn run_accounts(
                 .or_else(|| pricing::suggested_monthly_price(&plan))
                 .unwrap_or(0.0);
 
-            // Auto-assign isolated profile_dir if adding a second/third Claude or Codex account
+            // Auto-assign isolated profile_dir if adding a second/third Claude, Codex or Grok account
             let already_has_default = cfg
                 .accounts
                 .iter()
                 .any(|a| a.provider == prov && a.id != slug && a.profile_dir.is_none());
             let resolved_profile_dir = match profile_dir {
                 Some(p) if !p.trim().is_empty() => Some(p),
-                _ if already_has_default && matches!(prov, Provider::Claude | Provider::Codex) => {
+                _ if already_has_default && matches!(prov, Provider::Claude | Provider::Codex | Provider::Grok) => {
                     let prefix = match prov {
                         Provider::Claude => "~/.claude",
                         Provider::Codex => "~/.codex",
-                        // Not reached: only Claude and Codex profiles get a folder.
+                        Provider::Grok => "~/.grok",
+                        // Not reached: only Claude, Codex and Grok profiles get a folder.
                         Provider::Agy | Provider::Api | Provider::Local => "~/.agy",
                     };
                     let auto_dir = format!("{prefix}-{slug}");
@@ -655,6 +656,8 @@ fn run_accounts(
                 println!("Added account `{slug}` to {}", path.display());
                 if metered {
                     println!("Give it a \"match\" rule or a \"service\" in the config file so it claims turns from your raw log sources (see docs/sources.md).");
+                } else if prov == Provider::Grok {
+                    println!("Grok Build signs in from its own CLI. If this home has no login yet, run:  drawdown auth login {slug}");
                 } else {
                     println!("To sign into this profile via OAuth, run:  drawdown auth login {slug}");
                 }
@@ -709,6 +712,9 @@ fn run_connect(
     if prov.is_metered() {
         bail!("api and local accounts have no sign-in. Add one with `drawdown accounts add --provider {}` and a match rule in the config (see docs/sources.md).", prov.as_str());
     }
+    if prov == Provider::Grok {
+        bail!("Grok Build signs in from its own CLI: add the account with `drawdown accounts add --provider grok --label Grok`, then run `drawdown auth login <id>` (or `grok login`) in a terminal.");
+    }
     let (mut cfg, path, _) = load_config(custom_cfg)?;
     let count = cfg.accounts.iter().filter(|a| a.provider == prov).count();
     let mut n = count + 1;
@@ -727,7 +733,7 @@ fn run_connect(
             Provider::Codex => "~/.codex",
             Provider::Agy => "~/.agy",
             // Turned away above.
-            Provider::Api | Provider::Local => "",
+            Provider::Grok | Provider::Api | Provider::Local => "",
         };
         Some(format!("{prefix}-{n}"))
     } else {
@@ -744,7 +750,7 @@ fn run_connect(
             Provider::Claude => "Claude Subscription".to_string(),
             Provider::Codex => "ChatGPT Subscription".to_string(),
             Provider::Agy => "Google AI".to_string(),
-            Provider::Api | Provider::Local => String::new(),
+            Provider::Grok | Provider::Api | Provider::Local => String::new(),
         },
         monthly_cost_usd: monthly_cost,
         billing_cycle: BillingCycle::Monthly,
@@ -857,6 +863,23 @@ fn run_auth_login(custom_cfg: Option<&std::path::Path>, account_id: &str) -> Res
                 bail!("`agy` exited with status {status}");
             }
         }
+        Provider::Grok => {
+            let Some(bin) = resolve_binary("grok", acc.cli_path.as_deref()) else {
+                bail!("`grok` CLI not found. Install Grok Build first.");
+            };
+            let grok_home = grok::resolve_grok_home(acc);
+            fs::create_dir_all(&grok_home)?;
+            println!("Launching `grok login` with GROK_HOME={}...", grok_home.display());
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.arg("login").env("GROK_HOME", &grok_home);
+            for (k, v) in &acc.env {
+                cmd.env(k, v);
+            }
+            let status = cmd.status().context("Failed to launch `grok login`")?;
+            if !status.success() {
+                bail!("`grok login` exited with status {status}");
+            }
+        }
         Provider::Api | Provider::Local => {
             bail!("`{account_id}` is an {} account: it has no sign-in, its usage comes from raw log sources.", acc.provider.as_str());
         }
@@ -879,6 +902,7 @@ fn run_profile_cli(
         Provider::Claude => ("claude", resolve_binary("claude", acc.cli_path.as_deref())),
         Provider::Codex => ("codex", resolve_binary("codex", acc.cli_path.as_deref())),
         Provider::Agy => ("agy", resolve_binary("agy", acc.cli_path.as_deref())),
+        Provider::Grok => ("grok", resolve_binary("grok", acc.cli_path.as_deref())),
         Provider::Api | Provider::Local => {
             bail!("`{account_id}` is an {} account: it has no CLI to run.", acc.provider.as_str())
         }
@@ -913,6 +937,11 @@ fn run_profile_cli(
                 fs::create_dir_all(&p)?;
                 cmd.env("HOME", p);
             }
+        }
+        Provider::Grok => {
+            let grok_home = grok::resolve_grok_home(acc);
+            fs::create_dir_all(&grok_home)?;
+            cmd.env("GROK_HOME", grok_home);
         }
         // Turned away above.
         Provider::Api | Provider::Local => {}
@@ -1021,6 +1050,34 @@ fn run_setup(
         }
         println!("   Login:    Run `drawdown auth login <account_id>` for each Claude account.");
         println!("   Switch:   Launch any profile with `drawdown run <account_id>` (sets CLAUDE_CONFIG_DIR automatically).");
+    }
+
+    if filter == "all" || filter == "grok" || filter == "xai" || filter == "grok-build" {
+        let bin = resolve_binary("grok", None);
+        println!("\n4. Grok Build (files only: session usage files and the plan readings in its log)");
+        match bin {
+            Some(p) => println!("   Binary:   found at {}", p.display()),
+            None => println!("   Binary:   NOT FOUND (install Grok Build first)"),
+        }
+        let accounts: Vec<&AccountConfig> = cfg.accounts.iter().filter(|a| a.provider == Provider::Grok).collect();
+        if accounts.is_empty() {
+            println!("   No Grok accounts in config. Add one with `drawdown accounts add --provider grok --label Grok`.");
+        }
+        for acc in accounts {
+            let home = grok::resolve_grok_home(acc);
+            // Looked for, never opened.
+            let login = home.join("auth.json").is_file();
+            println!(
+                "   Profile:  {:<18} ({}) -> sessions {}, log {}, login {}",
+                acc.id,
+                home.display(),
+                if grok::sessions_dir(&home).is_dir() { "present" } else { "missing" },
+                if grok::log_path(&home).is_file() { "present" } else { "missing" },
+                if login { "present" } else { "missing" }
+            );
+        }
+        println!("   Login:    Run `grok login` in a terminal (or `drawdown auth login <account_id>`, which sets GROK_HOME).");
+        println!("   Limits:   Read from the log Grok Build writes each time you use it: as fresh as your last Grok session.");
     }
 
     Ok(())

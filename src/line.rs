@@ -25,7 +25,7 @@ pub struct LineArgs {
     /// plain, ansi (terminal colours), tmux (#[fg=...] styles) or json
     #[arg(long, value_enum, default_value_t = LineFormat::Plain)]
     pub format: LineFormat,
-    /// Show one provider only: claude, codex or agy
+    /// Show one provider only: claude, codex, agy or grok
     #[arg(long)]
     pub provider: Option<String>,
     /// Two-letter provider names and no reset times
@@ -118,7 +118,7 @@ pub fn run(args: &LineArgs, json: bool) -> Result<i32> {
     let filter = match args.provider.as_deref() {
         Some(p) => Some(
             Provider::from_str_loose(p)
-                .ok_or_else(|| anyhow!("Unknown provider `{p}`. Use one of: claude, codex, agy."))?,
+                .ok_or_else(|| anyhow!("Unknown provider `{p}`. Use one of: claude, codex, agy, grok."))?,
         ),
         None => None,
     };
@@ -245,6 +245,7 @@ fn short_name(p: Provider) -> &'static str {
         Provider::Claude => "Cl",
         Provider::Codex => "Cx",
         Provider::Agy => "Ag",
+        Provider::Grok => "Gk",
         Provider::Api => "Api",
         Provider::Local => "Lo",
     }

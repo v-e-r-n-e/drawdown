@@ -12,12 +12,12 @@ One portable binary with ANSI terminal output, `--json` for menu bars and script
 | `drawdown line [--format plain\|ansi\|tmux\|json] [--compact]` | One short line for tmux or a shell prompt, from the last saved reading, in a few milliseconds (see [the status line](status-line-and-menu-bar.md#the-status-line)) |
 | `drawdown menubar [--dump\|--install\|--uninstall]` | macOS menu bar item: a popover with the compact dashboard on click, every limit in its menu on right click, and the dashboard in its own window; it reads on the same interval as `serve` (see [the menu bar](status-line-and-menu-bar.md#the-menu-bar-macos)) |
 | `drawdown init [--claude-accounts N] [--codex-accounts N]` | Write `~/.config/drawdown/config.json` with default accounts ([getting started](getting-started.md)) |
-| `drawdown connect [claude\|codex\|agy]` | Add a new account and run its browser sign-in in one step |
-| `drawdown auth login <account_id>` | Run official OAuth login inside that account's isolated profile |
-| `drawdown run <account_id> [args...]` | Launch that account's CLI with its isolated `CLAUDE_CONFIG_DIR` / `CODEX_HOME` |
-| `drawdown setup [all\|agy\|codex\|claude]` | Check OAuth status and optionally wire Claude `statusLine` (`--apply`, or `--dry-run` to see what would be written) |
+| `drawdown connect [claude\|codex\|agy]` | Add a new account and run its browser sign-in in one step (a Grok account is added with `drawdown accounts add --provider grok`) |
+| `drawdown auth login <account_id>` | Run official OAuth login inside that account's isolated profile (for Grok, `grok login` with the account's `GROK_HOME`) |
+| `drawdown run <account_id> [args...]` | Launch that account's CLI with its isolated `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GROK_HOME` |
+| `drawdown setup [all\|agy\|codex\|claude\|grok]` | Check OAuth status and optionally wire Claude `statusLine` (`--apply`, or `--dry-run` to see what would be written); for Grok it reports what is in each account's Grok Build home and changes nothing |
 | `drawdown accounts list\|add\|remove\|set-credits` | Manage subscriptions, cards, credits, and multi-account profiles ([accounts](accounts.md)) |
-| `drawdown next [--provider claude\|codex\|agy]` | Suggest which account to use next, ranked by where each will stand at its reset, with the command to start it. A suggestion only: drawdown never switches accounts for you (`--json`) |
+| `drawdown next [--provider claude\|codex\|agy\|grok]` | Suggest which account to use next, ranked by where each will stand at its reset, with the command to start it. A suggestion only: drawdown never switches accounts for you (`--json`) |
 | `drawdown waste [--days 30]` | How much of each limit expired unused at its reset, how long limits sat at zero, and an estimated dollar value of unused weekly capacity (`--json`) |
 | `drawdown alerts [--limit 20]` / `drawdown alerts test` | Recent alerts (`--json`), or send one sample desktop notification to check they reach you ([alerts](alerts.md)) |
 | `drawdown projects [--days 30] [--json]` | Usage by project folder: tokens, turns, estimated cost at API rates, share, last active, and the split by tool and account |

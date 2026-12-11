@@ -92,6 +92,37 @@ pub fn known_price(model: &str) -> Option<ModelPrice> {
         return Some(claude(1.0, 5.0, 0.1));
     }
 
+    // xAI Grok family. List prices per million tokens (input / cached input / output) from xAI's
+    // pricing page (docs.grok.com/developers/pricing), read on 2026-12-11. xAI publishes no
+    // cache-write price: a prompt written to the cache is billed as input, so cache writes are at
+    // the input rate. Reasoning is billed as output and is already inside the output count.
+    // A request whose prompt reaches 200k tokens is billed at a higher rate for all of its tokens
+    // (twice these rates; 1.5 times for Grok 4.7 Fast). That rule is not applied here: Grok
+    // Build's usage file sums each prompt's model calls, so the size of a single request's prompt
+    // is not known, and the lower rate is used for every turn. Names from other tools carry a
+    // prefix ("x-ai/grok-4.7" on OpenRouter, "xai/...", "spacexai/grok-4.7" on Vercel's
+    // gateway); matching the name inside covers them. A Grok model the page does not list falls
+    // to the fallback rate like any other unknown model.
+    let grok = |input: f64, cache_read: f64, output: f64| ModelPrice {
+        input_per_mtok: input,
+        output_per_mtok: output,
+        cache_read_per_mtok: cache_read,
+        cache_write_per_mtok: input,
+    };
+    if m.contains("grok-4.7") && m.contains("fast") {
+        // Grok 4.7 Fast, Grok Build only: twice the Grok 4.7 rates.
+        return Some(grok(4.0, 1.0, 12.0));
+    }
+    if m.contains("grok-4.7") || m.contains("grok-4.6") {
+        return Some(grok(2.0, 0.50, 6.0));
+    }
+    if m.contains("grok-4.5") {
+        return Some(grok(2.0, 0.30, 6.0));
+    }
+    if m.contains("grok-4.3") || m.contains("grok-4.20") {
+        return Some(grok(1.25, 0.20, 2.50));
+    }
+
     // OpenAI / Codex family
     // Current models first, since their names also match the older rules below. List prices
     // per million tokens from LiteLLM's public price table (the one ccusage uses), read on
@@ -246,6 +277,10 @@ pub fn infer_monthly_price(provider: crate::model::Provider, tier: &str) -> Opti
                 None
             }
         }
+        // Grok's plan names are not inferred: "Premium" is $30 on The X Subscription but names
+        // older X Premium plans too, and older Grok Build and SuperGrok plans keep prices of
+        // their own. Only "free" (above) is certain; the user sets any other price.
+        crate::model::Provider::Grok => None,
         // Billed per token, or your own hardware: no plan to infer a price from.
         crate::model::Provider::Api | crate::model::Provider::Local => None,
     }
@@ -300,5 +335,30 @@ mod tests {
         let codex = lookup_price("gpt-5-codex");
         let cost2 = codex.estimate_usd(1_000_000, 1_000_000, 0, 0);
         assert!((cost2 - 11.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn grok_models_are_priced_by_any_tools_name_for_them() {
+        // A million each of input, output, cache read and cache write.
+        let all = |m: &str| known_price(m).map(|p| (p.estimate_usd(1_000_000, 1_000_000, 1_000_000, 1_000_000) * 100.0).round() / 100.0);
+        // Grok 4.7: $2 in, $6 out, $0.50 cached, cache writes at the input rate.
+        assert_eq!(all("grok-4.7"), Some(10.50));
+        assert_eq!(all("x-ai/grok-4.7"), Some(10.50));
+        assert_eq!(all("xai/grok-4.7"), Some(10.50));
+        assert_eq!(all("spacexai/grok-4.7"), Some(10.50));
+        assert_eq!(all("grok-4.6"), Some(10.50));
+        // Grok 4.7 Fast costs twice Grok 4.7.
+        assert_eq!(all("grok-4.7-fast"), Some(21.0));
+        // Grok 4.5's cache reads are $0.30.
+        assert_eq!(all("grok-4.5"), Some(10.30));
+        // Grok 4.3 and the 4.20 models: $1.25 / $0.20 / $2.50.
+        assert_eq!(all("grok-4.3"), Some(5.20));
+        assert_eq!(all("grok-4.20-0309-reasoning"), Some(5.20));
+        assert_eq!(all("x-ai/grok-4.20-multi-agent-0309"), Some(5.20));
+        // A Grok model the page does not list is not known, so it takes the fallback.
+        assert!(known_price("grok-code-fast-1").is_none());
+        // Plan prices are not guessed for Grok, except a free plan.
+        assert_eq!(infer_monthly_price(crate::model::Provider::Grok, "SuperGrok Heavy"), None);
+        assert_eq!(infer_monthly_price(crate::model::Provider::Grok, "Free"), Some(0.0));
     }
 }

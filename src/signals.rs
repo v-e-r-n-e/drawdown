@@ -294,7 +294,7 @@ pub fn render_waste(s: &windows::WasteSummary, color: bool, now: i64) -> String 
 pub async fn run_next(custom_cfg: Option<&Path>, provider: Option<&str>, as_json: bool) -> Result<()> {
     let filter = match provider {
         Some(p) => Some(
-            Provider::from_str_loose(p).ok_or_else(|| anyhow!("Unknown provider `{p}`. Use claude, codex or agy."))?,
+            Provider::from_str_loose(p).ok_or_else(|| anyhow!("Unknown provider `{p}`. Use claude, codex, agy or grok."))?,
         ),
         None => None,
     };

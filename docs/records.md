@@ -39,12 +39,14 @@ Output tokens include reasoning. A session is one session id, however many days 
 
 **Turn.** One row in the ledger: one billed model response, as the provider's own log records it
 (a Claude Code message, deduplicated by message id; a Codex `token_count` event; an Antigravity
-step with usage). A turn with no output still counts as a turn.
+step with usage; for Grok, one prompt's usage on one model, however many model calls the prompt
+made, since Grok Build records a prompt's calls summed by model). A turn with no output still
+counts as a turn.
 
 **Output tokens.** The ledger's `output` figure for a turn: the tokens the provider bills as
 output. Reasoning is part of it for every provider drawdown reads: Claude Code's `output_tokens`
-includes thinking, Codex's `output_tokens` includes `reasoning_output_tokens`, and Antigravity's
-thinking count is a part of its output count. The ledger also keeps reasoning on its own, as a
+includes thinking, Codex's `output_tokens` includes `reasoning_output_tokens`, Antigravity's
+thinking count is a part of its output count, and so is Grok Build's `reasoningTokens`. The ledger also keeps reasoning on its own, as a
 part of output; records never add it a second time.
 
 **Local day.** A calendar day in the machine's time zone at the time of the reading. A day runs
@@ -61,7 +63,7 @@ today and the report's today are always the same date.
 clock set wrong somewhere) are left out until their time comes.
 
 **Counted providers.** Every event except two counts turns from the subscriptions (`claude`,
-`codex`, `agy`) and from API services billed per token (`api`), never from models run on your own
+`codex`, `agy`, `grok`) and from API services billed per token (`api`), never from models run on your own
 hardware (`local`): a rig at home should not swamp records that cost money to set.
 `local_output_day` counts `local` only. `return_month` counts the subscriptions only. A turn's
 provider is the provider of the log folder it was read from. Turns from any other source are left
@@ -76,7 +78,7 @@ else the account's own price (`price_per_mtok` or `price_like`), else the price 
 turn with none of these has no value.
 
 **Providers and turns of a record.** Each record lists the counted providers with at least one
-turn behind it, as ids in alphabetical order (`agy`, `api`, `claude`, `codex`, `local`), and how
+turn behind it, as ids in alphabetical order (`agy`, `api`, `claude`, `codex`, `grok`, `local`), and how
 many turns lie behind its value, including turns with no output.
 
 **Ties.** When two periods have the same value, the one that ended first holds the record: a
@@ -137,8 +139,8 @@ value of 3.25 means the month's subscription use would have cost 3.25 times the 
 rates.
 
 The month's subscription dollars come from the readings in `history.jsonl`. From December 2026
-each reading records `subscription_usd`: the monthly price of every Claude, Codex and Antigravity
-account drawdown tracks at that moment (the shared Claude profile's unassigned logins excluded),
+each reading records `subscription_usd`: the monthly price of every Claude, Codex, Antigravity and
+Grok account drawdown tracks at that moment (the shared Claude profile's unassigned logins excluded),
 with free plans as $0 and pay-as-you-go accounts left out. A monthly or annual plan with no price
 set or detected makes that reading's figure unknown, written as `null`. A reading taken before
 drawdown recorded the field has no `subscription_usd` at all; it says nothing about the price and

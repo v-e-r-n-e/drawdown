@@ -1,6 +1,6 @@
 # Accounts, plans and cards
 
-drawdown tracks several personal and work subscriptions per provider (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, custom `HOME`), with each one's monthly price, renewal day, payment card, and manual credit or gift-card balances.
+drawdown tracks several personal and work subscriptions per provider (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, custom `HOME`), with each one's monthly price, renewal day, payment card, and manual credit or gift-card balances.
 
 ## Adding subscriptions, costs, cards and more accounts
 
@@ -29,19 +29,34 @@ drawdown accounts add \
   --card "Company Card" \
   --profile-dir ~/.codex-work
 
+# Add a Grok Build login kept in its own GROK_HOME, then sign it in with GROK_HOME=~/.grok-work grok login
+drawdown accounts add \
+  --provider grok \
+  --label "Grok (Work)" \
+  --monthly-cost 30 \
+  --profile-dir ~/.grok-work
+
 # Track a prepaid credit balance or card on any account
 drawdown accounts set-credits claude-default 85.00 --total 100.00 --unit USD --label "Console Credits"
 ```
 
-`drawdown accounts list` shows what is configured and `drawdown accounts remove <id>` takes an account out. `drawdown connect claude` (or `codex`, `agy`) adds a new account and runs its browser sign-in in one step.
+`drawdown accounts list` shows what is configured and `drawdown accounts remove <id>` takes an account out. `drawdown connect claude` (or `codex`, `agy`) adds a new account and runs its browser sign-in in one step. Grok Build signs in from its own CLI, so a Grok account is added with `drawdown accounts add --provider grok` and signed in with `grok login` in a terminal.
+
+`drawdown init`, and a first run with no config file, add one account for each of Claude, Codex and Antigravity, and a Grok account (`grok-default`) when `~/.grok/sessions` (or `$GROK_HOME/sessions`) exists. A second Grok account added without `--profile-dir` gets a folder of its own, `~/.grok-<id>`.
 
 For accounts that are not subscriptions, an `api` account for a service that charges per token and a `local` account for a model you run yourself, see [sources.md](sources.md).
 
 ## How multi-account sign-in works
 
-`drawdown` never stores raw OAuth tokens or passwords. On macOS, Claude Code natively isolates each `CLAUDE_CONFIG_DIR` (`~/.claude`, `~/.claude-2`, `~/.claude-3`) into its own macOS Keychain slot, and Codex isolates each `CODEX_HOME` (`~/.codex`, `~/.codex-2`). `drawdown` leaves your primary Claude profile unset (`~/.claude`) so it never collides with your existing Keychain login.
+`drawdown` never stores raw OAuth tokens or passwords. On macOS, Claude Code natively isolates each `CLAUDE_CONFIG_DIR` (`~/.claude`, `~/.claude-2`, `~/.claude-3`) into its own macOS Keychain slot, and Codex isolates each `CODEX_HOME` (`~/.codex`, `~/.codex-2`). Grok Build keeps its login, sessions and log in its `GROK_HOME` (`~/.grok` by default). `drawdown` leaves your primary Claude profile unset (`~/.claude`) so it never collides with your existing Keychain login.
 
-`drawdown auth login <account_id>` runs the provider's official browser login inside that account's profile, and `drawdown run <account_id> [args...]` starts that account's CLI with its own `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+`drawdown auth login <account_id>` runs the provider's official browser login inside that account's profile, and `drawdown run <account_id> [args...]` starts that account's CLI with its own `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `GROK_HOME`. For a Grok account, `drawdown auth login <account_id>` runs `grok login` with that account's `GROK_HOME`.
+
+## Grok
+
+A Grok account's limit is not asked for. Each time you use Grok Build, it fetches the plan's billing snapshot and writes it to its own log, `logs/unified.jsonl` in its home folder, and drawdown reads the newest one: the weekly or monthly limit (whichever the plan has), the plan's name, and any prepaid balance. So the limit is as fresh as your last Grok session, and the dashboards say so (`As of last use`). An account whose home has sessions but no reading in the log yet shows `Waiting for a reading`. If the period in the newest reading has ended, the limit is shown full, with a note that it is waiting for the next Grok session, as a Claude window that has reset since its last turn is.
+
+drawdown does not guess a Grok plan's price from its name; set `--monthly-cost` (or the price in the dashboard) yourself.
 
 ## One Claude profile, several logins
 

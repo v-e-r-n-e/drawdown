@@ -13,6 +13,28 @@ Records are worked out and kept on this machine only; nothing about them is sent
 
 This is version 1.
 
+## In short
+
+`drawdown records` lists your personal bests over everything in the usage ledger, in local days:
+
+```
+Personal records  local days, from the ledger's first turn on 3 Mar 2026
+
+  Most output in a day                                  4,812,300 tokens   Tue 17 Nov 2026            Claude, Codex · 3,904 turns
+  Most output in seven days                            21,450,118 tokens   12–18 Nov 2026             Claude, Codex · 15,220 turns
+  Most output in a month                               58,003,442 tokens   November 2026              Antigravity, Claude, Codex · 41,876 turns
+  Biggest day at API rates                                       $412.37   Tue 17 Nov 2026            Claude, Codex · 3,904 turns
+  Biggest single session                                3,120,954 tokens   15–16 Nov 2026             Claude · 2,511 turns
+  Most turns in a session                                    2,980 turns   2–3 Dec 2026               Codex
+  Longest streak                                                 26 days   9 Nov – 4 Dec 2026         Antigravity, Claude, Codex · 52,317 turns
+  Best return on a plan                                         none yet
+    It needs a finished calendar month in which drawdown knew every subscription's price throughout: ...
+
+Today so far  1,204,551 tokens output, your 9th biggest day; $96.10 at API rates, your 12th biggest day; a streak of 1 day
+```
+
+Output tokens include reasoning. A session is one session id, however many days it spans and under however many accounts it appears. Ties go to the record set first. A record the data cannot support yet, such as the best return on a plan (it needs a finished month with every plan's price known) or the most of a weekly limit used (four weekly windows in a row), is listed as "none yet" with what it needs, never as zero. Models run on your own hardware get a record of their own and never count toward the others. The turns older than two days are summed once and kept in a small cache, so records add about 10 to 15 ms to a reading. Dollar figures are estimates at API list prices ([data.md](data.md#dollar-figures-are-estimates)).
+
 ## Words used here
 
 **Turn.** One row in the ledger: one billed model response, as the provider's own log records it

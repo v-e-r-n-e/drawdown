@@ -1,5 +1,8 @@
 //! `drawdown menubar`: a small item in the macOS menu bar. A template icon and the tightest limit's
-//! percentage in the bar; the headline, every limit and a few commands in its menu.
+//! percentage in the bar. A click opens a popover with the dashboard's compact view; a right click
+//! (or a control-click) opens the menu: the headline, every limit and a few commands. The full
+//! dashboard opens in a window of its own. Both are drawn by the system's web view from the page
+//! the binary embeds, served in-process (`server::Embedded`, `webview`); nothing listens on a port.
 //!
 //! The item is also a poller, like `serve`: it reads every account on the configured interval
 //! through `collect_and_record`, so the history, the saved reading and anything else wired in there
@@ -10,7 +13,7 @@
 //!
 //! What the item shows (`build_model`) is plain data, built the same way on every platform, so
 //! `--dump` and the tests see exactly the rows the menu gets. Only `gui` (the event loop, status
-//! item and menu) and `rich` (the menu's column layout) are macOS code.
+//! item, menu, popover and window) and `rich` (the menu's column layout) are macOS code.
 
 use crate::config::load_last_report;
 use crate::insight::{
@@ -29,10 +32,6 @@ pub struct MenubarArgs {
     /// Print the title and the menu rows the item would show now, from the saved reading, and exit
     #[arg(long)]
     pub dump: bool,
-    /// Port of the web dashboard that "Open dashboard" opens (it starts `drawdown serve` there if
-    /// nothing is listening)
-    #[arg(long, default_value_t = 7742)]
-    pub port: u16,
     /// Start the menu bar item at login: writes a LaunchAgent to ~/Library/LaunchAgents and loads it
     #[arg(long, conflicts_with_all = ["dump", "uninstall"])]
     pub install: bool,
@@ -81,11 +80,11 @@ pub fn run(config: Option<PathBuf>, args: MenubarArgs, json: bool) -> Result<()>
         if args.uninstall {
             return login::uninstall();
         }
-        gui::run(config, args.port)
+        gui::run(config)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (config, args.port, args.install, args.uninstall);
+        let _ = (config, args.install, args.uninstall);
         anyhow::bail!(
             "The menu bar item is macOS only. Here, `drawdown line` fits a status bar and `drawdown serve` runs the dashboard."
         )
@@ -137,13 +136,13 @@ pub enum Action {
 }
 
 impl Action {
-    /// Where in the dashboard it opens.
+    /// The dashboard view it opens.
     #[cfg(target_os = "macos")]
-    pub fn fragment(self) -> &'static str {
+    pub fn view(self) -> &'static str {
         match self {
-            Action::OpenLimits => "#limits",
-            Action::OpenAccounts => "#accounts",
-            _ => "",
+            Action::OpenLimits => "limits",
+            Action::OpenAccounts => "accounts",
+            _ => "overview",
         }
     }
 }
@@ -801,36 +800,71 @@ mod rich {
 #[cfg(target_os = "macos")]
 mod gui {
     use super::*;
-    use crate::config::{data_dir, last_report_written_at, load_config};
+    use crate::config::{data_dir, last_report_written_at, load_config, DrawdownConfig};
+    use crate::server::{Embedded, TakeReading};
+    use crate::webview::mac::{self, Popover, Signal, Surface};
+    use crate::webview::{popover_frame, window_url, Frame, Message, POPOVER_MIN_HEIGHT};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSScreen, NSStatusBarButton};
+    use objc2_foundation::NSRect;
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
-    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+    use std::process::{Command, Stdio};
+    use std::rc::Rc;
+    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime};
-    use tao::event::{Event, StartCause};
-    use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-    use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, StartCause, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+    use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS};
+    use tao::window::{Window, WindowBuilder};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     enum UserEvent {
         Reading(Reading),
         Menu(MenuEvent),
-        /// The pointer is over the item: freshen the countdowns before the menu opens.
-        Hover,
+        Tray(Press),
+        Shell(Signal),
+        /// A page's theme (true: light), asked after it loads.
+        Theme(Surface, bool),
+        /// Development aid: time to see whether a page has drawn its report.
+        Look(Surface),
+        /// Development aid: whether it has (and its theme if so).
+        Drawn(Surface, Option<bool>),
+        /// Development aid: time to save a page's snapshot, and how that went.
+        Shoot(Surface),
+        Saved(Surface, Result<PathBuf, String>),
+    }
+
+    /// What the pointer did on the menu bar item.
+    enum Press {
+        /// It went over the item.
+        Enter,
+        /// The left button went down, or up.
+        Down,
+        Up,
+        /// A right click or a control-click: the menu is opening.
+        Menu,
     }
 
     enum Reading {
         Started,
-        Done { report: Box<DrawdownReport>, read_at: i64 },
-        Failed { message: String },
+        Done { report: Box<DrawdownReport>, read_at: i64, replies: Vec<Sender<bool>> },
+        Failed { message: String, replies: Vec<Sender<bool>> },
     }
 
-    enum Request {
-        ReadNow,
+    /// A reading asked of the poller.
+    struct Request {
+        /// It must start after this request: an account edit saves the config file first, and
+        /// only a reading that starts after that sees it. "Read now" is answered by one under way.
+        after: bool,
+        /// Told whether the reading landed, once the item and the pages have it.
+        reply: Option<Sender<bool>>,
     }
 
-    /// Everything the item shows comes from here; the menu is rebuilt from it.
+    /// Everything the item shows comes from here; the menu is rebuilt from it, and the pages'
+    /// server is given every reading it takes in.
     #[derive(Default)]
     struct State {
         report: Option<DrawdownReport>,
@@ -841,24 +875,30 @@ mod gui {
     }
 
     impl State {
-        fn apply(&mut self, r: Reading) {
+        /// Takes in a reading; returns who is waiting for it and whether it landed.
+        fn apply(&mut self, r: Reading) -> (Vec<Sender<bool>>, bool) {
             match r {
-                Reading::Started => self.reading = true,
-                Reading::Done { report, read_at } => {
+                Reading::Started => {
+                    self.reading = true;
+                    (Vec::new(), false)
+                }
+                Reading::Done { report, read_at, replies } => {
                     let (merged, kept) = keep_last_good(self.report.as_ref(), *report);
                     self.problem = kept_problem(&kept);
                     self.report = Some(merged);
                     self.read_at = Some(read_at);
                     self.reading = false;
                     self.asked = false;
+                    (replies, true)
                 }
-                Reading::Failed { message } => {
+                Reading::Failed { message, replies } => {
                     self.reading = false;
                     self.asked = false;
                     self.problem = Some(match self.read_at {
                         Some(t) => format!("{message} Showing the reading from {}.", local(t).format("%H:%M")),
                         None => message,
                     });
+                    (replies, false)
                 }
             }
         }
@@ -875,14 +915,33 @@ mod gui {
         }
     }
 
-    pub fn run(config: Option<PathBuf>, port: u16) -> Result<()> {
-        let Some(_lock) = single_instance()? else {
-            eprintln!("drawdown menubar is already running.");
-            return Ok(());
+    /// The pages' server asks the poller, the one reader in the app, for a fresh reading.
+    struct AskPoller(Sender<Request>);
+
+    impl TakeReading for AskPoller {
+        fn take_reading(&self) -> bool {
+            let (tx, rx) = channel();
+            if self.0.send(Request { after: true, reply: Some(tx) }).is_err() {
+                return false;
+            }
+            rx.recv().unwrap_or(false)
+        }
+    }
+
+    pub fn run(config: Option<PathBuf>) -> Result<()> {
+        let mut snapshots = Snapshots::from_env();
+        // The development aid shows nothing and reads nothing, so it may run beside the item.
+        let _lock = match snapshots.is_none().then(single_instance).transpose()? {
+            Some(None) => {
+                eprintln!("drawdown menubar is already running.");
+                return Ok(());
+            }
+            lock => lock.flatten(),
         };
 
         let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-        // A status item only: no Dock icon, no app menu, and no taking focus at launch.
+        // A status item only: no Dock icon, no app menu, and no taking focus at launch. The
+        // dashboard window makes it a regular app while it is open.
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
         event_loop.set_dock_visibility(false);
         event_loop.set_activate_ignoring_other_apps(false);
@@ -891,68 +950,219 @@ mod gui {
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let _ = proxy.send_event(UserEvent::Menu(e));
         })));
-        // Every tray event goes through a handler, or they would pile up in an unread channel.
+        // Every tray event goes through a handler, or they would pile up in an unread channel. It
+        // runs while AppKit handles the click, so a control-click can be told from a click.
         let proxy = event_loop.create_proxy();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-            if matches!(e, TrayIconEvent::Enter { .. }) {
-                let _ = proxy.send_event(UserEvent::Hover);
+            let press = match e {
+                TrayIconEvent::Enter { .. } => Press::Enter,
+                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Down, .. } => {
+                    match MainThreadMarker::new() {
+                        Some(mtm) if mac::control_click(mtm) => Press::Menu,
+                        _ => Press::Down,
+                    }
+                }
+                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => Press::Up,
+                TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Down, .. } => Press::Menu,
+                _ => return,
+            };
+            if matches!(press, Press::Menu) {
+                mac::put_away();
             }
+            let _ = proxy.send_event(UserEvent::Tray(press));
         }));
 
         let (requests, inbox) = channel();
-        let proxy = event_loop.create_proxy();
-        let poller_config = config.clone();
-        std::thread::Builder::new()
-            .name("drawdown-poller".into())
-            .spawn(move || poller(poller_config, proxy, inbox))?;
+        if snapshots.is_none() {
+            let proxy = event_loop.create_proxy();
+            let poller_config = config.clone();
+            std::thread::Builder::new()
+                .name("drawdown-poller".into())
+                .spawn(move || poller(poller_config, proxy, inbox))?;
+        } else {
+            // No reader: asking for a reading fails at once.
+            drop(inbox);
+        }
 
+        // The pages' server: the config as it is now, the saved reading until the poller's
+        // first, and the poller to ask for fresh ones.
+        let (cfg, path, config_error) = match load_config(config.as_deref()) {
+            Ok((cfg, path, _)) => (cfg, path, None),
+            Err(e) => {
+                let path = config.clone().unwrap_or_else(crate::config::config_path);
+                (DrawdownConfig::default(), path, Some(format!("{e:#}.")))
+            }
+        };
+        let saved = if snapshots.is_some() || config_error.is_none() { load_last_report() } else { None };
+        let pages = Arc::new(Embedded::new(
+            path,
+            cfg,
+            config_error,
+            saved.map(|s| s.report),
+            Arc::new(AskPoller(requests.clone())),
+        )?);
+
+        let sink: mac::Sink = {
+            let proxy = event_loop.create_proxy();
+            Rc::new(move |s| {
+                let _ = proxy.send_event(UserEvent::Shell(s));
+            })
+        };
+        let proxy = event_loop.create_proxy();
         let mut state = State::default();
         let mut ui: Option<Ui> = None;
+        let mut views = Views::default();
         let mut quitting = false;
-        event_loop.run(move |event, _, control_flow| {
+        event_loop.run(move |event, target, control_flow| {
+            let Some(mtm) = MainThreadMarker::new() else { return };
             match event {
-                Event::NewEvents(StartCause::Init) => match Ui::new(&state.model()) {
-                    Ok(u) => ui = Some(u),
-                    Err(e) => {
-                        eprintln!("drawdown menubar: could not add the menu bar item: {e:#}");
-                        quitting = true;
+                Event::NewEvents(StartCause::Init) => {
+                    views.light = mac::system_is_light(mtm);
+                    let private = snapshots.is_some();
+                    if !private {
+                        match Ui::new(&state.model()) {
+                            Ok(u) => ui = Some(u),
+                            Err(e) => {
+                                eprintln!("drawdown menubar: could not add the menu bar item: {e:#}");
+                                quitting = true;
+                            }
+                        }
                     }
-                },
-                Event::NewEvents(StartCause::ResumeTimeReached { .. }) | Event::UserEvent(UserEvent::Hover) => {
+                    match Popover::new(mtm, &pages, sink.clone(), views.light, private) {
+                        Ok(p) => views.popover = Some(p),
+                        Err(e) => eprintln!("drawdown menubar: could not make the popover: {e}"),
+                    }
+                    if let Some(view) = snapshots.as_ref().and_then(|s| s.view.clone()) {
+                        views.open_window(target, mtm, &view, &pages, &sink, false);
+                    }
+                }
+                Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                     if let Some(ui) = ui.as_mut() {
                         ui.show(&state.model());
                     }
                 }
                 Event::UserEvent(UserEvent::Reading(r)) => {
-                    state.apply(r);
+                    let asked = state.asked;
+                    let (replies, landed) = state.apply(r);
+                    if landed {
+                        if let Some(report) = &state.report {
+                            pages.set_report(report.clone());
+                        }
+                        views.call_all("report()");
+                    }
+                    if asked && !state.reading {
+                        views.call_all("reading(false)");
+                    }
+                    for reply in replies {
+                        let _ = reply.send(landed);
+                    }
                     if let Some(ui) = ui.as_mut() {
                         ui.show(&state.model());
                     }
                 }
-                Event::UserEvent(UserEvent::Menu(e)) => {
-                    let Some(ui) = ui.as_mut() else { return };
-                    match ui.action_of(&e) {
-                        Some(Action::ReadNow) if !state.reading => {
-                            eprintln!("drawdown menubar: Read now clicked");
-                            let _ = requests.send(Request::ReadNow);
-                            state.reading = true;
-                            state.asked = true;
+                Event::UserEvent(UserEvent::Tray(press)) => match press {
+                    Press::Enter => {
+                        // The countdowns, fresh before the menu or the popover opens.
+                        if let Some(ui) = ui.as_mut() {
                             ui.show(&state.model());
                         }
-                        Some(Action::Quit) => {
-                            ui.stop_dashboard();
-                            quitting = true;
-                        }
-                        Some(a @ (Action::OpenDashboard | Action::OpenLimits | Action::OpenAccounts)) => {
-                            ui.open_dashboard(port, config.as_deref(), a.fragment());
-                        }
-                        _ => {}
                     }
+                    Press::Down => views.press(mtm, ui.as_ref()),
+                    Press::Up => {
+                        if let Some(ui) = ui.as_ref() {
+                            views.release(mtm, ui);
+                            // The page may have taken up a theme chosen in the window.
+                            views.ask_theme(Surface::Popover, &proxy);
+                        }
+                    }
+                    Press::Menu => {
+                        views.hide_popover(mtm, ui.as_ref());
+                        views.press_closes = true;
+                    }
+                },
+                Event::UserEvent(UserEvent::Menu(e)) => {
+                    let Some(action) = ui.as_ref().and_then(|ui| ui.action_of(&e)) else { return };
+                    match action {
+                        Action::ReadNow => read_now(&mut state, &requests, &views, ui.as_mut()),
+                        Action::Quit => quitting = true,
+                        Action::OpenDashboard | Action::OpenLimits | Action::OpenAccounts => {
+                            views.open_window(target, mtm, action.view(), &pages, &sink, true);
+                        }
+                    }
+                }
+                Event::UserEvent(UserEvent::Shell(signal)) => match signal {
+                    Signal::Message(surface, message) => match message {
+                        Message::Open(view) => {
+                            views.hide_popover(mtm, ui.as_ref());
+                            views.open_window(target, mtm, &view, &pages, &sink, true);
+                        }
+                        Message::Read => read_now(&mut state, &requests, &views, ui.as_mut()),
+                        Message::Copy(text) => mac::copy_text(&text),
+                        Message::Size(height) if surface == Surface::Popover => views.resize_popover(mtm, height),
+                        Message::Close if surface == Surface::Popover => views.hide_popover(mtm, ui.as_ref()),
+                        Message::Quit => quitting = true,
+                        Message::Size(_) | Message::Close => {}
+                    },
+                    Signal::Loaded(surface) => {
+                        views.ask_theme(surface, &proxy);
+                        if let Some(s) = snapshots.as_mut() {
+                            eprintln!("drawdown snapshot: the {surface:?} page loaded");
+                            s.look_later(surface, &proxy, Duration::from_millis(300));
+                        }
+                    }
+                    Signal::Resigned | Signal::Escape => views.hide_popover(mtm, ui.as_ref()),
+                },
+                Event::UserEvent(UserEvent::Theme(surface, light)) => views.set_theme(surface, light),
+                Event::UserEvent(UserEvent::Look(surface)) => {
+                    if let Some(s) = snapshots.as_ref() {
+                        s.look(surface, &views, &proxy);
+                    }
+                }
+                Event::UserEvent(UserEvent::Drawn(surface, drawn)) => {
+                    if let Some(light) = drawn {
+                        views.set_theme(surface, light);
+                    }
+                    if let Some(s) = snapshots.as_mut() {
+                        quitting |= s.drawn(surface, drawn.is_some(), &views, &proxy);
+                    }
+                }
+                Event::UserEvent(UserEvent::Shoot(surface)) => {
+                    if let Some(s) = snapshots.as_ref() {
+                        s.shoot(surface, &views, &proxy);
+                    }
+                }
+                Event::UserEvent(UserEvent::Saved(surface, outcome)) => {
+                    if let Some(s) = snapshots.as_mut() {
+                        quitting |= s.saved(surface, outcome);
+                    }
+                }
+                Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. }
+                    if views.window.as_ref().is_some_and(|d| d.window.id() == window_id) =>
+                {
+                    views.close_window(target, mtm);
                 }
                 _ => {}
             }
             *control_flow = if quitting { ControlFlow::Exit } else { ControlFlow::WaitUntil(next_minute()) };
         })
+    }
+
+    /// "Read now", from the menu or a page: a fresh reading, with the bar and the pages saying
+    /// so until it lands. One already under way answers it.
+    fn read_now(state: &mut State, requests: &Sender<Request>, views: &Views, ui: Option<&mut Ui>) {
+        if state.reading && state.asked {
+            return;
+        }
+        if !state.reading && requests.send(Request { after: false, reply: None }).is_err() {
+            return;
+        }
+        eprintln!("drawdown menubar: Read now asked for");
+        state.reading = true;
+        state.asked = true;
+        views.call_all("reading(true)");
+        if let Some(ui) = ui {
+            ui.show(&state.model());
+        }
     }
 
     /// Countdowns in the menu change once a minute, so the item wakes on the minute and not between.
@@ -974,11 +1184,315 @@ mod gui {
         }
     }
 
+    /* --------------------------------------------------- the popover and window */
+
+    /// The dashboard window and its web view (dropped first).
+    struct Dashboard {
+        webview: wry::WebView,
+        window: Window,
+    }
+
+    #[derive(Default)]
+    struct Views {
+        popover: Option<Popover>,
+        window: Option<Dashboard>,
+        /// The app's menu bar, made when the window first opens.
+        app_menu: Option<Menu>,
+        /// The left button went down on the item while the popover was open, or just after it
+        /// closed because of that press: letting go must not open it again.
+        press_closes: bool,
+        hidden_at: Option<Instant>,
+        /// Where the popover was last placed: the item's frame, the visible frame of its screen and
+        /// that screen's scale, so a new height keeps it under the item.
+        placed: Option<(Frame, Frame, f64)>,
+        /// The pages' theme, as they last said (the system's until then).
+        light: bool,
+    }
+
+    fn frame(r: NSRect) -> Frame {
+        Frame { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height }
+    }
+
+    impl Views {
+        fn webviews(&self) -> impl Iterator<Item = &wry::WebView> {
+            self.popover.iter().map(|p| &p.webview).chain(self.window.iter().map(|d| &d.webview))
+        }
+
+        fn call_all(&self, call: &str) {
+            for w in self.webviews() {
+                mac::call(w, call);
+            }
+        }
+
+        fn webview(&self, surface: Surface) -> Option<&wry::WebView> {
+            match surface {
+                Surface::Popover => self.popover.as_ref().map(|p| &p.webview),
+                Surface::Window => self.window.as_ref().map(|d| &d.webview),
+            }
+        }
+
+        fn press(&mut self, mtm: MainThreadMarker, ui: Option<&Ui>) {
+            let open = self.popover.as_ref().is_some_and(|p| p.is_visible());
+            let just_closed = self.hidden_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+            self.press_closes = open || just_closed;
+            if open {
+                self.hide_popover(mtm, ui);
+            }
+        }
+
+        fn release(&mut self, mtm: MainThreadMarker, ui: &Ui) {
+            if std::mem::take(&mut self.press_closes) {
+                return;
+            }
+            // Under the item's own window, on the screen that window is on (in a second display's
+            // menu bar, that one).
+            let Some(button) = ui.button(mtm) else { return };
+            let Some(item) = button.window() else { return };
+            let screen = item.screen().or_else(|| NSScreen::mainScreen(mtm));
+            let Some(screen) = screen else { return };
+            let (item, visible, scale) = (frame(item.frame()), frame(screen.visibleFrame()), screen.backingScaleFactor());
+            self.placed = Some((item, visible, scale));
+            let Some(p) = self.popover.as_mut() else { return };
+            let app = mac::app(mtm);
+            if app.isHidden() {
+                app.unhideWithoutActivation();
+            }
+            let at = popover_frame(item, visible, p.height, scale);
+            p.show(at);
+            button.highlight(true);
+        }
+
+        fn hide_popover(&mut self, mtm: MainThreadMarker, ui: Option<&Ui>) {
+            if let Some(p) = self.popover.as_mut().filter(|p| p.is_open()) {
+                p.hide();
+                self.hidden_at = Some(Instant::now());
+            }
+            if let Some(button) = ui.and_then(|ui| ui.button(mtm)) {
+                button.highlight(false);
+            }
+        }
+
+        /// The page's content is `height` tall: the popover follows, within its limits. Hidden, it
+        /// is sized for the screen it last opened on (at first, the main one), so it opens at its
+        /// height.
+        fn resize_popover(&mut self, mtm: MainThreadMarker, height: f64) {
+            let Some(p) = self.popover.as_mut() else { return };
+            let height = height.max(POPOVER_MIN_HEIGHT);
+            if (height - p.height).abs() < 1.0 {
+                return;
+            }
+            p.height = height;
+            let at = self.placed.or_else(|| {
+                let screen = NSScreen::mainScreen(mtm)?;
+                let v = frame(screen.visibleFrame());
+                Some((Frame { x: v.x + v.w / 2.0, y: v.y + v.h, w: 0.0, h: 0.0 }, v, screen.backingScaleFactor()))
+            });
+            if let Some((item, visible, scale)) = at {
+                p.place(popover_frame(item, visible, height, scale), p.is_visible());
+            }
+        }
+
+        fn ask_theme(&self, surface: Surface, proxy: &EventLoopProxy<UserEvent>) {
+            if let Some(w) = self.webview(surface) {
+                let proxy = proxy.clone();
+                mac::page_theme(w, move |light| {
+                    let _ = proxy.send_event(UserEvent::Theme(surface, light));
+                });
+            }
+        }
+
+        /// The page is in light or dark: the window and the web view behind it follow, so
+        /// nothing of another colour shows at the edges or before the next paint.
+        fn set_theme(&mut self, surface: Surface, light: bool) {
+            self.light = light;
+            match surface {
+                Surface::Popover => {
+                    if let Some(p) = &self.popover {
+                        p.set_ground(light);
+                    }
+                }
+                Surface::Window => {
+                    if let Some(d) = &self.window {
+                        mac::set_ground(&mac::window_of(&d.webview), &d.webview, light);
+                    }
+                }
+            }
+        }
+
+        /// Opens the dashboard window at `view`, or brings it forward and goes there. While it
+        /// is open the app is a regular one: a Dock icon, the app switcher, a menu bar.
+        fn open_window(
+            &mut self,
+            target: &EventLoopWindowTarget<UserEvent>,
+            mtm: MainThreadMarker,
+            view: &str,
+            pages: &Arc<Embedded>,
+            sink: &mac::Sink,
+            show: bool,
+        ) {
+            if let Some(d) = &self.window {
+                let hash = serde_json::to_string(&format!("#{view}")).unwrap_or_default();
+                let _ = d.webview.evaluate_script(&format!("location.hash = {hash};"));
+                d.window.set_minimized(false);
+                d.window.set_visible(true);
+                d.window.set_focus();
+                return;
+            }
+            if show {
+                target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
+                mac::set_app_icon(mtm);
+                if self.app_menu.is_none() {
+                    self.app_menu = mac::app_menu();
+                }
+            }
+            let (r, g, b) = mac::ground(self.light);
+            let built = WindowBuilder::new()
+                .with_title("drawdown")
+                .with_inner_size(LogicalSize::new(1280.0, 860.0))
+                .with_min_inner_size(LogicalSize::new(720.0, 520.0))
+                .with_background_color((r, g, b, 255))
+                .with_visible(false)
+                .build(target);
+            let window = match built {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("drawdown menubar: could not open the dashboard window: {e}");
+                    return self.after_window(target, mtm);
+                }
+            };
+            match mac::build(&window, &window_url(view), Surface::Window, pages, sink.clone(), self.light, show, !show) {
+                Ok(webview) => {
+                    if show {
+                        window.set_visible(true);
+                        window.set_focus();
+                    }
+                    self.window = Some(Dashboard { webview, window });
+                }
+                Err(e) => {
+                    eprintln!("drawdown menubar: could not show the dashboard: {e}");
+                    self.after_window(target, mtm);
+                }
+            }
+        }
+
+        /// Closing the window ends its web view; the app goes back to being a menu bar item.
+        fn close_window(&mut self, target: &EventLoopWindowTarget<UserEvent>, mtm: MainThreadMarker) {
+            self.window = None;
+            self.after_window(target, mtm);
+        }
+
+        fn after_window(&mut self, target: &EventLoopWindowTarget<UserEvent>, mtm: MainThreadMarker) {
+            target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+            // Hand the keyboard back to the app that was in front before.
+            if !self.popover.as_ref().is_some_and(|p| p.is_visible()) {
+                mac::app(mtm).hide(None);
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------- development aid */
+
+    /// Development aid: with `DRAWDOWN_SNAPSHOT` naming a folder, the app shows nothing on screen
+    /// (no menu bar item; the popover and the window are made but never ordered in), takes no
+    /// reading (the saved one is shown) and keeps nothing on disk, and once each page has drawn
+    /// its report it saves what WebKit drew as `popover.png` and `window.png` there.
+    /// `DRAWDOWN_SNAPSHOT_VIEW` picks the window's view (`none`: no window);
+    /// `DRAWDOWN_SNAPSHOT_SCRIPT` is JavaScript run in each page once it has drawn, its value
+    /// printed, and `window.snapshotNote` printed when the snapshot is taken (for a check that
+    /// waits on something); `DRAWDOWN_SNAPSHOT_QUIT=1` quits once both are saved.
+    struct Snapshots {
+        dir: PathBuf,
+        view: Option<String>,
+        script: Option<String>,
+        quit: bool,
+        started: Instant,
+        left: Vec<Surface>,
+    }
+
+    impl Snapshots {
+        fn from_env() -> Option<Snapshots> {
+            let dir = PathBuf::from(std::env::var_os("DRAWDOWN_SNAPSHOT").filter(|d| !d.is_empty())?);
+            let view = std::env::var("DRAWDOWN_SNAPSHOT_VIEW").unwrap_or_else(|_| "overview".into());
+            let view = (view != "none").then_some(view);
+            let mut left = vec![Surface::Popover];
+            left.extend(view.as_ref().map(|_| Surface::Window));
+            let script = std::env::var("DRAWDOWN_SNAPSHOT_SCRIPT").ok().filter(|s| !s.is_empty());
+            let quit = std::env::var("DRAWDOWN_SNAPSHOT_QUIT").is_ok_and(|v| v == "1");
+            Some(Snapshots { dir, view, script, quit, started: Instant::now(), left })
+        }
+
+        fn later(proxy: &EventLoopProxy<UserEvent>, after: Duration, event: UserEvent) {
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                let _ = proxy.send_event(event);
+            });
+        }
+
+        fn look_later(&self, surface: Surface, proxy: &EventLoopProxy<UserEvent>, after: Duration) {
+            Self::later(proxy, after, UserEvent::Look(surface));
+        }
+
+        fn look(&self, surface: Surface, views: &Views, proxy: &EventLoopProxy<UserEvent>) {
+            let Some(w) = views.webview(surface).filter(|_| self.left.contains(&surface)) else { return };
+            let proxy = proxy.clone();
+            mac::page_drawn(w, move |drawn| {
+                let _ = proxy.send_event(UserEvent::Drawn(surface, drawn));
+            });
+        }
+
+        /// Drawn: the snapshot waits out the page's opening motion. Not yet: look again soon, for
+        /// a minute. Returns whether to quit.
+        fn drawn(&mut self, surface: Surface, drawn: bool, views: &Views, proxy: &EventLoopProxy<UserEvent>) -> bool {
+            if drawn {
+                if let (Some(js), Some(w)) = (&self.script, views.webview(surface)) {
+                    mac::eval(w, js, move |out| eprintln!("drawdown snapshot: {surface:?} script: {out}"));
+                }
+                Self::later(proxy, Duration::from_millis(1500), UserEvent::Shoot(surface));
+                false
+            } else if self.started.elapsed() < Duration::from_secs(60) {
+                self.look_later(surface, proxy, Duration::from_millis(250));
+                false
+            } else {
+                self.saved(surface, Err("the page did not draw a report within a minute".into()))
+            }
+        }
+
+        fn shoot(&self, surface: Surface, views: &Views, proxy: &EventLoopProxy<UserEvent>) {
+            let Some(w) = views.webview(surface) else { return };
+            let name = match surface {
+                Surface::Popover => "popover.png",
+                Surface::Window => "window.png",
+            };
+            let path = self.dir.join(name);
+            if self.script.is_some() {
+                mac::eval(w, "String(window.snapshotNote ?? '')", move |out| {
+                    eprintln!("drawdown snapshot: {surface:?} note: {out}");
+                });
+            }
+            let proxy = proxy.clone();
+            let saved_to = path.clone();
+            mac::snapshot(w, path, move |outcome| {
+                let _ = proxy.send_event(UserEvent::Saved(surface, outcome.map(|()| saved_to)));
+            });
+        }
+
+        /// Returns whether to quit.
+        fn saved(&mut self, surface: Surface, outcome: Result<PathBuf, String>) -> bool {
+            match outcome {
+                Ok(path) => eprintln!("drawdown snapshot: saved {}", path.display()),
+                Err(e) => eprintln!("drawdown snapshot: no {surface:?} snapshot: {e}"),
+            }
+            self.left.retain(|s| *s != surface);
+            self.quit && self.left.is_empty()
+        }
+    }
+
     /* ----------------------------------------------------------- readings */
 
     /// Reads on the configured interval on its own thread, and tells the UI. If another process
     /// keeps saving readings, it shows those and reads itself only when they stop. The thread
-    /// sleeps between steps: at most a minute, or until "Read now".
+    /// sleeps between steps: at most a minute, or until a reading is asked for.
     fn poller(config: Option<PathBuf>, proxy: EventLoopProxy<UserEvent>, inbox: Receiver<Request>) {
         let send = |r: Reading| {
             let _ = proxy.send_event(UserEvent::Reading(r));
@@ -989,16 +1503,15 @@ mod gui {
         let mut shown_at: Option<SystemTime> = None;
         // Whether someone else is saving readings.
         let mut others = false;
+        // Requests the next reading answers.
+        let mut waiting: Vec<Request> = Vec::new();
 
         loop {
-            let step = next_step(
-                SystemTime::now(),
-                shown_at,
-                seen,
-                last_report_written_at(),
-                others,
-                poll_interval(config.as_deref()),
-            );
+            let step = if waiting.is_empty() {
+                next_step(SystemTime::now(), shown_at, seen, last_report_written_at(), others, poll_interval(config.as_deref()))
+            } else {
+                Step::Collect
+            };
             match step {
                 Step::Adopt(written) => {
                     // Marked as seen even if it cannot be read, so a broken file is not retried in
@@ -1008,23 +1521,23 @@ mod gui {
                         // Our own first look at the file at launch is not someone else polling.
                         others = shown_at.is_some();
                         shown_at = Some(s.written_at);
-                        send(Reading::Done { read_at: read_time(&s.report, s.written_at), report: Box::new(s.report) });
+                        let read_at = read_time(&s.report, s.written_at);
+                        send(Reading::Done { read_at, report: Box::new(s.report), replies: Vec::new() });
                     }
                     continue;
                 }
                 Step::Wait(pause) => match inbox.recv_timeout(pause) {
-                    Ok(Request::ReadNow) => {}
+                    Ok(r) => waiting.push(r),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return,
                 },
                 Step::Collect => {}
             }
-            // Asked for with "Read now" (just received, or waiting while a step ran): then the
-            // reading asks each provider afresh instead of reusing its last answer.
-            let mut asked = matches!(step, Step::Wait(_));
-            while inbox.try_recv().is_ok() {
-                asked = true;
-            }
+            // Asked for (by "Read now", or by a page that needs one): then the reading asks each
+            // provider afresh instead of reusing its last answer.
+            waiting.extend(inbox.try_iter());
+            let asked = !waiting.is_empty();
+            let mut answered = std::mem::take(&mut waiting);
 
             send(Reading::Started);
             let began = Instant::now();
@@ -1032,18 +1545,27 @@ mod gui {
             if asked {
                 eprintln!("drawdown menubar: the reading asked for took {:.1}s", began.elapsed().as_secs_f64());
             }
-            // A "Read now" sent while this reading ran has been answered by it. Cleared before the
-            // result is shown, so a click after that is never lost.
-            while inbox.try_recv().is_ok() {}
+            // A "Read now" sent while this reading ran has been answered by it; a request that
+            // needs a reading started after it waits for the next, which starts at once. Taken
+            // before the result is shown, so a click after that is never lost.
+            for r in inbox.try_iter() {
+                if r.after {
+                    waiting.push(r);
+                } else {
+                    answered.push(r);
+                }
+            }
+            let replies: Vec<Sender<bool>> = answered.into_iter().filter_map(|r| r.reply).collect();
             match outcome {
                 Ok(()) => match load_last_report() {
                     Some(s) => {
                         seen = Some(s.written_at);
-                        send(Reading::Done { read_at: read_time(&s.report, s.written_at), report: Box::new(s.report) });
+                        let read_at = read_time(&s.report, s.written_at);
+                        send(Reading::Done { read_at, report: Box::new(s.report), replies });
                     }
-                    None => send(Reading::Failed { message: "The reading was not saved.".into() }),
+                    None => send(Reading::Failed { message: "The reading was not saved.".into(), replies }),
                 },
-                Err(message) => send(Reading::Failed { message }),
+                Err(message) => send(Reading::Failed { message, replies }),
             }
             shown_at = Some(SystemTime::now());
             others = false;
@@ -1120,7 +1642,6 @@ mod gui {
         shown: MenuModel,
         stops: Vec<(f64, bool)>,
         fonts: rich::Fonts,
-        dashboard: Option<Child>,
     }
 
     impl Ui {
@@ -1128,14 +1649,21 @@ mod gui {
             let fonts = rich::Fonts::new();
             let stops = stops_for(&model.rows, &fonts);
             let (menu, items) = build_menu(&model.rows, &stops, &fonts)?;
+            // A click opens the popover; the menu opens on a right click or a control-click.
             let tray = TrayIconBuilder::new()
                 .with_icon_templated(icon(&model.bar)?)
                 .with_title(&model.bar.title)
                 .with_tooltip(&model.bar.tooltip)
                 .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
                 .with_autosave_name(LAUNCH_AGENT_LABEL)
                 .build()?;
-            Ok(Ui { tray, items, shown: model.clone(), stops, fonts, dashboard: None })
+            Ok(Ui { tray, items, shown: model.clone(), stops, fonts })
+        }
+
+        /// The item's button, which the popover hangs under and which stays lit while it is open.
+        fn button(&self, mtm: MainThreadMarker) -> Option<objc2::rc::Retained<NSStatusBarButton>> {
+            self.tray.ns_status_item()?.button(mtm)
         }
 
         /// Brings the item up to date, changing only what differs.
@@ -1182,49 +1710,6 @@ mod gui {
             let i: usize = e.id.0.strip_prefix("row-")?.parse().ok()?;
             self.shown.rows.get(i)?.action
         }
-
-        /// Opens the dashboard in the browser, first starting `drawdown serve` if nothing answers
-        /// on its port. A server started here stops when the menu bar item quits.
-        fn open_dashboard(&mut self, port: u16, config: Option<&Path>, fragment: &str) {
-            let url = format!("http://127.0.0.1:{port}/{fragment}");
-            let ours_running = self.dashboard.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-            if !listening(port) && !ours_running {
-                let mut cmd = Command::new(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drawdown")));
-                if let Some(c) = config {
-                    cmd.arg("--config").arg(c);
-                }
-                cmd.args(["serve", "--port", &port.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                match cmd.spawn() {
-                    Ok(child) => self.dashboard = Some(child),
-                    Err(e) => eprintln!("drawdown menubar: could not start the dashboard: {e}"),
-                }
-            }
-            // Wait for the server off the main thread, then hand the address to the browser.
-            std::thread::spawn(move || {
-                for _ in 0..50 {
-                    if listening(port) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let _ = Command::new("open").arg(&url).stdout(Stdio::null()).stderr(Stdio::null()).status();
-            });
-        }
-
-        fn stop_dashboard(&mut self) {
-            if let Some(mut child) = self.dashboard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-
-    fn listening(port: u16) -> bool {
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
     }
 
     fn icon(bar: &Bar) -> Result<Icon> {

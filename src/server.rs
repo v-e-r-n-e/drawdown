@@ -90,7 +90,7 @@ pub async fn run_server(
     let placeholder = DrawdownReport {
         generated_at: chrono::Utc::now().to_rfc3339(),
         config_path: config_path.display().to_string(),
-        totals: crate::providers::compute_totals_on_date(&mut [], chrono::Utc::now().date_naive()),
+        totals: crate::providers::compute_totals_on_date(&mut [], crate::calendar::local_date(chrono::Utc::now())),
         accounts: Vec::new(),
         claude_shared_profile: None,
         waste: None,

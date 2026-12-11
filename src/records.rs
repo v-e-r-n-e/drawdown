@@ -22,7 +22,7 @@ use crate::ledger::{self, Ledger, Segment, TurnFigures};
 use crate::model::{AccountSnapshot, BillingCycle, DrawdownReport, HistoryPoint, Provider};
 use crate::windows::WindowRecord;
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -238,91 +238,9 @@ pub struct Absent {
 
 /* --------------------------------------------------------------- calendar */
 
-/// The calendar days are counted in: the machine's time zone, or a made-up one in tests.
-pub trait Calendar {
-    /// The local date of an instant (microseconds since the epoch); None when out of range.
-    fn date_of(&self, us: i64) -> Option<NaiveDate>;
-    /// The first instant of a local date, in microseconds since the epoch.
-    fn start_of(&self, d: NaiveDate) -> i64;
-}
-
-impl<Tz: TimeZone> Calendar for Tz {
-    fn date_of(&self, us: i64) -> Option<NaiveDate> {
-        DateTime::from_timestamp_micros(us).map(|t| t.with_timezone(self).date_naive())
-    }
-
-    fn start_of(&self, d: NaiveDate) -> i64 {
-        let midnight = d.and_time(NaiveTime::MIN);
-        // A clock change can skip local midnight (the day then begins when the clocks jump
-        // forward) or repeat it (the day begins at the first one).
-        for minute in 0..24 * 60 {
-            let t = midnight + Duration::minutes(minute);
-            match self.from_local_datetime(&t) {
-                LocalResult::Single(x) => return x.timestamp_micros(),
-                LocalResult::Ambiguous(a, b) => return a.timestamp_micros().min(b.timestamp_micros()),
-                LocalResult::None => {}
-            }
-        }
-        midnight.and_utc().timestamp_micros()
-    }
-}
-
-/// Day numbers (days since 1 January of year 1) and the instants they start at, remembered.
-struct Days<'a, C: Calendar + ?Sized> {
-    cal: &'a C,
-    starts: HashMap<i32, i64>,
-    /// The day found last, with its first instant and the next day's
-    cur: Option<(i32, i64, i64)>,
-}
-
-fn day_number(d: NaiveDate) -> i32 {
-    d.num_days_from_ce()
-}
-
-fn date_of_number(n: i32) -> NaiveDate {
-    NaiveDate::from_num_days_from_ce_opt(n).unwrap_or_default()
-}
-
-fn ymd(n: i32) -> String {
-    date_of_number(n).format("%Y-%m-%d").to_string()
-}
-
-impl<'a, C: Calendar + ?Sized> Days<'a, C> {
-    fn new(cal: &'a C) -> Self {
-        Days { cal, starts: HashMap::new(), cur: None }
-    }
-
-    fn start(&mut self, day: i32) -> i64 {
-        let cal = self.cal;
-        *self.starts.entry(day).or_insert_with(|| cal.start_of(date_of_number(day)))
-    }
-
-    /// The day an instant falls in: the one whose first instant is at or before it and whose
-    /// next day's first instant is after it.
-    fn day_of(&mut self, us: i64) -> Option<i32> {
-        if let Some((d, a, b)) = self.cur {
-            if us >= a && us < b {
-                return Some(d);
-            }
-        }
-        let mut d = day_number(self.cal.date_of(us)?);
-        for _ in 0..3 {
-            if us < self.start(d) {
-                d -= 1;
-            } else if us >= self.start(d + 1) {
-                d += 1;
-            } else {
-                break;
-            }
-        }
-        let (a, b) = (self.start(d), self.start(d + 1));
-        if us < a || us >= b {
-            return None;
-        }
-        self.cur = Some((d, a, b));
-        Some(d)
-    }
-}
+// Local days, as everything else in a reading counts them: `src/calendar.rs`. Days are numbered
+// from 1 January of year 1.
+use crate::calendar::{date_of_number, day_number, ymd, Calendar, Days};
 
 /* -------------------------------------------------------------- summing */
 
@@ -1436,8 +1354,9 @@ fn compute(
     account_prices: &HashMap<String, crate::pricing::ModelPrice>,
 ) -> Result<Records> {
     let started = std::time::Instant::now();
-    let cal = chrono::Local;
-    let mut days = Days::new(&cal);
+    // The machine's calendar, the one the report's usage figures are drawn on too, so "today"
+    // here is the report's today.
+    let mut days = Days::new(crate::calendar::machine());
     let now_us = now.timestamp_micros();
     let today = days.day_of(now_us).unwrap_or_else(|| day_number(now.date_naive()));
     let (agg, models, how) = ledger_sums(ledger, &mut days, now_us, today, &cache_path())?;
@@ -1699,129 +1618,11 @@ fn class_label(class: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{FixedOffset, NaiveDateTime};
+    use crate::calendar::test_zones::{utc_us, Midnight, NewYork};
+    use chrono::Duration;
     use serde_json::Value;
 
-    /* Two made-up time zones with real-world clock changes. */
-
-    const H: i64 = 3_600_000_000;
-
-    fn utc_us(s: &str) -> i64 {
-        DateTime::parse_from_rfc3339(s).unwrap().timestamp_micros()
-    }
-
-    /// Offsets (seconds east of UTC) that apply from each instant (microseconds) on.
-    fn offset_at(rules: &[(i64, i32)], us: i64) -> i32 {
-        let mut o = rules[0].1;
-        for &(from, off) in rules {
-            if us >= from {
-                o = off;
-            }
-        }
-        o
-    }
-
-    fn local_candidates(rules: &[(i64, i32)], local: &NaiveDateTime) -> LocalResult<FixedOffset> {
-        let mut offs: Vec<i32> = rules.iter().map(|r| r.1).collect();
-        offs.sort();
-        offs.dedup();
-        let mut hits: Vec<(i64, i32)> = offs
-            .iter()
-            .filter_map(|&o| {
-                let us = local.and_utc().timestamp_micros() - i64::from(o) * 1_000_000;
-                (offset_at(rules, us) == o).then_some((us, o))
-            })
-            .collect();
-        hits.sort();
-        match hits.as_slice() {
-            [] => LocalResult::None,
-            [(_, o)] => LocalResult::Single(FixedOffset::east_opt(*o).unwrap()),
-            [(_, a), .., (_, b)] => LocalResult::Ambiguous(FixedOffset::east_opt(*a).unwrap(), FixedOffset::east_opt(*b).unwrap()),
-        }
-    }
-
-    macro_rules! test_zone {
-        ($name:ident, $rules:expr) => {
-            #[derive(Clone, Copy, Debug)]
-            struct $name;
-            impl $name {
-                fn rules() -> Vec<(i64, i32)> {
-                    $rules
-                }
-            }
-            impl TimeZone for $name {
-                type Offset = FixedOffset;
-                fn from_offset(_: &FixedOffset) -> Self {
-                    $name
-                }
-                fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<FixedOffset> {
-                    local_candidates(&Self::rules(), &local.and_time(NaiveTime::MIN))
-                }
-                fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<FixedOffset> {
-                    local_candidates(&Self::rules(), local)
-                }
-                fn offset_from_utc_date(&self, utc: &NaiveDate) -> FixedOffset {
-                    self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
-                }
-                fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
-                    FixedOffset::east_opt(offset_at(&Self::rules(), utc.and_utc().timestamp_micros())).unwrap()
-                }
-            }
-        };
-    }
-
-    // New York in 2026: clocks go forward at 02:00 on 8 March and back at 02:00 on 1 November.
-    test_zone!(NewYork, vec![
-        (i64::MIN, -5 * 3600),
-        (utc_us("2026-03-08T07:00:00Z"), -4 * 3600),
-        (utc_us("2026-11-01T06:00:00Z"), -5 * 3600),
-    ]);
-
-    // Clocks changed at midnight (as Santiago does): back from Saturday 24:00 to 23:00 on
-    // 4 April, so 23:00-24:00 happens twice; forward from 00:00 to 01:00 on 6 September, so that
-    // day begins at 01:00.
-    test_zone!(Midnight, vec![
-        (i64::MIN, -3 * 3600),
-        (utc_us("2026-04-05T03:00:00Z"), -4 * 3600),
-        (utc_us("2026-09-06T04:00:00Z"), -3 * 3600),
-    ]);
-
-    fn d(s: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
-    }
-
-    fn hours_in<C: Calendar>(cal: &C, day: &str) -> f64 {
-        let a = cal.start_of(d(day));
-        let b = cal.start_of(d(day).succ_opt().unwrap());
-        (b - a) as f64 / H as f64
-    }
-
-    #[test]
-    fn days_start_at_local_midnight_and_clock_changes_make_23_and_25_hour_days() {
-        assert_eq!(NewYork.start_of(d("2026-03-07")), utc_us("2026-03-07T05:00:00Z"));
-        assert_eq!(NewYork.start_of(d("2026-03-09")), utc_us("2026-03-09T04:00:00Z"));
-        assert_eq!(hours_in(&NewYork, "2026-03-08"), 23.0);
-        assert_eq!(hours_in(&NewYork, "2026-11-01"), 25.0);
-        assert_eq!(hours_in(&NewYork, "2026-06-01"), 24.0);
-        // Midnight skipped: the day begins when the clocks jump, at 01:00.
-        assert_eq!(Midnight.start_of(d("2026-09-06")), utc_us("2026-09-06T04:00:00Z"));
-        assert_eq!(hours_in(&Midnight, "2026-09-06"), 23.0);
-        // The hour before midnight happens twice: Saturday is 25 hours long, Sunday starts once.
-        assert_eq!(hours_in(&Midnight, "2026-04-04"), 25.0);
-        assert_eq!(Midnight.start_of(d("2026-04-05")), utc_us("2026-04-05T04:00:00Z"));
-        // Every instant lands in the day whose bounds hold it, on both sides of each change.
-        for cal in [&NewYork as &dyn Calendar, &Midnight as &dyn Calendar] {
-            let mut days = Days::new(cal);
-            for day in ["2026-03-08", "2026-11-01", "2026-04-04", "2026-04-05", "2026-09-06"] {
-                let n = day_number(d(day));
-                let (a, b) = (cal.start_of(d(day)), cal.start_of(d(day).succ_opt().unwrap()));
-                assert_eq!(days.day_of(a), Some(n), "{day} start");
-                assert_eq!(days.day_of(b - 1), Some(n), "{day} last microsecond");
-                assert_eq!(days.day_of(a - 1), Some(n - 1), "{day} before");
-                assert_eq!(days.day_of(b), Some(n + 1), "{day} after");
-            }
-        }
-    }
+    // The made-up time zones, and the test of the calendar itself, are in `src/calendar.rs`.
 
     /* Records from hand-made turns. */
 

@@ -268,6 +268,8 @@ Also:
   figures: the sum of `spend_usd` over the `api` accounts that ask their provider (and are not on
   a `free` billing cycle), present only when every one of them reported a figure for this calendar
   month (UTC). An OpenRouter management key reports lifetime spend, so with one, it is absent.
+  The rest of the projection counts the local month; in the hours where the two months differ
+  (just after the 1st begins in one and not the other) the providers' figure is for the UTC one.
 - An alert of kind `low_balance` when a reported balance falls below the account's
   `low_balance_usd`: once, and again only after the balance has been at or above the line. A
   balance already below the line when first seen is announced. It can be turned off with

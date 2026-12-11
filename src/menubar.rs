@@ -194,7 +194,7 @@ pub struct Bar {
     /// Text beside the icon: the tightest limit's percentage left, "12% low", "Spent", or nothing
     /// while there is no limit to show.
     pub title: String,
-    /// How far the icon's line has fallen: 4 above three quarters left, 0 when a limit is spent.
+    /// How high the icon's level stands: 4 above three quarters left, 0 when a limit is spent.
     pub level: u8,
     /// A limit is low, on course to run out before it resets, or spent.
     pub attention: bool,
@@ -499,30 +499,36 @@ pub fn dump(m: &MenuModel) -> String {
 
 /* --------------------------------------------------------------------- icon */
 
-/// The drawdown glyph as RGBA, 32 pixels square (16 points at 2 pixels per point): a line falling
-/// from the upper left towards a baseline. It is a template, so only alpha matters and the system
-/// colours it to suit a light or dark bar. `level` 4 to 0 sets how far the line has fallen; at 0
-/// (a limit spent) it meets the baseline. `faint` draws it at half strength for an old reading.
+/// The drawdown glyph as RGBA, 32 pixels square (16 points at 2 pixels per point): the product's
+/// mark, the water-level symbol (a triangle pointing down, its tip resting on a short level line),
+/// standing over a baseline. It is a template, so only alpha matters and the system colours it to
+/// suit a light or dark bar. `level` 4 to 0 sets how high the level stands: near the top with
+/// plenty left, falling a step at a time, and at 0 (a limit spent) the level line lies on the
+/// baseline. `faint` draws it at under half strength for an old reading.
 ///
-/// The baseline is two whole pixel rows, so it stays crisp at 1x too, where AppKit draws the
-/// image at half size.
+/// The level line and the baseline are two whole pixel rows each, and the levels are four rows
+/// apart, so the lines stay crisp and the levels stay apart at 1x too, where AppKit draws the image
+/// at half size.
 #[cfg(any(target_os = "macos", test))]
 pub fn glyph(level: u8, faint: bool) -> Vec<u8> {
     const S: usize = 32;
-    // Pixel coordinates, y downwards. The baseline: rows 26 and 27, from x 2 to 30.
-    let (base_top, base_bottom, base_left, base_right) = (26.0, 28.0, 2.0, 30.0);
-    // The line: from (5, 5) to (27, end), 3 pixels wide with round ends.
-    let end = [24.5, 21.5, 18.0, 14.5, 11.0][level.min(4) as usize];
-    let (ax, ay, bx, by, half) = (5.0f64, 5.0f64, 27.0f64, end, 1.5f64);
+    // Pixel coordinates, y downwards, as (left, right, top, bottom). The baseline: rows 28 and 29,
+    // from x 2 to 30.
+    let base = (2.0, 30.0, 28.0, 30.0);
+    // The level line: two rows from x 6 to 26, its top row at `top`; on the baseline at 0.
+    let top = [28.0, 24.0, 20.0, 16.0, 12.0][level.min(4) as usize];
+    let line = (6.0, 26.0, top, top + 2.0);
+    // The triangle, in the mark's proportions: 12 wide at its base and 10 tall, its tip on the
+    // level line at the middle.
+    let (tri_w, tri_h, mid) = (12.0, 10.0, 16.0);
     let strength = if faint { 0.45 } else { 1.0 };
 
-    let on_line = |x: f64, y: f64| {
-        let (dx, dy) = (bx - ax, by - ay);
-        let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-        let (px, py) = (ax + t * dx - x, ay + t * dy - y);
-        px * px + py * py <= half * half
+    let in_rect = |(l, r, t, b): (f64, f64, f64, f64), x: f64, y: f64| (l..r).contains(&x) && (t..b).contains(&y);
+    let in_tri = |x: f64, y: f64| {
+        // 1 along the base, 0 at the tip.
+        let k = (top - y) / tri_h;
+        (0.0..=1.0).contains(&k) && (x - mid).abs() <= k * tri_w / 2.0
     };
-    let on_base = |x: f64, y: f64| (base_left..base_right).contains(&x) && (base_top..base_bottom).contains(&y);
 
     let mut rgba = vec![0u8; S * S * 4];
     const N: usize = 4; // samples per pixel side
@@ -533,7 +539,7 @@ pub fn glyph(level: u8, faint: bool) -> Vec<u8> {
                 for sx in 0..N {
                     let x = px as f64 + (sx as f64 + 0.5) / N as f64;
                     let y = py as f64 + (sy as f64 + 0.5) / N as f64;
-                    if on_line(x, y) || on_base(x, y) {
+                    if in_tri(x, y) || in_rect(line, x, y) || in_rect(base, x, y) {
                         hits += 1;
                     }
                 }
@@ -1463,18 +1469,128 @@ mod tests {
         assert_eq!(full.len(), 32 * 32 * 4);
         // The baseline is two solid rows with nothing just above or below it.
         for x in 3..29 {
-            assert_eq!((alpha(&full, x, 26), alpha(&full, x, 27)), (255, 255));
-            assert_eq!(alpha(&full, x, 28), 0);
+            assert_eq!((alpha(&full, x, 28), alpha(&full, x, 29)), (255, 255));
+            assert_eq!(alpha(&full, x, 30), 0);
         }
-        assert_eq!(alpha(&full, 16, 25), 0);
-        // The line's end: high with room left, down on the baseline when spent.
-        assert_eq!(alpha(&full, 26, 11), 255);
-        assert_eq!(alpha(&spent, 26, 11), 0);
-        assert_eq!(alpha(&spent, 26, 24), 255);
-        // The top right corner stays empty.
-        assert_eq!(alpha(&full, 30, 2), 0);
+        assert_eq!(alpha(&full, 16, 27), 0);
+        // The level line: two solid rows near the top with room left, gone from there when spent,
+        // where it lies on the baseline.
+        for x in 7..25 {
+            assert_eq!((alpha(&full, x, 12), alpha(&full, x, 13)), (255, 255));
+            assert_eq!((alpha(&full, x, 14), alpha(&spent, x, 12)), (0, 0));
+        }
+        // The triangle stands on the line: high with room left, on the baseline when spent.
+        assert_eq!((alpha(&full, 16, 7), alpha(&full, 16, 22)), (255, 0));
+        assert_eq!((alpha(&spent, 16, 22), alpha(&spent, 16, 7)), (255, 0));
+        // It narrows to its tip: nothing beside the tip, just above the line.
+        assert_eq!(alpha(&full, 12, 11), 0);
+        // Each level stands four rows under the one above it, so the five can be told apart.
+        let tops: Vec<usize> =
+            (0..=4).map(|l| (0..32).find(|y| alpha(&glyph(l, false), 16, *y) > 0).unwrap()).collect();
+        assert_eq!(tops, vec![18, 14, 10, 6, 2]);
+        // The corners stay empty.
+        assert_eq!((alpha(&full, 30, 2), alpha(&full, 1, 2)), (0, 0));
         // Faint is the same shape at under half strength.
-        assert_eq!(alpha(&glyph(4, true), 16, 26), 115);
+        assert_eq!(alpha(&glyph(4, true), 16, 28), 115);
+    }
+
+    /// A PNG of 8-bit RGB pixels, stored uncompressed: enough to look at the glyph.
+    fn png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = 0xffff_ffffu32;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            let body = [kind, data].concat();
+            out.extend(&body);
+            out.extend(crc(&body).to_be_bytes());
+        }
+        let mut raw = Vec::new();
+        for row in rgb.chunks(w * 3) {
+            raw.push(0); // no filter
+            raw.extend(row);
+        }
+        let mut z = vec![0x78, 0x01];
+        let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+        for (i, block) in blocks.iter().enumerate() {
+            let n = block.len() as u16;
+            z.push((i + 1 == blocks.len()) as u8);
+            z.extend(n.to_le_bytes());
+            z.extend((!n).to_le_bytes());
+            z.extend(*block);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &raw {
+            a = (a + x as u32) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        z.extend(((b << 16) | a).to_be_bytes());
+        let mut ihdr = Vec::new();
+        ihdr.extend((w as u32).to_be_bytes());
+        ihdr.extend((h as u32).to_be_bytes());
+        ihdr.extend([8, 2, 0, 0, 0]);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &z);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// Writes levels 4 to 0, then 4 and 1 faint, as PNGs on a light and a dark bar, for looking
+    /// at: set DRAWDOWN_ICON_DUMP to a folder and run
+    /// `cargo test --release -- --ignored dump_the_glyphs`. One sheet eight times the size, and the
+    /// true size at 2x and at 1x, where AppKit draws the image at half size.
+    #[test]
+    #[ignore]
+    fn dump_the_glyphs() {
+        let Some(dir) = std::env::var_os("DRAWDOWN_ICON_DUMP") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let alphas: Vec<Vec<f64>> = (0..=4u8)
+            .rev()
+            .map(|l| glyph(l, false))
+            .chain([glyph(4, true), glyph(1, true)])
+            .map(|img| img.chunks(4).map(|p| p[3] as f64 / 255.0).collect())
+            .collect();
+        // At 1x, each point is the mean of two by two pixels.
+        let half = |a: &[f64]| -> Vec<f64> {
+            (0..16 * 16)
+                .map(|i| {
+                    let (x, y) = (i % 16 * 2, i / 16 * 2);
+                    (a[y * 32 + x] + a[y * 32 + x + 1] + a[(y + 1) * 32 + x] + a[(y + 1) * 32 + x + 1]) / 4.0
+                })
+                .collect()
+        };
+        for (bar, ground, ink) in [("light", [236.0, 236.0, 236.0], [0.0, 0.0, 0.0]), ("dark", [38.0, 38.0, 40.0], [255.0, 255.0, 255.0])] {
+            for (size, side, zoom, gap) in [("8x", 32usize, 8usize, 48usize), ("2x", 32, 1, 16), ("1x", 16, 1, 10)] {
+                let icons: Vec<Vec<f64>> = alphas.iter().map(|a| if side == 16 { half(a) } else { a.clone() }).collect();
+                let cell = side * zoom;
+                let (w, h) = (gap + icons.len() * (cell + gap), cell + 2 * gap);
+                let mut rgb = Vec::with_capacity(w * h * 3);
+                for y in 0..h {
+                    for x in 0..w {
+                        let (i, cx, cy) = ((x.saturating_sub(gap)) / (cell + gap), (x.saturating_sub(gap)) % (cell + gap), y.wrapping_sub(gap));
+                        let a = if x >= gap && i < icons.len() && cx < cell && cy < cell {
+                            icons[i][cy / zoom * side + cx / zoom]
+                        } else {
+                            0.0
+                        };
+                        for k in 0..3 {
+                            rgb.push((ground[k] * (1.0 - a) + ink[k] * a).round() as u8);
+                        }
+                    }
+                }
+                std::fs::write(dir.join(format!("glyph-{bar}-{size}.png")), png(w, h, &rgb)).unwrap();
+            }
+        }
     }
 
     #[test]

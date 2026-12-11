@@ -1,6 +1,7 @@
 //! The terminal dashboard. It follows the web dashboard: the same five views, the same headline
-//! and limit logic, burndown charts drawn in braille, and no boxes. Every view is built as a list
-//! of styled lines for the current width, so the body scrolls and narrow terminals still work.
+//! and limit logic, the same colours, each limit drawn as a stage record in braille, and no
+//! boxes. Every view is built as a list of styled lines for the current width, so the body
+//! scrolls and narrow terminals still work.
 
 use crate::alerts::{AlertRecord, AlertSettings};
 use crate::config::{load_config, load_history_thinned};
@@ -36,20 +37,31 @@ type L = Line<'static>;
 
 /* ------------------------------------------------------------------ palette */
 
-/// The web dashboard's dark palette: cutting-mat green and ivory. Terminals without 24-bit
-/// colour get the terminal's own colours instead.
+/// The web dashboard's dark theme: a true black ground, warm white ink in three strengths, two
+/// rules, and one accent, the level, kept for the level itself (a limit's trace and reserve, the
+/// mark, the selected view). Terminals without 24-bit colour get the terminal's own colours
+/// instead: its light blue for the mark and the selected view, its own ink for what is left
+/// (that blue can be too dark to read as a line of dots on a black ground), and no tint or
+/// hatching.
 #[derive(Clone, Copy)]
 struct Pal {
     ground: Color,
     ink: Color,
     ink2: Color,
     ink3: Color,
+    /// Hairlines.
     rule: Color,
+    /// The heavier rule: section heads, table heads, chart axes.
     rule2: Color,
-    /// The area under a burndown line.
-    fill: Color,
+    /// The accent: the mark, the selected view.
+    level: Color,
+    /// What is left of a limit, on its chart and its meter, while it is fine.
+    left: Color,
     warn: Color,
     crit: Color,
+    /// What has been drawn down on a limit chart, hatched in dots this faint; None where the
+    /// terminal has no colour quiet enough.
+    hatch: Option<Color>,
 }
 
 impl Pal {
@@ -67,16 +79,21 @@ impl Pal {
         }
     }
     fn truecolor() -> Self {
+        let ground = Color::Rgb(5, 6, 8);
+        let ink = Color::Rgb(243, 242, 237);
+        let level = Color::Rgb(59, 147, 255);
         Pal {
-            ground: Color::Rgb(12, 51, 37),
-            ink: Color::Rgb(243, 242, 219),
-            ink2: Color::Rgb(206, 211, 190),
-            ink3: Color::Rgb(155, 169, 150),
-            rule: Color::Rgb(58, 89, 73),
-            rule2: Color::Rgb(114, 135, 117),
-            fill: Color::Rgb(25, 71, 54),
-            warn: Color::Rgb(250, 216, 62),
-            crit: Color::Rgb(255, 91, 75),
+            ground,
+            ink,
+            ink2: Color::Rgb(184, 187, 195),
+            ink3: Color::Rgb(131, 138, 153),
+            rule: Color::Rgb(27, 31, 40),
+            rule2: Color::Rgb(48, 55, 70),
+            level,
+            left: level,
+            warn: Color::Rgb(255, 176, 32),
+            crit: Color::Rgb(255, 93, 93),
+            hatch: Some(mix(ink, ground, HATCH)),
         }
     }
     fn plain() -> Self {
@@ -87,9 +104,11 @@ impl Pal {
             ink3: Color::DarkGray,
             rule: Color::DarkGray,
             rule2: Color::DarkGray,
-            fill: Color::Reset,
+            level: Color::LightBlue,
+            left: Color::Reset,
             warn: Color::Yellow,
             crit: Color::Red,
+            hatch: None,
         }
     }
     fn fg(&self, c: Color) -> Style {
@@ -98,12 +117,42 @@ impl Pal {
     fn bold(&self, c: Color) -> Style {
         Style::default().fg(c).add_modifier(Modifier::BOLD)
     }
+    /// A figure's colour: ink while a limit is fine, amber when low, red when spent.
     fn tone(&self, s: Status) -> Color {
         match s {
             Status::Ok => self.ink,
             Status::Warn => self.warn,
             Status::Crit | Status::Spent => self.crit,
         }
+    }
+    /// A limit's trace and meter: the level while it is fine, amber when low or on course to run
+    /// out, red when spent.
+    fn trace(&self, s: Status) -> Color {
+        match s {
+            Status::Ok => self.left,
+            _ => self.tone(s),
+        }
+    }
+    /// `c` faded towards the ground, `t` of the way from the ground to it; None without 24-bit
+    /// colour, where nothing can be faded.
+    fn faded(&self, c: Color, t: f64) -> Option<Color> {
+        matches!((c, self.ground), (Color::Rgb(..), Color::Rgb(..))).then(|| mix(c, self.ground, t))
+    }
+}
+
+/// How strong the reserve's tint is against the ground: the web's 0.17.
+const TINT: f64 = 0.17;
+/// How strong the drawn-down hatching is against the ground.
+const HATCH: f64 = 0.2;
+
+/// `a` over `b` at opacity `t`, for 24-bit colours; `a` itself otherwise.
+fn mix(a: Color, b: Color, t: f64) -> Color {
+    match (a, b) {
+        (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
+            let m = |x: u8, y: u8| (y as f64 + (x as f64 - y as f64) * t).round().clamp(0.0, 255.0) as u8;
+            Color::Rgb(m(ar, br), m(ag, bg), m(ab, bb))
+        }
+        _ => a,
     }
 }
 
@@ -425,7 +474,7 @@ fn blank() -> L {
 
 /// A heavy rule, a title, and a caption beside it: the web dashboard's section head.
 fn section(title: &str, caption: &str, w: usize, pal: &Pal) -> Vec<L> {
-    let mut out = vec![Line::from(sp("━".repeat(w), pal.fg(pal.ink)))];
+    let mut out = vec![Line::from(sp("━".repeat(w), pal.fg(pal.rule2)))];
     let room = w.saturating_sub(width(title) + 3);
     let mut row = RowB::new().put(title.to_string(), pal.bold(pal.ink));
     if !caption.is_empty() && room >= 24 {
@@ -436,8 +485,9 @@ fn section(title: &str, caption: &str, w: usize, pal: &Pal) -> Vec<L> {
     out
 }
 
+/// The rule under a table's or a group's head.
 fn hairline(w: usize, pal: &Pal) -> L {
-    Line::from(sp("─".repeat(w), pal.fg(pal.rule)))
+    Line::from(sp("─".repeat(w), pal.fg(pal.rule2)))
 }
 
 /// A horizontal meter: the lit part is what is left.
@@ -452,17 +502,78 @@ fn meter(frac: f64, w: usize, lit: Color, pal: &Pal) -> Vec<Span<'static>> {
 
 /* ------------------------------------------------------------------- charts */
 
-/// One limit's window as a burndown in braille, `w` cells wide and `h` tall. Time runs from the
-/// window's start to its reset and the line is what was left: bright where drawdown has readings,
-/// dimmer for the stretch before it was recording (a straight line from full), and faint ahead of
-/// now, carrying the pace so far forward. The area under the line up to now is shaded.
+/// Braille dots by row and column within a cell: two columns of four.
+const BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+
+/// What a dot on a limit chart belongs to, by which shows when two share a cell: a cell has one
+/// colour, so it shows only its topmost layer.
+const HATCHED: u8 = 1;
+const AHEAD: u8 = 2;
+const ESTIMATED: u8 = 3;
+const RECORDED: u8 = 4;
+
+/// The water-level symbol: drawdown's mark, and now on every limit chart.
+const MARK: char = '▼';
+/// The datum (full) and the floor (empty), drawn against the braille between them, so a trace at
+/// 100% runs just under the one and a trace at 0% just over the other.
+const DATUM: char = '▁';
+const FLOOR: char = '▔';
+
+/// Lines are drawn dot by dot along their length: whole where drawdown has readings, dashed for
+/// the stretch before it was recording, dotted ahead of now.
+fn solid(_: usize) -> bool {
+    true
+}
+fn dashed(i: usize) -> bool {
+    i % 6 < 4
+}
+fn dotted(i: usize) -> bool {
+    i % 3 == 0
+}
+
+/// What has been drawn down is hatched with a dot on every fourth 45° diagonal, rising to the
+/// right as a section is hatched on a drawing.
+const HATCH_EVERY: usize = 4;
+
+fn hatch_dot(px: usize, py: usize) -> bool {
+    (px + py) % HATCH_EVERY == 0
+}
+
+/// `n` cells of a line in one of the chart's patterns, or of the hatching, for the legend.
+fn chart_sample(n: usize, line: Option<fn(usize) -> bool>) -> String {
+    (0..n)
+        .map(|c| {
+            let mut bits = 0u8;
+            for (dy, row) in BITS.iter().enumerate() {
+                for (dx, bit) in row.iter().enumerate() {
+                    let px = c * 2 + dx;
+                    let on = match line {
+                        Some(on) => dy == 1 && on(px),
+                        None => hatch_dot(px, dy),
+                    };
+                    if on {
+                        bits |= bit;
+                    }
+                }
+            }
+            char::from_u32(0x2800 + bits as u32).unwrap_or(' ')
+        })
+        .collect()
+}
+
+/// One limit's window as a stage record, `w` cells wide: the datum along the top, `h` rows of
+/// braille, and the floor along the bottom. Time runs from the window's start to its reset and the
+/// trace is what was left: solid where drawdown has readings, dashed for the stretch before it was
+/// recording (a straight line from full), dotted ahead of now, carrying the pace so far forward.
+/// Up to now, the reserve under the trace is a flat tint of its colour, and what has been drawn
+/// down above it is hatched in faint dots. Now is the water-level symbol, its tip on the trace.
 fn burn_chart(x: &Limit, app: &App, w: usize, h: usize, now: i64) -> Vec<Vec<Span<'static>>> {
     let pal = &app.pal;
     let (dw, dh) = (w * 2, h * 4);
     let mut grid = vec![0u8; dw * dh];
-    let mut plot = |x0: f64, y0: f64, x1: f64, y1: f64, layer: u8| {
+    let mut plot = |x0: f64, y0: f64, x1: f64, y1: f64, layer: u8, on: fn(usize) -> bool| {
         let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as usize;
-        for i in 0..=steps {
+        for i in (0..=steps).filter(|i| on(*i)) {
             let t = i as f64 / steps as f64;
             let (px, py) = ((x0 + (x1 - x0) * t).round(), (y0 + (y1 - y0) * t).round());
             if px >= 0.0 && py >= 0.0 && (px as usize) < dw && (py as usize) < dh {
@@ -475,12 +586,17 @@ fn burn_chart(x: &Limit, app: &App, w: usize, h: usize, now: i64) -> Vec<Vec<Spa
     let xmax = (dw - 1) as f64;
     let y_of = |v: f64| (100.0 - v.clamp(0.0, 100.0)) / 100.0 * ymax;
     let rem = x.b.remaining_percent.clamp(0.0, 100.0);
-    let mut dot: Option<(usize, usize)> = None;
-    // For each column up to now, the first row that lies wholly under the line.
-    let mut shade: Vec<Option<usize>> = vec![None; w];
+    // The level at each column of dots, from the window's start up to now.
+    let mut level: Vec<Option<f64>> = vec![None; dw];
+    // Where the water-level symbol goes: its column, and its row counted from the datum's.
+    let mut mark: Option<(usize, usize)> = None;
 
     match x.pace {
-        None => plot(0.0, y_of(rem), xmax, y_of(rem), 2),
+        // No window running: the level as it stands, across the whole chart.
+        None => {
+            plot(0.0, y_of(rem), xmax, y_of(rem), ESTIMATED, dashed);
+            level.fill(Some(rem));
+        }
         Some(p) => {
             let start = p.reset - p.len;
             let x_of = |t: i64| ((t - start) as f64 / p.len as f64).clamp(0.0, 1.0) * xmax;
@@ -495,12 +611,12 @@ fn burn_chart(x: &Limit, app: &App, w: usize, h: usize, now: i64) -> Vec<Vec<Spa
             let xn = x_of(now);
 
             if x_of(first.0) > 0.5 {
-                plot(0.0, 0.0, x_of(first.0), y_of(first.1), 2);
+                plot(0.0, 0.0, x_of(first.0), y_of(first.1), ESTIMATED, dashed);
             }
             for pair in pts.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
-                plot(x_of(a.0), y_of(a.1), x_of(b.0), y_of(a.1), 3);
-                plot(x_of(b.0), y_of(a.1), x_of(b.0), y_of(b.1), 3);
+                plot(x_of(a.0), y_of(a.1), x_of(b.0), y_of(a.1), RECORDED, solid);
+                plot(x_of(b.0), y_of(a.1), x_of(b.0), y_of(b.1), RECORDED, solid);
             }
             if rem > 0.5 && xn < xmax - 2.0 {
                 let rate = match p.kind {
@@ -511,79 +627,113 @@ fn burn_chart(x: &Limit, app: &App, w: usize, h: usize, now: i64) -> Vec<Vec<Spa
                 };
                 let end = (rem - rate * (p.reset - now) as f64).clamp(0.0, 100.0);
                 if end > 0.0 || rate == 0.0 {
-                    plot(xn, y_of(rem), xmax, y_of(end), 1);
+                    plot(xn, y_of(rem), xmax, y_of(end), AHEAD, dotted);
                 } else {
-                    plot(xn, y_of(rem), x_of(now + (rem / rate) as i64), ymax, 1);
+                    plot(xn, y_of(rem), x_of(now + (rem / rate) as i64), ymax, AHEAD, dotted);
                 }
             }
-            let now_col = (xn as usize / 2).min(w - 1);
-            dot = Some((now_col, (y_of(rem) as usize / 4).min(h - 1)));
-            for (cx, slot) in shade.iter_mut().enumerate().take(now_col + 1) {
-                let t = start + ((cx as f64 + 0.5) / w as f64 * p.len as f64) as i64;
-                let v = if t < first.0 && first.0 > start {
+            for (px, slot) in level.iter_mut().enumerate().take(xn as usize + 1) {
+                let t = start + (px as f64 / xmax * p.len as f64) as i64;
+                *slot = Some(if t < first.0 && first.0 > start {
                     100.0 + (first.1 - 100.0) * (t - start) as f64 / (first.0 - start) as f64
                 } else {
                     pts.iter().take_while(|pt| pt.0 <= t).last().map_or(first.1, |pt| pt.1)
-                };
-                *slot = Some(y_of(v) as usize / 4 + 1);
+                });
             }
+            // The symbol's tip rests on the trace: in the trace's own cell when the trace lies in
+            // its lower half, otherwise in the cell above, which may be the datum's.
+            let y = y_of(rem).round() as usize;
+            let row = (y / 4).min(h - 1);
+            mark = Some(((xn as usize / 2).min(w - 1), if y % 4 >= 2 { row + 1 } else { row }));
         }
     }
 
-    const BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
-    let tone = pal.tone(x.status);
-    let colour = |layer: u8| match layer {
-        3 => tone,
-        2 => pal.ink3,
-        _ => pal.rule2,
-    };
-    (0..h)
-        .map(|cy| {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            let mut run = String::new();
-            let mut run_style = Style::default();
-            for cx in 0..w {
-                let shaded = shade[cx].is_some_and(|from| cy >= from);
-                let (ch, fg) = if dot == Some((cx, cy)) {
-                    ('●', tone)
-                } else {
-                    // A cell has one colour, so it shows only its topmost layer.
-                    let mut top = 0u8;
-                    for (dy, row) in BITS.iter().enumerate() {
-                        for dx in 0..row.len() {
-                            top = top.max(grid[(cy * 4 + dy) * dw + cx * 2 + dx]);
-                        }
-                    }
-                    let mut bits = 0u8;
-                    for (dy, row) in BITS.iter().enumerate() {
-                        for (dx, bit) in row.iter().enumerate() {
-                            if top > 0 && grid[(cy * 4 + dy) * dw + cx * 2 + dx] == top {
-                                bits |= bit;
-                            }
-                        }
-                    }
-                    if top == 0 {
-                        (' ', pal.ink)
-                    } else {
-                        (char::from_u32(0x2800 + bits as u32).unwrap_or(' '), colour(top))
-                    }
-                };
-                let mut style = Style::default().fg(fg);
-                if shaded && pal.fill != Color::Reset {
-                    style = style.bg(pal.fill);
-                }
-                if style != run_style && !run.is_empty() {
-                    spans.push(sp(std::mem::take(&mut run), run_style));
-                }
-                run_style = style;
-                run.push(ch);
+    // Drawn down: above the trace, from the window's start up to now.
+    if pal.hatch.is_some() {
+        for (px, v) in level.iter().enumerate() {
+            let Some(v) = v else { continue };
+            for py in (0..y_of(*v).round() as usize).filter(|py| hatch_dot(px, *py)) {
+                let cell = &mut grid[py * dw + px];
+                *cell = (*cell).max(HATCHED);
             }
-            if !run.is_empty() {
-                spans.push(sp(run, run_style));
-            }
-            spans
+        }
+    }
+    // The reserve: in each column up to now, the rows from the trace's own down, so the tint meets
+    // the hatching with nothing between; none where the trace lies on the floor.
+    let reserve_from: Vec<Option<usize>> = (0..w)
+        .map(|cx| {
+            let y = level[cx * 2..cx * 2 + 2].iter().flatten().map(|v| y_of(*v).round() as usize).min()?;
+            Some(if y + 1 >= dh { h } else { y / 4 })
         })
-        .collect()
+        .collect();
+
+    let trace = pal.trace(x.status);
+    let tint = pal.faded(trace, TINT);
+    let colour = |layer: u8| match layer {
+        RECORDED | ESTIMATED => trace,
+        AHEAD => pal.faded(trace, 0.8).unwrap_or(trace),
+        _ => pal.hatch.unwrap_or(pal.rule2),
+    };
+    // Each row as runs of one style.
+    let runs = |cells: Vec<(char, Style)>| -> Vec<Span<'static>> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut run = String::new();
+        let mut run_style = Style::default();
+        for (ch, style) in cells {
+            if style != run_style && !run.is_empty() {
+                spans.push(sp(std::mem::take(&mut run), run_style));
+            }
+            run_style = style;
+            run.push(ch);
+        }
+        if !run.is_empty() {
+            spans.push(sp(run, run_style));
+        }
+        spans
+    };
+    let edge = |row: usize, ch: char| {
+        runs((0..w)
+            .map(|cx| if mark == Some((cx, row)) { (MARK, pal.fg(trace)) } else { (ch, pal.fg(pal.rule2)) })
+            .collect())
+    };
+
+    let mut out = vec![edge(0, DATUM)];
+    for cy in 0..h {
+        let cells = (0..w)
+            .map(|cx| {
+                if mark == Some((cx, cy + 1)) {
+                    return (MARK, pal.fg(trace));
+                }
+                let tinted = tint.is_some() && reserve_from[cx].is_some_and(|from| cy >= from);
+                let mut top = 0u8;
+                for (dy, row) in BITS.iter().enumerate() {
+                    for dx in 0..row.len() {
+                        top = top.max(grid[(cy * 4 + dy) * dw + cx * 2 + dx]);
+                    }
+                }
+                // The hatching stops where the reserve begins.
+                if tinted && top == HATCHED {
+                    top = 0;
+                }
+                let mut bits = 0u8;
+                for (dy, row) in BITS.iter().enumerate() {
+                    for (dx, bit) in row.iter().enumerate() {
+                        if top > 0 && grid[(cy * 4 + dy) * dw + cx * 2 + dx] == top {
+                            bits |= bit;
+                        }
+                    }
+                }
+                let mut style = pal.fg(if top == 0 { pal.ink } else { colour(top) });
+                if let (true, Some(t)) = (tinted, tint) {
+                    style = style.bg(t);
+                }
+                (char::from_u32(0x2800 + bits as u32).filter(|_| top > 0).unwrap_or(' '), style)
+            })
+            .collect();
+        out.push(runs(cells));
+    }
+    out.push(edge(h + 1, FLOOR));
+    out
 }
 
 /// The labels under a burndown: window start, now, and reset.
@@ -651,11 +801,11 @@ fn columns(values: &[u64], bar: usize, gap: usize, h: usize, pal: &Pal) -> Vec<L
                 cells.push(' ');
             }
         }
-        row = row.put(cells, pal.fg(pal.ink));
+        row = row.put(cells, pal.fg(pal.ink2));
         out.push(row.line());
     }
     let span = values.len() * (bar + gap);
-    out.push(RowB::new().gap(GUTTER).put("─".repeat(span), pal.fg(pal.rule)).line());
+    out.push(RowB::new().gap(GUTTER).put("─".repeat(span), pal.fg(pal.rule2)).line());
     out
 }
 
@@ -1175,16 +1325,17 @@ fn loading_lines(app: &App, w: usize) -> Vec<L> {
         out.push(Line::from(sp(l, pal.fg(pal.ink2))));
     }
     out.push(blank());
-    // Chalk tally marks: four strokes, then the fifth across them.
-    let n = (app.tick / 2) % 24;
-    let mut marks = String::new();
-    for group in 0..(n / 5) {
-        let _ = group;
-        marks.push_str("┼┼┼┼  ");
-    }
-    marks.push_str(&"│".repeat(n % 5));
-    out.push(Line::from(sp(marks, pal.fg(pal.ink))));
+    // A sounding: the water-level symbol stepping along a level line while the reading runs.
+    let n = 24;
+    let at = (app.tick / 2) % n;
+    let line = |k: usize| sp(DATUM.to_string().repeat(k), pal.fg(pal.rule2));
+    out.push(Line::from(vec![line(at), sp(MARK.to_string(), pal.fg(pal.level)), line(n - 1 - at)]));
     out
+}
+
+/// While a reading runs, a reserve drawn down in one cell, over and over.
+fn reading_glyph(tick: usize) -> &'static str {
+    ["⣿", "⣶", "⣤", "⣀"][(tick / 2) % 4]
 }
 
 fn overview(app: &App, w: usize) -> Vec<L> {
@@ -1582,7 +1733,7 @@ fn board(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
                     row = row.gap(gap);
                     match mine.iter().find(|x| x.group == *g && x.b.window.to_ascii_lowercase() == *k) {
                         Some(x) => row = row.extend(limit_cell(x, cellw, now, pal)),
-                        None => row = row.cell("no limit", cellw, pal.fg(pal.rule2)),
+                        None => row = row.cell("no limit", cellw, pal.fg(pal.ink3)),
                     }
                 }
                 out.push(row.line());
@@ -1593,14 +1744,15 @@ fn board(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> {
     out
 }
 
-/// A meter, the percentage left, and when it refills.
+/// A meter, the percentage left, and when it refills. The meter is lit in the level, as a limit's
+/// chart is drawn, and the figure in ink, each turning amber or red as the limit runs low.
 fn limit_cell(x: &Limit, cellw: usize, now: i64, pal: &Pal) -> Vec<Span<'static>> {
     let tone = pal.tone(x.status);
     let note = reset_text(x, now);
     let notew = if cellw >= 40 { 24 } else { 0 };
     let barw = cellw.saturating_sub(5 + if notew > 0 { notew + 2 } else { 0 }).max(4);
     let mut row = RowB::new()
-        .extend(meter(x.b.remaining_percent / 100.0, barw, tone, pal))
+        .extend(meter(x.b.remaining_percent / 100.0, barw, pal.trace(x.status), pal))
         .cell_r(&format!("{}%", pct(x.b.remaining_percent)), 5, pal.bold(tone));
     if notew > 0 {
         let colour = if x.status == Status::Spent { pal.crit } else { pal.ink3 };
@@ -1676,7 +1828,7 @@ fn trio(app: &App, report: &DrawdownReport, w: usize) -> Vec<L> {
         ("Value, last 30 days", value_num, value_note),
         ("Tokens, last 30 days", format_tokens(m.total_tokens), usage_note),
     ];
-    let mut out = vec![Line::from(sp("━".repeat(w), pal.fg(pal.ink)))];
+    let mut out = vec![Line::from(sp("━".repeat(w), pal.fg(pal.rule2)))];
     out.extend(fact_blocks(facts, w, pal));
     out
 }
@@ -1796,15 +1948,21 @@ fn limits_view(app: &App, w: usize) -> Vec<L> {
     let key = |glyph: &str, c: Color, text: &str| {
         vec![sp(glyph.to_string(), Style::default().fg(c)), sp(format!(" {text}    "), pal.fg(pal.ink3))]
     };
+    let left = pal.trace(Status::Ok);
+    let mut keys = vec![
+        (chart_sample(3, Some(solid)), left, "recorded"),
+        (chart_sample(4, Some(dashed)), left, "estimated, before drawdown was recording"),
+        (MARK.to_string(), left, "now"),
+        (chart_sample(4, Some(dotted)), pal.faded(left, 0.8).unwrap_or(left), "your pace carried forward"),
+    ];
+    // Last, so it is the one left out where the legend runs short of room.
+    if let Some(hatch) = pal.hatch {
+        keys.push((chart_sample(3, None), hatch, "drawn down"));
+    }
     let mut legend = RowB::new();
-    for (glyph, c, text) in [
-        ("⠒⠒⠒", pal.ink, "recorded"),
-        ("⠒⠒⠒", pal.ink3, "estimated, before drawdown was recording"),
-        ("●", pal.ink, "now"),
-        ("⠒⠒⠒", pal.rule2, "your pace carried forward"),
-    ] {
-        if legend.w + width(glyph) + width(text) + 5 <= w {
-            legend = legend.extend(key(glyph, c, text));
+    for (glyph, c, text) in keys {
+        if legend.w + width(&glyph) + width(text) + 5 <= w {
+            legend = legend.extend(key(&glyph, c, text));
         }
     }
     out.push(legend.line());
@@ -1838,7 +1996,6 @@ fn limits_view(app: &App, w: usize) -> Vec<L> {
                     for spans in burn_chart(x, app, cw, chart_h, now) {
                         rows.push(RowB::new().extend(spans).to(cw));
                     }
-                    rows.push(RowB::new().put("─".repeat(cw), pal.fg(pal.rule)));
                     rows.push(RowB::new().put(burn_axis(x, cw), pal.fg(pal.ink3)).to(cw));
                     let mut sentence = wrap(&pace_sentence(x, now), cw);
                     sentence.resize(2, String::new());
@@ -2107,7 +2264,7 @@ fn past_windows(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L
                         ),
                     };
                     row = row
-                        .extend(meter(frac.unwrap_or(0.0), mw, pal.ink, pal))
+                        .extend(meter(frac.unwrap_or(0.0), mw, pal.ink2, pal))
                         .cell_r(&figure, 5, pal.bold(tone))
                         .gap(2)
                         .cell(&at, 9, pal.fg(pal.ink3));
@@ -2396,7 +2553,7 @@ fn usage_view(app: &App, w: usize) -> Vec<L> {
             .cell_r(&format_tokens(n), 10, pal.fg(pal.ink))
             .cell_r(&format!("{:.1}%", share * 100.0), 8, pal.fg(pal.ink2))
             .gap(2)
-            .extend(meter(share, barw, pal.ink, pal));
+            .extend(meter(share, barw, pal.ink2, pal));
         if w >= 16 + 10 + 8 + 2 + barw + 2 + 24 {
             let room = w - row.w - 2;
             row = row.gap(2).put(clip(what, room), pal.fg(pal.ink3));
@@ -2450,7 +2607,7 @@ fn usage_view(app: &App, w: usize) -> Vec<L> {
                 line = line.cell_r(&share_text(row.share_of_api_spend_pct), 8, pal.fg(pal.ink2));
             }
             if keep[4] {
-                line = line.gap(2).extend(meter(row.share_of_api_spend_pct / 100.0, sharew, pal.ink, pal));
+                line = line.gap(2).extend(meter(row.share_of_api_spend_pct / 100.0, sharew, pal.ink2, pal));
             }
         } else {
             // In line with the meters, or just after the last figure when they are gone.
@@ -2803,7 +2960,7 @@ fn by_project(app: &App, report: &DrawdownReport, w: usize, now: i64) -> Vec<L> 
             row = row.cell_r(if has_share { share_text(r.share) } else { String::new() }.as_str(), 8, pal.fg(pal.ink2));
         }
         if keep[4] {
-            row = if has_share { row.gap(2).extend(meter(r.share / 100.0, 14, pal.ink, pal)) } else { row.gap(16) };
+            row = if has_share { row.gap(2).extend(meter(r.share / 100.0, 14, pal.ink2, pal)) } else { row.gap(16) };
         }
         if keep[5] && with_last {
             let last = r.last.map(|t| short_time(t, now)).unwrap_or_default();
@@ -3440,11 +3597,14 @@ fn draw(f: &mut Frame, app: &mut App) {
     let foot = Rect::new(area.x + pad, area.y + area.height - 1, w, 1);
     let wu = w as usize;
 
-    // Wordmark and views on the left, the last reading on the right.
-    let mut row = RowB::new().put("drawdown", pal.bold(pal.ink)).gap(4);
+    // The mark and wordmark and the views on the left, the last reading on the right. The view on
+    // show is in ink, with a bar in the level on the rule under it.
+    let mut row = RowB::new().put(MARK.to_string(), pal.fg(pal.level)).put(" drawdown", pal.bold(pal.ink)).gap(4);
+    let mut current = (0, 0);
     for v in VIEWS {
         let style = if v == app.view {
-            pal.bold(pal.ink).add_modifier(Modifier::UNDERLINED)
+            current = (row.w, width(v.title()));
+            pal.bold(pal.ink)
         } else {
             pal.fg(pal.ink3)
         };
@@ -3452,8 +3612,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
     let only = app.filter.map(|p| format!("{} only  ·  ", provider_name(p))).unwrap_or_default();
     let status = if app.refreshing {
-        let marks = ["│   ", "││  ", "│││ ", "││││", "┼┼┼┼"][(app.tick / 2) % 5];
-        format!("{only}Counting {marks}")
+        format!("{only}Reading ")
     } else {
         let next = app.interval_secs.saturating_sub(app.last_refresh.elapsed().as_secs());
         match app.updated {
@@ -3463,18 +3622,24 @@ fn draw(f: &mut Frame, app: &mut App) {
     };
     // On a narrow terminal, fall back to the time alone.
     let short = match (app.refreshing, app.updated) {
-        (true, _) => "Counting".to_string(),
+        (true, _) => "Reading ".to_string(),
         (false, Some(at)) => at.format("%H:%M").to_string(),
         (false, None) => String::new(),
     };
+    let glyph = if app.refreshing { reading_glyph(app.tick) } else { "" };
     for text in [status, short] {
-        if row.w + width(&text) + 2 <= wu {
-            row = row.to(wu - width(&text)).put(text, pal.fg(pal.ink3));
+        let tw = width(&text) + width(glyph);
+        if row.w + tw + 2 <= wu {
+            row = row.to(wu - tw).put(text, pal.fg(pal.ink3)).put(glyph, pal.fg(pal.level));
             break;
         }
     }
     f.render_widget(Paragraph::new(row.line()).style(base), nav);
-    f.render_widget(Paragraph::new(hairline(wu, &pal)).style(base), rule);
+    let under = RowB::new()
+        .put("─".repeat(current.0), pal.fg(pal.rule))
+        .put("━".repeat(current.1), pal.fg(pal.level))
+        .put("─".repeat(wu.saturating_sub(current.0 + current.1)), pal.fg(pal.rule));
+    f.render_widget(Paragraph::new(under.line()).style(base), rule);
 
     let lines = match app.view {
         View::Overview => overview(app, wu),
@@ -4590,6 +4755,7 @@ mod tests {
             let sgr = |c: Color, bg: bool| match c {
                 Color::Rgb(r, g, b) => format!("\x1b[{};2;{r};{g};{b}m", if bg { 48 } else { 38 }),
                 Color::DarkGray => "\x1b[90m".into(),
+                Color::LightBlue => "\x1b[94m".into(),
                 Color::Yellow => "\x1b[33m".into(),
                 Color::Red => "\x1b[31m".into(),
                 _ => String::new(),
@@ -4614,12 +4780,19 @@ mod tests {
             out
         };
         for (pal_name, pal) in [("tc", Pal::truecolor()), ("plain", Pal::plain())] {
+            // The first reading still running.
+            let mut waiting = app_with(report(vec![]), None);
+            (waiting.report, waiting.pal, waiting.tick) = (None, pal, 14);
+            for w in [170, 50] {
+                std::fs::write(dir.join(format!("fx-{pal_name}-all-{w}-load.ansi")), ansi(&overview(&waiting, w))).unwrap();
+            }
             app.pal = pal;
             for (fname, filter) in [("all", None), ("api", Some(Provider::Api)), ("local", Some(Provider::Local))] {
                 app.filter = filter;
                 for w in [170, 120, 84, 50] {
                     for (vname, view) in [
                         ("ov", overview as fn(&App, usize) -> Vec<L>),
+                        ("lim", limits_view),
                         ("bud", budget_view),
                         ("use", usage_view),
                         ("acc", accounts_view),

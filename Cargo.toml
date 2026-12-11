@@ -37,6 +37,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSAppearance", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSButton", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSImageRep", "NSPanel", "NSParagraphStyle", "NSPasteboard", "NSResponder", "NSScreen", "NSStatusBarButton", "NSStatusItem", "NSStringDrawing", "NSText", "NSView", "NSWindow"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKPreferences", "WKSnapshotConfiguration", "WKWebView", "WKWebViewConfiguration"] }
 
+[features]
+# Development aid for the menu bar app: lets DRAWDOWN_SNAPSHOT save a PNG of each web view.
+snapshots = []
+
 [profile.release]
 opt-level = 3
 lto = "thin"

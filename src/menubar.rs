@@ -1392,7 +1392,8 @@ mod gui {
 
     /* ---------------------------------------------------------- development aid */
 
-    /// Development aid: with `DRAWDOWN_SNAPSHOT` naming a folder, the app shows nothing on screen
+    /// Development aid, compiled in but switched off unless the binary was built with the
+    /// `snapshots` feature: with `DRAWDOWN_SNAPSHOT` naming a folder, the app shows nothing on screen
     /// (no menu bar item; the popover and the window are made but never ordered in), takes no
     /// reading (the saved one is shown) and keeps nothing on disk, and once each page has drawn
     /// its report it saves what WebKit drew as `popover.png` and `window.png` there.
@@ -1411,6 +1412,10 @@ mod gui {
 
     impl Snapshots {
         fn from_env() -> Option<Snapshots> {
+            // Only in a build made with `--features snapshots`: a released binary ignores these.
+            if !cfg!(feature = "snapshots") {
+                return None;
+            }
             let dir = PathBuf::from(std::env::var_os("DRAWDOWN_SNAPSHOT").filter(|d| !d.is_empty())?);
             let view = std::env::var("DRAWDOWN_SNAPSHOT_VIEW").unwrap_or_else(|_| "overview".into());
             let view = (view != "none").then_some(view);

@@ -192,6 +192,7 @@ pub fn real_accounts<'a>(report: &'a DrawdownReport, filter: Option<Provider>) -
 pub fn all_limits<'a>(report: &'a DrawdownReport, filter: Option<Provider>, now: i64) -> Vec<Limit<'a>> {
     let mut out = Vec::new();
     for snap in real_accounts(report, filter) {
+        let from = out.len();
         for b in &snap.buckets {
             let pace = pace_of(b, now);
             out.push(Limit {
@@ -203,8 +204,21 @@ pub fn all_limits<'a>(report: &'a DrawdownReport, filter: Option<Provider>, now:
                 key: format!("{}:{}", snap.account.id, b.id),
             });
         }
+        out[from..].sort_by(limit_order);
     }
     out
+}
+
+/// One account's limits, in the same order every time and on every account: the limits over all
+/// models first, shortest window first, then each model's own, by name. Never by how full they
+/// are, or two accounts side by side would list the same limits in different orders.
+pub fn limit_order(a: &Limit, b: &Limit) -> std::cmp::Ordering {
+    (!a.group.is_empty(), &a.group, win_rank(&a.b.window), &a.b.id).cmp(&(
+        !b.group.is_empty(),
+        &b.group,
+        win_rank(&b.b.window),
+        &b.b.id,
+    ))
 }
 
 /// Whether a limit covers every model on its account. A limit for one model family (a premium
@@ -561,5 +575,34 @@ pub fn reset_text(x: &Limit, now: i64) -> String {
         (false, Some(r)) => format!("resets in {}", countdown(r - now)),
         (false, None) if x.b.remaining_percent >= 99.5 => "untouched".into(),
         (false, None) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::line::tests::{account, bucket, report, NOW};
+
+    #[test]
+    fn an_accounts_limits_keep_one_order_however_full_they_are_and_however_they_were_reported() {
+        let r = report(vec![
+            // Reported with the model's own limit first, and it is the emptier one.
+            account("a", "claude", "First", vec![
+                bucket("claude-7d-fable", "Claude Fable", "weekly", 0.0, Some(600)),
+                bucket("claude-7d", "Claude", "weekly", 34.0, Some(600)),
+                bucket("claude-5h", "Claude", "5h", 80.0, Some(60)),
+            ]),
+            // Reported the other way round, and here the limit over all models is the emptier.
+            account("b", "claude", "Second", vec![
+                bucket("claude-5h", "Claude", "5h", 90.0, Some(60)),
+                bucket("claude-7d", "Claude", "weekly", 0.0, Some(900)),
+                bucket("claude-7d-fable", "Claude Fable", "weekly", 41.0, Some(900)),
+            ]),
+        ]);
+        let ids = |account: &str| -> Vec<String> {
+            all_limits(&r, None, NOW).iter().filter(|x| x.snap.account.id == account).map(|x| x.b.id.clone()).collect()
+        };
+        assert_eq!(ids("a"), ["claude-5h", "claude-7d", "claude-7d-fable"]);
+        assert_eq!(ids("b"), ids("a"));
     }
 }

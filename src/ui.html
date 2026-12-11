@@ -1307,6 +1307,13 @@ function limitTitle(x, word = ' limit') {
 // Tightest first: spent, then critical, then low, then the least left.
 const STATUS_RANK = { spent: 0, crit: 1, warn: 2, ok: 3 };
 function tighter(a, b) { return STATUS_RANK[a.status] - STATUS_RANK[b.status] || a.b.remaining_percent - b.b.remaining_percent; }
+// One account's limits, in the same order every time and on every account: the limits over all
+// models first, shortest window first, then each model's own, by name. Never by how full they are,
+// or two accounts side by side would list the same limits in different orders.
+function limitOrder(a, b) {
+  return (a.group ? 1 : 0) - (b.group ? 1 : 0) || a.group.localeCompare(b.group) || winRank(a.b.window) - winRank(b.b.window)
+    || String(a.b.id).localeCompare(String(b.b.id));
+}
 function allLimits(r) {
   const out = [];
   for (const snap of r.accounts) for (const b of snap.buckets || []) {
@@ -1773,8 +1780,7 @@ function viewLimits(r) {
     ].filter(Boolean).join(', ');
     const best = snaps.length > 1 && ru.best_headroom_label ? ` Most room: <strong>${esc(ru.best_headroom_label)}</strong>.` : '';
     const rows = snaps.map(snap => {
-      const groupsSeen = [...new Set(limits.filter(x => x.snap === snap).map(x => x.group))];
-      const mine = limits.filter(x => x.snap === snap).sort((a, b) => groupsSeen.indexOf(a.group) - groupsSeen.indexOf(b.group) || winRank(a.b.window) - winRank(b.b.window));
+      const mine = limits.filter(x => x.snap === snap).sort(limitOrder);
       if (!mine.length) {
         const [label, , why] = stateOf(snap);
         return `<div class="limit is-none"><a class="who" href="#accounts/${encodeURIComponent(snap.account.id)}"><span class="who-name">${esc(snap.account.label)}</span><span class="who-meta">${esc(planOf(snap))}</span></a>
@@ -2930,7 +2936,7 @@ function glanceLimit(x) {
     </span>`;
 }
 function glanceAccount(snap, limits, sp) {
-  const a = snap.account, mine = limits.filter(x => x.snap === snap).sort(tighter);
+  const a = snap.account, mine = limits.filter(x => x.snap === snap).sort(limitOrder);
   const tag = sp && sp.active_account_id === a.id ? `<span class="g-tag" title="This login is signed in to ~/.claude, where your terminal sessions run">In use now</span>` : '';
   let note = '', say = `${a.label}.`;
   if (!mine.length) {

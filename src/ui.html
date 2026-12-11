@@ -2701,7 +2701,7 @@ function viewAccounts(r) {
             <dt>Usage, 30 days</dt><dd>${tokens30 ? `${tok(tokens30)} tokens, ${usd(s.usage.last_30d.estimated_api_value_usd, 2)} at API rates` : 'None logged'}</dd>
             <dt>Price</dt><dd>${esc(cost)}${s.cost_is_auto ? ', detected from the plan' : ''}</dd>
             <dt>Profile folder</dt><dd>${a.profile_dir ? `<code>${esc(a.profile_dir)}</code>` : 'Default profile'}</dd>
-            <dt>Usage read from</dt><dd>${s.usage?.source ? `<code style="white-space:normal">${esc(s.usage.source)}</code>` : 'No session logs found'}</dd>
+            <dt>Usage read from</dt><dd>${s.usage?.source ? `<code style="white-space:normal">${esc(homeless(s.usage.source))}</code>` : 'No session logs found'}</dd>
             ${prov !== 'agy' && a.profile_dir ? `<dt>Start a session</dt><dd><code data-copy="drawdown run ${esc(id)}" title="Copy">drawdown run ${esc(id)}</code></dd>` : ''}
             <dt>Account ID</dt><dd><code>${esc(id)}</code></dd>
             ${a.notes ? `<dt>Notes</dt><dd>${esc(a.notes)}</dd>` : ''}

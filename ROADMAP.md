@@ -36,7 +36,7 @@ Prioritized feature roadmap for evolving `drawdown` from a local-first subscript
 - **Problem:** Checking quotas shouldn't require opening a browser tab or full-screen TUI.
 - **Plan:**
   - `drawdown line`: reads cached state in <5ms and outputs a compact status string (`AGY 96% · CDX 100% · CLD 85% · $400/mo`) safe for `tmux`, Starship, or zsh prompts.
-  - Plugin generators (`drawdown plugin swiftbar`, `drawdown plugin sketchybar`) and/or a native macOS menu bar mode (`drawdown tray`) with a live dropdown of all accounts & reset countdowns.
+  - Plugin generators (`drawdown plugin swiftbar`, `drawdown plugin sketchybar`) and/or a native macOS menu bar mode (`drawdown tray`) with a live dropdown of all accounts & reset countdowns. Built as `drawdown menubar`: a popover with the compact dashboard on click, every limit in its menu on right click, and the full dashboard in a window of its own, all served inside the app with no port open.
 - **Target:** Ambient, glanceable quota awareness everywhere.
 
 ## 7. Leak Guard & Proactive Desktop Alerts

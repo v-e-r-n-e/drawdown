@@ -18,6 +18,9 @@ mod signals;
 mod sources;
 mod windows;
 mod records;
+// The app's web views (macOS); their rules are tested everywhere.
+#[cfg(any(target_os = "macos", test))]
+mod webview;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};

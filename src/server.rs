@@ -68,6 +68,82 @@ struct ServerState {
     latest_report: RwLock<DrawdownReport>,
     initial_loading: RwLock<bool>,
     login_jobs: RwLock<HashMap<String, LoginJob>>,
+    /// How a reading is taken when a request needs one.
+    reader: Reader,
+    /// Why the config file could not be read, when it could not: the app then answers with the
+    /// default config and refuses to save over the file. Always `None` for `serve`, which does
+    /// not start without a config it can read.
+    config_error: Option<String>,
+}
+
+/// How the routes that need a fresh reading (`/api/refresh`, `/api/report?refresh=1`, and the
+/// reading after an account is added, edited, removed or signed in) take one.
+enum Reader {
+    /// `drawdown serve`: in this process, through `collect_and_record` (or `collect_all` where it
+    /// used that before).
+    InProcess,
+    /// The app: the one reader the menu bar item already runs (a short-lived child process, so
+    /// the app stays small) is asked for a reading, and puts what it reads into this state
+    /// through `Embedded::set_report` before it answers.
+    #[cfg(any(target_os = "macos", test))]
+    Shared(Arc<dyn TakeReading>),
+}
+
+/// The reader an embedded server asks for a fresh reading.
+#[cfg(any(target_os = "macos", test))]
+pub trait TakeReading: Send + Sync {
+    /// Takes a fresh reading of every account in the config file and blocks until it has been
+    /// handed to `Embedded::set_report`. False if it failed; the last reading then stands.
+    fn take_reading(&self) -> bool;
+}
+
+impl ServerState {
+    /// One reading of `accounts`, kept as the latest report and returned. `record` is false only
+    /// where `serve` took an unrecorded reading before; the app's reader always records.
+    async fn take_reading(&self, accounts: Vec<AccountConfig>, record: bool) -> DrawdownReport {
+        let report = match &self.reader {
+            Reader::InProcess if record => collect_and_record(&accounts, &self.config_path).await,
+            Reader::InProcess => collect_all(&accounts, &self.config_path).await,
+            #[cfg(any(target_os = "macos", test))]
+            Reader::Shared(reader) => {
+                let reader = Arc::clone(reader);
+                let _ = tokio::task::spawn_blocking(move || reader.take_reading()).await;
+                return self.latest_report.read().await.clone();
+            }
+        };
+        *self.latest_report.write().await = report.clone();
+        report
+    }
+}
+
+/// One answer, the same whether it goes back over a socket (`serve`) or to the app's web view.
+pub struct Reply {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: std::borrow::Cow<'static, [u8]>,
+}
+
+impl Reply {
+    fn new(status: u16, content_type: &'static str, body: impl Into<std::borrow::Cow<'static, [u8]>>) -> Reply {
+        Reply { status, content_type, body: body.into() }
+    }
+
+    fn json(status: u16, body: impl Into<std::borrow::Cow<'static, [u8]>>) -> Reply {
+        Reply::new(status, "application/json", body)
+    }
+
+    fn not_found() -> Reply {
+        Reply::json(404, &br#"{"error":"Not found"}"#[..])
+    }
+
+    /// The `Cache-Control` value: the fonts never change within a build, the rest always may.
+    pub fn cache_control(&self) -> &'static str {
+        if self.content_type == "font/woff2" {
+            "public, max-age=86400"
+        } else {
+            "no-store"
+        }
+    }
 }
 
 pub async fn run_server(
@@ -87,19 +163,7 @@ pub async fn run_server(
     eprintln!("Press Ctrl+C to stop.");
 
     // Seed with fast empty report so HTTP requests succeed instantaneously while first scan runs
-    let placeholder = DrawdownReport {
-        generated_at: chrono::Utc::now().to_rfc3339(),
-        config_path: config_path.display().to_string(),
-        totals: crate::providers::compute_totals_on_date(&mut [], crate::calendar::local_date(chrono::Utc::now())),
-        accounts: Vec::new(),
-        claude_shared_profile: None,
-        waste: None,
-        routing: None,
-        alerts: Vec::new(),
-        breakdown: Default::default(),
-        records: None,
-        sources: Vec::new(),
-    };
+    let placeholder = placeholder_report(&config_path);
 
     let state = Arc::new(ServerState {
         loopback_only: is_loopback_host(host),
@@ -108,6 +172,8 @@ pub async fn run_server(
         latest_report: RwLock::new(placeholder),
         initial_loading: RwLock::new(true),
         login_jobs: RwLock::new(HashMap::new()),
+        reader: Reader::InProcess,
+        config_error: None,
     });
 
     // 2. Kick off immediate initial collection + periodic polling in background
@@ -143,6 +209,23 @@ pub async fn run_server(
         tokio::spawn(async move {
             let _ = handle_connection(stream, st).await;
         });
+    }
+}
+
+/// An empty report, answered until the first reading lands.
+fn placeholder_report(config_path: &std::path::Path) -> DrawdownReport {
+    DrawdownReport {
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        config_path: config_path.display().to_string(),
+        totals: crate::providers::compute_totals_on_date(&mut [], crate::calendar::local_date(chrono::Utc::now())),
+        accounts: Vec::new(),
+        claude_shared_profile: None,
+        waste: None,
+        routing: None,
+        alerts: Vec::new(),
+        breakdown: Default::default(),
+        records: None,
+        sources: Vec::new(),
     }
 }
 
@@ -235,13 +318,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
             }
         }
         if buf.len() > 1_048_576 {
-            write_response(
-                &mut stream,
-                413,
-                "application/json",
-                br#"{"error":"Payload too large"}"#,
-            )
-            .await?;
+            write_response(&mut stream, &Reply::json(413, br#"{"error":"Payload too large"}"#.as_slice())).await?;
             return Ok(());
         }
     }
@@ -267,45 +344,42 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
         header("origin").as_deref(),
         state.loopback_only,
     ) {
-        write_response(
-            &mut stream,
-            403,
-            "application/json",
-            br#"{"error":"This request did not come from the drawdown dashboard."}"#,
-        )
-        .await?;
+        let refused = br#"{"error":"This request did not come from the drawdown dashboard."}"#;
+        write_response(&mut stream, &Reply::json(403, refused.as_slice())).await?;
         return Ok(());
     }
     let body = &buf[end..buf.len().min(end + content_length)];
+    let reply = respond(&state, method, path, query, body).await?;
+    write_response(&mut stream, &reply).await
+}
 
-    match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            write_response(&mut stream, 200, "text/html; charset=utf-8", UI_HTML.as_bytes())
-                .await?;
-        }
+/// Refuses a change to the config file when it could not be read at start (the app only), so a
+/// broken file is never replaced by the defaults.
+fn config_unwritable(state: &ServerState) -> Option<Reply> {
+    let err = state.config_error.as_ref()?;
+    let msg = serde_json::json!({ "error": format!("{err} Fix the file, then quit and reopen drawdown.") });
+    Some(Reply::json(500, msg.to_string().into_bytes()))
+}
+
+/// Every route, the same for `serve`'s socket and the app's web views: the request's method,
+/// path, query string (without the `?`) and body in, the answer out. An `Err` is a report that
+/// could not be serialised; `serve` then closes the connection without an answer.
+async fn respond(state: &Arc<ServerState>, method: &str, path: &str, query: &str, body: &[u8]) -> Result<Reply> {
+    let reply = match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => Reply::new(200, "text/html; charset=utf-8", UI_HTML.as_bytes()),
         ("GET", p) if p.starts_with("/fonts/") => {
             let name = p.trim_start_matches("/fonts/");
             match FONTS.iter().find(|(n, _)| *n == name) {
-                Some((_, bytes)) => write_response(&mut stream, 200, "font/woff2", bytes).await?,
-                None => {
-                    write_response(
-                        &mut stream,
-                        404,
-                        "application/json",
-                        br#"{"error":"Not found"}"#,
-                    )
-                    .await?
-                }
+                Some((_, bytes)) => Reply::new(200, "font/woff2", *bytes),
+                None => Reply::not_found(),
             }
         }
         ("GET", "/api/report") => {
             if query.contains("refresh=1") {
                 let accounts = state.config.read().await.accounts.clone();
-                let report = collect_and_record(&accounts, &state.config_path).await;
-                *state.latest_report.write().await = report.clone();
+                let report = state.take_reading(accounts, true).await;
                 *state.initial_loading.write().await = false;
-                let payload = serde_json::to_vec(&report)?;
-                write_response(&mut stream, 200, "application/json", &payload).await?;
+                Reply::json(200, serde_json::to_vec(&report)?)
             } else {
                 let loading = *state.initial_loading.read().await;
                 let report = state.latest_report.read().await.clone();
@@ -317,27 +391,22 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                         serde_json::Value::String(crate::pricing::PRICES_AS_OF.to_string()),
                     );
                 }
-                let payload = serde_json::to_vec(&val)?;
-                write_response(&mut stream, 200, "application/json", &payload).await?;
+                Reply::json(200, serde_json::to_vec(&val)?)
             }
         }
         ("POST", "/api/refresh") => {
             let accounts = state.config.read().await.accounts.clone();
-            let report = collect_and_record(&accounts, &state.config_path).await;
-            *state.latest_report.write().await = report.clone();
-            let payload = serde_json::to_vec(&report)?;
-            write_response(&mut stream, 200, "application/json", &payload).await?;
+            let report = state.take_reading(accounts, true).await;
+            Reply::json(200, serde_json::to_vec(&report)?)
         }
         ("GET", "/api/history") => {
             let history = load_history_thinned(32);
-            let payload = serde_json::to_vec(&history)?;
-            write_response(&mut stream, 200, "application/json", &payload).await?;
+            Reply::json(200, serde_json::to_vec(&history)?)
         }
         ("GET", "/api/config") => {
             let mut cfg = state.config.read().await.clone();
             keep_file_alerts(&mut cfg, &state.config_path);
-            let payload = serde_json::to_vec(&cfg)?;
-            write_response(&mut stream, 200, "application/json", &payload).await?;
+            Reply::json(200, serde_json::to_vec(&cfg)?)
         }
         ("POST", "/api/accounts") => {
             match serde_json::from_slice::<AccountConfig>(body) {
@@ -350,14 +419,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                         ));
                     }
                     if incoming.id.is_empty() {
-                        write_response(
-                            &mut stream,
-                            400,
-                            "application/json",
-                            br#"{"error":"Account id or label is required"}"#,
-                        )
-                        .await?;
-                        return Ok(());
+                        return Ok(Reply::json(400, br#"{"error":"Account id or label is required"}"#.as_slice()));
+                    }
+                    if let Some(refused) = config_unwritable(state) {
+                        return Ok(refused);
                     }
 
                     let updated_accounts = {
@@ -392,28 +457,23 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                         keep_file_alerts(&mut cfg, &state.config_path);
                         if let Err(err) = save_config(&cfg, &state.config_path) {
                             let msg = serde_json::json!({ "error": err.to_string() }).to_string();
-                            write_response(&mut stream, 500, "application/json", msg.as_bytes())
-                                .await?;
-                            return Ok(());
+                            return Ok(Reply::json(500, msg.into_bytes()));
                         }
                         cfg.accounts.clone()
                     };
 
-                    let report = collect_and_record(&updated_accounts, &state.config_path).await;
-                    *state.latest_report.write().await = report.clone();
-                    let payload = serde_json::to_vec(&report)?;
-                    write_response(&mut stream, 200, "application/json", &payload).await?;
+                    let report = state.take_reading(updated_accounts, true).await;
+                    Reply::json(200, serde_json::to_vec(&report)?)
                 }
                 Err(err) => {
                     let msg = serde_json::json!({ "error": format!("Invalid JSON: {err}") }).to_string();
-                    write_response(&mut stream, 400, "application/json", msg.as_bytes()).await?;
+                    Reply::json(400, msg.into_bytes())
                 }
             }
         }
         ("GET", "/api/login-status") => {
             let jobs: Vec<LoginJob> = state.login_jobs.read().await.values().cloned().collect();
-            let payload = serde_json::to_vec(&jobs)?;
-            write_response(&mut stream, 200, "application/json", &payload).await?;
+            Reply::json(200, serde_json::to_vec(&jobs)?)
         }
         ("POST", "/api/connect") => {
             match serde_json::from_slice::<ConnectRequest>(body) {
@@ -422,9 +482,12 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                         "error": "api and local accounts have no sign-in: add them to the config with a match rule (see docs/sources.md)."
                     })
                     .to_string();
-                    write_response(&mut stream, 400, "application/json", msg.as_bytes()).await?;
+                    Reply::json(400, msg.into_bytes())
                 }
                 Ok(req) => {
+                    if let Some(refused) = config_unwritable(state) {
+                        return Ok(refused);
+                    }
                     let new_acc = {
                         let mut cfg = state.config.write().await;
                         let count = cfg
@@ -489,21 +552,18 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                         keep_file_alerts(&mut cfg, &state.config_path);
                         if let Err(err) = save_config(&cfg, &state.config_path) {
                             let msg = serde_json::json!({ "error": err.to_string() }).to_string();
-                            write_response(&mut stream, 500, "application/json", msg.as_bytes())
-                                .await?;
-                            return Ok(());
+                            return Ok(Reply::json(500, msg.into_bytes()));
                         }
                         acc
                     };
 
-                    let job = spawn_browser_oauth_login(Arc::clone(&state), new_acc).await;
-                    let payload = serde_json::to_vec(&job)?;
-                    write_response(&mut stream, 200, "application/json", &payload).await?;
+                    let job = spawn_browser_oauth_login(Arc::clone(state), new_acc).await;
+                    Reply::json(200, serde_json::to_vec(&job)?)
                 }
                 Err(err) => {
                     let msg = serde_json::json!({ "error": format!("Invalid request: {err}") })
                         .to_string();
-                    write_response(&mut stream, 400, "application/json", msg.as_bytes()).await?;
+                    Reply::json(400, msg.into_bytes())
                 }
             }
         }
@@ -521,67 +581,122 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Re
                 .cloned();
             match found {
                 Some(acc) => {
-                    let job = spawn_browser_oauth_login(Arc::clone(&state), acc).await;
-                    let payload = serde_json::to_vec(&job)?;
-                    write_response(&mut stream, 200, "application/json", &payload).await?;
+                    let job = spawn_browser_oauth_login(Arc::clone(state), acc).await;
+                    Reply::json(200, serde_json::to_vec(&job)?)
                 }
-                None => {
-                    write_response(
-                        &mut stream,
-                        404,
-                        "application/json",
-                        br#"{"error":"Account not found"}"#,
-                    )
-                    .await?;
-                }
+                None => Reply::json(404, br#"{"error":"Account not found"}"#.as_slice()),
             }
         }
         ("DELETE", p) if p.starts_with("/api/accounts/") => {
             let id = p.trim_start_matches("/api/accounts/");
+            if let Some(refused) = config_unwritable(state) {
+                return Ok(refused);
+            }
             let updated_accounts = {
                 let mut cfg = state.config.write().await;
                 let before = cfg.accounts.len();
                 cfg.accounts.retain(|a| a.id != id);
                 if cfg.accounts.len() == before {
-                    write_response(
-                        &mut stream,
-                        404,
-                        "application/json",
-                        br#"{"error":"Account not found"}"#,
-                    )
-                    .await?;
-                    return Ok(());
+                    return Ok(Reply::json(404, br#"{"error":"Account not found"}"#.as_slice()));
                 }
                 keep_file_alerts(&mut cfg, &state.config_path);
-                        if let Err(err) = save_config(&cfg, &state.config_path) {
+                if let Err(err) = save_config(&cfg, &state.config_path) {
                     let msg = serde_json::json!({ "error": err.to_string() }).to_string();
-                    write_response(&mut stream, 500, "application/json", msg.as_bytes()).await?;
-                    return Ok(());
+                    return Ok(Reply::json(500, msg.into_bytes()));
                 }
                 cfg.accounts.clone()
             };
-            let report = collect_all(&updated_accounts, &state.config_path).await;
-            *state.latest_report.write().await = report.clone();
-            let payload = serde_json::to_vec(&report)?;
-            write_response(&mut stream, 200, "application/json", &payload).await?;
+            // `serve` has always taken this one without recording it.
+            let report = state.take_reading(updated_accounts, false).await;
+            Reply::json(200, serde_json::to_vec(&report)?)
         }
         ("GET", "/api/export.csv") => {
             let report = state.latest_report.read().await.clone();
             let csv = build_csv(&report);
-            write_response(&mut stream, 200, "text/csv; charset=utf-8", csv.as_bytes()).await?;
+            Reply::new(200, "text/csv; charset=utf-8", csv.into_bytes())
         }
-        _ => {
-            write_response(
-                &mut stream,
-                404,
-                "application/json",
-                br#"{"error":"Not found"}"#,
-            )
-            .await?;
-        }
+        _ => Reply::not_found(),
+    };
+    Ok(reply)
+}
+
+/* ------------------------------------------------------------ embedded mode */
+
+/// The dashboard's routes without a socket, for the app's web views: a `ServerState` and a small
+/// runtime of its own. It never polls. Every reading comes from the menu bar item's one reader,
+/// which hands each to `set_report`; a route that needs a fresh one asks that reader for it
+/// (`TakeReading`). Nothing listens on a port.
+#[cfg(any(target_os = "macos", test))]
+pub struct Embedded {
+    state: Arc<ServerState>,
+    rt: tokio::runtime::Runtime,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Embedded {
+    /// `config` as read from `config_path` at start, or the defaults and `config_error` when the
+    /// file could not be read; `saved`, the last saved reading, answered until the next one.
+    pub fn new(
+        config_path: PathBuf,
+        config: DrawdownConfig,
+        config_error: Option<String>,
+        saved: Option<DrawdownReport>,
+        reader: Arc<dyn TakeReading>,
+    ) -> Result<Embedded> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("drawdown-pages")
+            .enable_all()
+            .build()?;
+        let loading = saved.is_none();
+        let state = Arc::new(ServerState {
+            loopback_only: true,
+            latest_report: RwLock::new(saved.unwrap_or_else(|| placeholder_report(&config_path))),
+            config_path,
+            config: RwLock::new(config),
+            initial_loading: RwLock::new(loading),
+            login_jobs: RwLock::new(HashMap::new()),
+            reader: Reader::Shared(reader),
+            config_error,
+        });
+        Ok(Embedded { state, rt })
     }
 
-    Ok(())
+    /// Answers one request on the embedded runtime, then hands the reply to `done` there.
+    /// `target` is the path with its query string, as in an HTTP request line.
+    pub fn answer_then(
+        &self,
+        method: String,
+        target: String,
+        body: Vec<u8>,
+        done: impl FnOnce(Reply) + Send + 'static,
+    ) {
+        let state = Arc::clone(&self.state);
+        self.rt.spawn(async move {
+            let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+            let reply = respond(&state, &method, path, query, &body).await.unwrap_or_else(|e| {
+                Reply::json(500, serde_json::json!({ "error": e.to_string() }).to_string().into_bytes())
+            });
+            done(reply);
+        });
+    }
+
+    /// Answers one request and waits for it.
+    #[cfg(test)]
+    pub fn answer(&self, method: &str, target: &str, body: &[u8]) -> Reply {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.answer_then(method.into(), target.into(), body.to_vec(), move |r| {
+            let _ = tx.send(r);
+        });
+        rx.recv().expect("the embedded server answers")
+    }
+
+    /// A reading has landed: every route answers with it from now on. Called from outside the
+    /// runtime (the app's main thread, or the reader while a route waits for it).
+    pub fn set_report(&self, report: DrawdownReport) {
+        *self.state.latest_report.blocking_write() = report;
+        *self.state.initial_loading.blocking_write() = false;
+    }
 }
 
 async fn spawn_browser_oauth_login(state: Arc<ServerState>, acc: AccountConfig) -> LoginJob {
@@ -619,8 +734,7 @@ async fn spawn_browser_oauth_login(state: Arc<ServerState>, acc: AccountConfig) 
             Ok(msg) => {
                 // Immediately refresh live report so new email/status appears in UI
                 let accounts = state.config.read().await.accounts.clone();
-                let report = collect_and_record(&accounts, &state.config_path).await;
-                *state.latest_report.write().await = report;
+                state.take_reading(accounts, true).await;
                 state.login_jobs.write().await.insert(
                     acc.id.clone(),
                     LoginJob {
@@ -816,12 +930,8 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-async fn write_response(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> Result<()> {
+async fn write_response(stream: &mut TcpStream, reply: &Reply) -> Result<()> {
+    let status = reply.status;
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -830,17 +940,14 @@ async fn write_response(
         413 => "Payload Too Large",
         _ => "Internal Server Error",
     };
-    let cache = if content_type == "font/woff2" {
-        "public, max-age=86400"
-    } else {
-        "no-store"
-    };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
+        reply.content_type,
+        reply.body.len(),
+        reply.cache_control()
     );
     stream.write_all(header.as_bytes()).await?;
-    stream.write_all(body).await?;
+    stream.write_all(&reply.body).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -878,5 +985,162 @@ mod request_guard_tests {
         assert_eq!(host_only("localhost"), "localhost");
         assert!(is_loopback_host("127.0.0.1") && is_loopback_host("localhost") && is_loopback_host("::1"));
         assert!(!is_loopback_host("0.0.0.0") && !is_loopback_host("192.168.1.4"));
+    }
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+    use crate::line::tests::{account, bucket, mixed, report};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, Weak};
+
+    /// Stands in for the menu bar item's reader: counts the readings asked for, and hands the
+    /// server whatever report it was given for the next one (none: the reading fails).
+    #[derive(Default)]
+    struct FakeReader {
+        server: Mutex<Weak<Embedded>>,
+        asked: AtomicUsize,
+        next: Mutex<Option<DrawdownReport>>,
+    }
+
+    impl TakeReading for FakeReader {
+        fn take_reading(&self) -> bool {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let server = self.server.lock().unwrap().upgrade();
+            match (server, self.next.lock().unwrap().take()) {
+                (Some(server), Some(r)) => {
+                    server.set_report(r);
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    struct Fixture {
+        server: Arc<Embedded>,
+        reader: Arc<FakeReader>,
+        config_path: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(dir) = self.config_path.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn fixture(name: &str, config_error: Option<&str>) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("drawdown-embedded-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let config: DrawdownConfig = serde_json::from_value(serde_json::json!({
+            "accounts": [{ "id": "claude-a", "provider": "claude", "label": "Personal" }]
+        }))
+        .unwrap();
+        save_config(&config, &config_path).unwrap();
+        let reader = Arc::new(FakeReader::default());
+        let server = Arc::new(
+            Embedded::new(
+                config_path.clone(),
+                config,
+                config_error.map(str::to_string),
+                Some(mixed()),
+                reader.clone(),
+            )
+            .unwrap(),
+        );
+        *reader.server.lock().unwrap() = Arc::downgrade(&server);
+        Fixture { server, reader, config_path }
+    }
+
+    fn json(reply: &Reply) -> serde_json::Value {
+        assert_eq!(reply.content_type, "application/json");
+        serde_json::from_slice(&reply.body).unwrap()
+    }
+
+    #[test]
+    fn the_embedded_server_answers_every_route_without_a_socket() {
+        let f = fixture("routes", None);
+        let page = f.server.answer("GET", "/?shell=popover", b"");
+        assert_eq!((page.status, page.content_type), (200, "text/html; charset=utf-8"));
+        assert!(page.body.starts_with(b"<!DOCTYPE html>") || page.body.starts_with(b"<!doctype html>"));
+
+        let r = f.server.answer("GET", "/api/report", b"");
+        assert_eq!(r.status, 200);
+        let v = json(&r);
+        assert_eq!(v["accounts"].as_array().unwrap().len(), 3);
+        assert_eq!(v["loading"], false);
+        assert!(v["prices_as_of"].is_string());
+        assert_eq!(r.cache_control(), "no-store");
+
+        let h = f.server.answer("GET", "/api/history", b"");
+        assert_eq!(h.status, 200);
+        assert!(json(&h).is_array());
+
+        let font = f.server.answer("GET", "/fonts/plex-mono-400.woff2", b"");
+        assert_eq!((font.status, font.content_type), (200, "font/woff2"));
+        assert_eq!(&font.body[..4], b"wOF2");
+        assert_eq!(font.cache_control(), "public, max-age=86400");
+        assert_eq!(f.server.answer("GET", "/fonts/missing.woff2", b"").status, 404);
+
+        let none = f.server.answer("GET", "/nowhere", b"");
+        assert_eq!(none.status, 404);
+        assert_eq!(json(&none)["error"], "Not found");
+        // Only the method each route takes.
+        assert_eq!(f.server.answer("POST", "/api/report", b"").status, 404);
+        assert_eq!(f.reader.asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_account_edit_takes_its_reading_through_the_shared_reader() {
+        let f = fixture("edit", None);
+        let after = report(vec![
+            account("claude-a", "claude", "Personal", vec![bucket("5h", "Claude", "5h", 40.0, Some(60))]),
+            account("claude-b", "claude", "Second", vec![]),
+        ]);
+        *f.reader.next.lock().unwrap() = Some(after);
+
+        let body = br#"{"id":"claude-b","provider":"claude","label":"Second"}"#;
+        let r = f.server.answer("POST", "/api/accounts", body);
+        assert_eq!(r.status, 200);
+        assert_eq!(f.reader.asked.load(Ordering::SeqCst), 1);
+        // The answer is the reading the reader handed over, and so is every answer after it.
+        let ids = |v: &serde_json::Value| -> Vec<String> {
+            v["accounts"].as_array().unwrap().iter().map(|a| a["account"]["id"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(ids(&json(&r)), ["claude-a", "claude-b"]);
+        assert_eq!(ids(&json(&f.server.answer("GET", "/api/report", b""))), ["claude-a", "claude-b"]);
+        // The config file was saved before the reading was asked for, so the reader saw it.
+        let saved = fs::read_to_string(&f.config_path).unwrap();
+        assert!(saved.contains("\"claude-b\"") && saved.contains("~/.claude-claude-b"), "{saved}");
+
+        // Removing an account that is not there reads nothing.
+        assert_eq!(f.server.answer("DELETE", "/api/accounts/nobody", b"").status, 404);
+        assert_eq!(f.reader.asked.load(Ordering::SeqCst), 1);
+        // A reading that fails leaves the last one standing.
+        let r = f.server.answer("POST", "/api/refresh", b"");
+        assert_eq!(f.reader.asked.load(Ordering::SeqCst), 2);
+        assert_eq!(ids(&json(&r)), ["claude-a", "claude-b"]);
+        let r = f.server.answer("DELETE", "/api/accounts/claude-b", b"");
+        assert_eq!((r.status, f.reader.asked.load(Ordering::SeqCst)), (200, 3));
+        assert!(!fs::read_to_string(&f.config_path).unwrap().contains("claude-b"));
+    }
+
+    #[test]
+    fn a_config_that_could_not_be_read_is_never_written_over() {
+        let f = fixture("broken", Some("Failed to parse JSON config."));
+        let before = fs::read_to_string(&f.config_path).unwrap();
+        let r = f.server.answer("POST", "/api/accounts", br#"{"id":"x","provider":"codex","label":"X"}"#);
+        assert_eq!(r.status, 500);
+        assert!(json(&r)["error"].as_str().unwrap().starts_with("Failed to parse JSON config. Fix the file"));
+        assert_eq!(f.server.answer("DELETE", "/api/accounts/claude-a", b"").status, 500);
+        assert_eq!(f.server.answer("POST", "/api/connect", br#"{"provider":"claude"}"#).status, 500);
+        assert_eq!(fs::read_to_string(&f.config_path).unwrap(), before);
+        assert_eq!(f.reader.asked.load(Ordering::SeqCst), 0);
+        // Reading still works.
+        assert_eq!(f.server.answer("GET", "/api/report", b"").status, 200);
     }
 }

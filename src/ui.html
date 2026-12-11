@@ -13,6 +13,9 @@
     try { t = localStorage.getItem('drawdown-theme'); } catch (e) {}
     if (t !== 'light' && t !== 'dark') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
     document.documentElement.dataset.theme = t;
+    // Inside drawdown's own app: ?shell=popover (the menu bar glance) or ?shell=window.
+    var s = new URLSearchParams(location.search).get('shell');
+    if (s === 'popover' || s === 'window') document.documentElement.dataset.shell = s;
   })();
 </script>
 <style>
@@ -766,6 +769,108 @@
     #loader.is-out .ld-pane { animation: ld-fade 160ms linear both; }
     #loader.is-out .ld-surface { opacity: 0; animation: none; }
   }
+
+  /* ---------- WebKit ----------
+     The app draws this page with the system web view. Every button here is styled by hand, so
+     none should pick up the platform's push-button look. */
+  button { -webkit-appearance: none; appearance: none; }
+
+  /* ---------- Inside the app (?shell=window or ?shell=popover) ----------
+     An app's text does not select on a stray drag; figures and commands still do, to copy. */
+  html[data-shell] body { -webkit-user-select: none; user-select: none; }
+  html[data-shell] :is(code, pre, td, .pct, .big, .fact-num, .rec-v, .mix-list strong, .acct-more dd, .g-fig, input, textarea, select) { -webkit-user-select: text; user-select: text; }
+  /* Things only a browser tab can do: a download and a raw file opened in a new tab. */
+  html[data-shell] .web-only { display: none; }
+  html[data-shell] code[data-copy]:focus-visible { outline-offset: 1px; }
+  .btn[aria-disabled="true"] { opacity: 0.5; cursor: progress; }
+  .btn[aria-disabled="true"]:hover { background: transparent; border-color: var(--rule-2); color: var(--ink); }
+
+  /* ---------- The glance: the menu bar popover, 400 px wide ----------
+     What someone reads for two seconds in the middle of other work: the verdict, the account to
+     use next, every limit as a small stage record, today, and when it was read. One size of
+     display type, mono for every figure, hairlines between accounts, the level the only colour
+     that is not a warning. */
+  html[data-shell="popover"], html[data-shell="popover"] body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+  html[data-shell="popover"] :is(.skip, .top, #jobs, body > footer, #loader) { display: none; }
+  html[data-shell="popover"] main { max-width: none; margin: 0; padding: 0; height: 100vh; display: flex; flex-direction: column; outline: none; }
+  .glance { --g-x: 20px; --g-fig: 52px; }
+  .g-scroll { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: none; }
+  .g-in { padding-bottom: 2px; }
+  .glance :is(.g-acct, .g-mrow, .g-today, .g-copy) { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; margin: 0; text-align: left; }
+
+  .g-head { padding: 18px var(--g-x) 17px; }
+  .g-head h1 { font: 700 24px/1.05 var(--disp); text-wrap: balance; }
+  .g-head.is-warn h1 { color: var(--warn); }
+  .g-head.is-crit h1 { color: var(--crit); }
+  .g-head p, .g-next p { margin-top: 7px; font: 400 13px/1.45 var(--sans); color: var(--ink-2); text-wrap: pretty; }
+  .g-next p { margin-top: 0; }
+  :is(.g-head, .g-next) p strong { color: var(--ink); font-weight: 500; }
+  .g-head code { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+  .g-head a { color: var(--level); }
+
+  .g-next { padding: 13px var(--g-x) 16px; border-top: 1px solid var(--rule); }
+  .g-cmd { display: flex; margin-top: 10px; border: 1px solid var(--rule-2); background: var(--raised); }
+  .g-cmd code { flex: 1 1 auto; min-width: 0; padding: 7px 10px 6px; border: 0; background: none; font: 400 12.5px/1.3 var(--mono); overflow: hidden; text-overflow: ellipsis; }
+  .glance .g-copy { flex: none; padding: 0 12px; border-left: 1px solid var(--rule-2); font: 500 12px/1 var(--mono); color: var(--ink); cursor: pointer; }
+  .glance .g-copy:hover { background: var(--level); color: var(--on-level); }
+  .glance .g-copy:focus-visible { outline-offset: -2px; }
+
+  /* One account to a band: its name, then each limit tightest first, as a stage record with its
+     name and reset above it and the level left beside it. */
+  .g-accts { border-top: 1px solid var(--rule-2); }
+  .glance .g-acct { display: block; width: 100%; padding: 12px var(--g-x) 14px; cursor: pointer; }
+  .g-acct + .g-acct { border-top: 1px solid var(--rule); }
+  .glance :is(.g-acct, .g-mrow, .g-today):hover { background: var(--raised); }
+  .glance :is(.g-acct, .g-mrow, .g-today):focus-visible { outline-offset: -2px; }
+  .g-who { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .g-who .logo { flex: none; font-size: 13px; align-self: center; }
+  .g-name { min-width: 0; font: 500 13px/1.3 var(--mono); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .g-tag { flex: none; font: 500 11px/1 var(--mono); padding: 3px 5px 2px; border: 1px solid var(--rule-2); color: var(--ink-2); align-self: center; }
+  .g-note { flex: none; margin-left: auto; padding-left: 8px; font: 400 12px/1.3 var(--mono); color: var(--ink-3); white-space: nowrap; }
+  .g-note.is-warn { color: var(--warn); }
+  .g-note.is-crit { color: var(--crit); }
+  .g-lims { display: grid; row-gap: 10px; margin-top: 9px; }
+  .g-lim { display: grid; grid-template-columns: minmax(0, 1fr) var(--g-fig); column-gap: 14px; align-items: end; }
+  .g-rec { display: block; min-width: 0; }
+  /* Clear of the triangle, which stands on a full record's datum line. */
+  .g-cap { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; font: 400 11.5px/1.3 var(--mono); color: var(--ink-3); }
+  .g-cap > span:first-child { min-width: 0; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .g-cap .reset { display: inline; margin: 0; font: inherit; white-space: nowrap; }
+  .g-cap .reset.used-up { display: none; }
+  .g-lim .scale.burn { --h: 24px; cursor: inherit; }
+  .g-lim .burn .hatch { opacity: 0.6; }
+  .g-lim .burn .now { width: 8px; height: 7px; margin-left: -4px; }
+  .g-lim .pct { font: 700 24px/0.8 var(--disp); text-align: right; white-space: nowrap; }
+  .g-lim .pct small { font: 500 11px/1 var(--mono); margin-left: 2px; }
+
+  /* Pay-per-token and local accounts: one line each, their one figure at the right. */
+  .g-meter { border-top: 1px solid var(--rule); padding: 6px 0; }
+  .glance .g-mrow { display: block; width: 100%; padding: 6px var(--g-x); cursor: pointer; }
+  .g-mrow .g-who { align-items: center; }
+  .g-mrow .g-name { font-weight: 400; color: var(--ink-2); }
+  .g-fig { flex: none; margin-left: auto; padding-left: 12px; font: 500 12.5px/1.3 var(--mono); color: var(--ink); white-space: nowrap; }
+  .g-fig small { font: 400 12px/1.3 var(--mono); color: var(--ink-3); }
+  .g-fig.is-warn { color: var(--warn); }
+
+  .glance .g-today { display: block; width: 100%; padding: 11px var(--g-x) 12px; border-top: 1px solid var(--rule); cursor: pointer; }
+  .g-today > span { display: flex; align-items: baseline; gap: 16px; font: 400 12.5px/1.4 var(--mono); color: var(--ink-2); }
+  .g-today > span > span:last-child { margin-left: auto; text-align: right; color: var(--ink); }
+
+  .g-foot { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px var(--g-x); border-top: 1px solid var(--rule-2); background: var(--ground); }
+  .g-stamp { margin-right: auto; font: 400 12px/1.3 var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .g-stamp.is-stale { color: var(--warn); }
+  .g-stamp.is-bad { color: var(--crit); }
+  .g-foot .btn { flex: none; justify-content: center; }
+  #g-read { min-width: calc(9ch + 20px); }
+
+  /* Before the first reading: a short staff, the level resting at the datum. Nothing moves. */
+  .g-load { display: grid; grid-template-columns: 28px minmax(0, 1fr); column-gap: 16px; padding: 20px var(--g-x) 22px; }
+  .g-load .g-head { padding: 0; }
+  .g-staff { width: 28px; height: 96px; overflow: visible; }
+  .g-staff line { stroke: var(--ink-3); stroke-width: 1; shape-rendering: crispEdges; }
+  .g-staff line.min { stroke: var(--rule-2); }
+  .g-staff .lv { fill: var(--level); }
+  .g-staff .lvl { stroke: var(--level); }
 </style>
 </head>
 <body>
@@ -807,8 +912,8 @@
   <span><kbd>1</kbd>–<kbd>5</kbd> switch views</span>
   <span><kbd>R</kbd> refresh</span>
   <span id="foot-config"></span>
-  <span class="push"><a href="/api/export.csv" download="drawdown-export.csv">Export CSV</a></span>
-  <span><a href="/api/report" target="_blank" rel="noopener">Raw report (JSON)</a></span>
+  <span class="push web-only"><a href="/api/export.csv" download="drawdown-export.csv">Export CSV</a></span>
+  <span class="web-only"><a href="/api/report" target="_blank" rel="noopener">Raw report (JSON)</a></span>
 </footer>
 
 <div id="loader" role="status" hidden>
@@ -969,8 +1074,31 @@ const S = {
   histKey: null,
   editingId: null,
   confirmRemove: false,
+  reading: false,         // in the app: a reading the user asked for is running
 };
 const VIEWS = ['overview', 'limits', 'budget', 'usage', 'accounts'];
+
+/* ------------------------------------------------------------- the app */
+// Inside drawdown's own app the page is in a window (?shell=window) or the menu bar popover
+// (?shell=popover), and talks to the app through `shell`. With no parameter it is the browser
+// dashboard and none of this applies.
+const SHELL = document.documentElement.dataset.shell || null;
+// One message to the app. False when there is no app to hear it (a browser), so each caller can
+// do the browser's own thing instead.
+function shell(msg) {
+  const ipc = window.ipc;
+  if (!ipc || typeof ipc.postMessage !== 'function') return false;
+  try { ipc.postMessage(JSON.stringify(msg)); return true; } catch (e) { return false; }
+}
+// Open the dashboard window at a view; in a browser, go to it.
+function openView(view) {
+  const v = VIEWS.includes(view) ? view : 'overview';
+  if (!shell({ do: 'open', view: v })) location.href = '/#' + v;
+}
+function copyText(text) {
+  if (shell({ do: 'copy', text })) return Promise.resolve();
+  return navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error('No clipboard'));
+}
 const PROVIDERS = {
   claude: { name: 'Claude', cli: 'claude' },
   codex: { name: 'Codex', cli: 'codex' },
@@ -1169,6 +1297,14 @@ function limitName(x) {
   const w = String(winName(x.b.window)).toLowerCase();
   return x.group ? `${x.group.replace(/ only$/, '')} ${w} on ${x.snap.account.label}` : `${x.snap.account.label} ${w}`;
 }
+// A limit under its account's name: "Weekly limit", "Fable only, weekly limit".
+function limitTitle(x, word = ' limit') {
+  const w = winName(x.b.window);
+  return x.group ? `${x.group}, ${String(w).toLowerCase()}${word}` : `${w}${word}`;
+}
+// Tightest first: spent, then critical, then low, then the least left.
+const STATUS_RANK = { spent: 0, crit: 1, warn: 2, ok: 3 };
+function tighter(a, b) { return STATUS_RANK[a.status] - STATUS_RANK[b.status] || a.b.remaining_percent - b.b.remaining_percent; }
 function allLimits(r) {
   const out = [];
   for (const snap of r.accounts) for (const b of snap.buckets || []) {
@@ -1362,8 +1498,7 @@ function verdict(r) {
     if (!plans.length) return { head: 'No limits to watch.', sub: 'API and local accounts are billed per token or run on your own hardware, so they have no limits. <a href="#usage">Their usage is under Usage</a>.', record };
     return { head: 'No live limits yet.', sub: `${plural(plans.length, 'account is', 'accounts are')} set up, but none has reported a limit. <a href="#accounts">See what each one needs</a>.`, record };
   }
-  const order = { spent: 0, crit: 1, warn: 2, ok: 3 };
-  const sorted = limits.slice().sort((a, b) => order[a.status] - order[b.status] || a.b.remaining_percent - b.b.remaining_percent);
+  const sorted = limits.slice().sort(tighter);
   const worst = sorted[0];
   const spent = limits.filter(x => x.status === 'spent'), low = limits.filter(x => x.status === 'crit' || x.status === 'warn');
   const resets = x => x.p ? `It resets ${when(x.p.reset)}, in ${countdown(x.p.reset - Date.now())}.` : '';
@@ -1387,13 +1522,13 @@ function verdict(r) {
   const next = route ? route.html : '';
 
   if (worst.status === 'ok') {
-    return { head: 'Plenty of room.', sub: `The tightest limit is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`, aside, next, record };
+    return { head: 'Plenty of room.', sub: `The tightest limit is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`, aside, next, route, record };
   }
   const cls = spent.length || limits.some(x => x.status === 'crit') ? 'is-crit' : 'is-warn';
   let head;
   if (spent.length + low.length === 1) {
     head = worst.status === 'spent' ? `${limitName(worst)} is spent.` : `${limitName(worst)} is down to ${pct(worst.b.remaining_percent)}%.`;
-    return { head, cls, sub: `${resets(worst)}${swap}`, aside, next, record };
+    return { head, cls, sub: `${resets(worst)}${swap}`, aside, next, route, record };
   }
   const parts = [];
   if (spent.length) parts.push(`${plural(spent.length, 'limit')} spent`);
@@ -1402,11 +1537,12 @@ function verdict(r) {
   const lead = worst.status === 'spent'
     ? `${esc(limitName(worst))} is used up. ${resets(worst)}`
     : `Lowest is ${esc(limitName(worst))} at <strong>${pct(worst.b.remaining_percent)}%</strong>. ${resets(worst)}`;
-  return { head: head[0].toUpperCase() + head.slice(1), cls, sub: `${lead}${swap}`, aside, next, record };
+  return { head: head[0].toUpperCase() + head.slice(1), cls, sub: `${lead}${swap}`, aside, next, route, record };
 }
 
 // The routing suggestion (`drawdown next`): the account with the most room for the time left,
 // across every provider. Null when it would repeat the account the verdict already suggests.
+// `say` is the sentence alone and `command` its command, for the glance to set apart.
 function routeLine(r, swapId) {
   const ro = r.routing, ranked = ro?.ranked || [];
   if (!ranked.length) return null;
@@ -1414,7 +1550,8 @@ function routeLine(r, swapId) {
   const best = ro.best ? ranked.find(c => c.account_id === ro.best) : null;
   if (!best) {
     const back = ranked.find(c => c.back_at && Date.parse(c.back_at) > Date.now());
-    return back && !swapId ? { overall, html: `No account has room right now. <strong>${esc(back.label)}</strong> is back first, ${when(Date.parse(back.back_at))}.` } : null;
+    const say = back ? `No account has room right now. <strong>${esc(back.label)}</strong> is back first, ${when(Date.parse(back.back_at))}.` : '';
+    return back && !swapId ? { overall, html: say, say, command: null } : null;
   }
   if (best.account_id === swapId) return null;
   const b = best.binding, label = best.label;
@@ -1428,7 +1565,8 @@ function routeLine(r, swapId) {
   else if (isNaN(reset)) detail = `, with ${pct(b.remaining_pct)}% of its ${esc(lim)} left`;
   else if (b.projected_unused_pct >= b.remaining_pct - 0.5) detail = `, with ${pct(b.remaining_pct)}% of its ${esc(lim)} left and a reset ${when(reset)}`;
   else detail = `, on course to reach its ${esc(lim)} reset ${when(reset)} with about ${pct(b.projected_unused_pct)}% unused`;
-  return { overall, html: `${overall ? 'Most room overall' : 'Most room for the time left'}: <strong>${esc(label)}</strong>${detail}. ${copyCode(best.command)}` };
+  const say = `${overall ? 'Most room overall' : 'Most room for the time left'}: <strong>${esc(label)}</strong>${detail}.`;
+  return { overall, html: `${say} ${copyCode(best.command)}`, say, command: best.command };
 }
 
 function boardHtml(r) {
@@ -1637,7 +1775,7 @@ function viewLimits(r) {
       return mine.map(x => {
         row++;
         const stale = snap.quota_updated_at && Date.now() - Date.parse(snap.quota_updated_at) > 10 * 6e4 ? `Read ${ago(snap.quota_updated_at)}. ` : '';
-        const title = x.group ? `${x.group}, ${String(winName(x.b.window)).toLowerCase()} limit` : `${winName(x.b.window)} limit`;
+        const title = limitTitle(x);
         return `<div class="limit is-${x.status}" id="limit-${esc(x.key)}">
           <a class="who" href="#accounts/${encodeURIComponent(snap.account.id)}"><span class="who-name">${esc(snap.account.label)}</span><span class="who-meta">${esc(title)}</span></a>
           <div class="limit-scale is-${x.status}">
@@ -1718,7 +1856,7 @@ function pastWindows(r) {
 
   const rows = limits.map(l => {
     const x = live[l.key], a = acct(l.account_id), win = l.window || x?.b.window;
-    const title = x ? (x.group ? `${x.group}, ${String(winName(x.b.window)).toLowerCase()} limit` : `${winName(x.b.window)} limit`) : l.name;
+    const title = x ? limitTitle(x) : l.name;
     const short = (winMs(win) || 7 * 864e5) <= 864e5;
     const cols = l.windows.map(c => {
       const t = Date.parse(c.reset_at), v = c.unused_pct, dry = c.ran_dry === true;
@@ -2768,12 +2906,203 @@ drawdown auth login codex-default</pre></div></li>
     </details>`;
 }
 
+/* ----------------------------------------------------------------- glance */
+// The menu bar popover. It asks, in order: am I all right, what should I use next, how much is
+// left where, and how much today. Every rule it shows is the Overview's own.
+const READ_STALE = 15 * 6e4;    // the menu bar item dims its reading after this long, too
+const ACCOUNT_STALE = 10 * 6e4; // as the Limits view marks an account's reading
+function glanceLimit(x) {
+  return `<span class="g-lim is-${x.status}">
+      <span class="g-rec"><span class="g-cap"><span>${esc(limitTitle(x, ''))}</span>${resetText(x)}</span>${burn(x, { label: `${limitName(x)}: ${pct(x.b.remaining_percent)} percent left` })}</span>
+      <span class="pct">${pct(x.b.remaining_percent)}<small>%</small></span>
+    </span>`;
+}
+function glanceAccount(snap, limits, sp) {
+  const a = snap.account, mine = limits.filter(x => x.snap === snap).sort(tighter);
+  const tag = sp && sp.active_account_id === a.id ? `<span class="g-tag" title="This login is signed in to ~/.claude, where your terminal sessions run">In use now</span>` : '';
+  let note = '', say = `${a.label}.`;
+  if (!mine.length) {
+    const [label, tone] = stateOf(snap);
+    note = `<span class="g-note is-${tone}">${esc(label)}</span>`;
+    say += ` ${label}.`;
+  } else if (snap.quota_updated_at && Date.now() - Date.parse(snap.quota_updated_at) > ACCOUNT_STALE
+    // When the whole reading is old the footer says so once; an account says so when it lags it.
+    && Date.parse(S.report.generated_at) - Date.parse(snap.quota_updated_at) > ACCOUNT_STALE) {
+    note = `<span class="g-note">Read ${esc(ago(snap.quota_updated_at))}</span>`;
+    say += ` Read ${ago(snap.quota_updated_at)}.`;
+  }
+  for (const x of mine) say += ` ${limitTitle(x, '')}, ${pct(x.b.remaining_percent)}% left${x.p ? `, resets in ${countdown(x.p.reset - Date.now())}` : ''}.`;
+  return `<button type="button" class="g-acct" tabindex="0" data-act="open" data-view="limits" data-id="${esc(a.id)}" aria-label="${esc(say)}">
+      <span class="g-who">${logo(a.provider)}<span class="g-name">${esc(a.label)}</span>${tag}${note}</span>
+      ${mine.length ? `<span class="g-lims">${mine.map(glanceLimit).join('')}</span>` : ''}
+    </button>`;
+}
+// An API account's one useful figure is what is left of its balance, or failing that what it was
+// charged this month; a local model's is its tokens today. With none of them it is left out.
+// When its provider could not be asked, it says so, as a plan with no live reading does.
+function glanceMetered(s) {
+  const rep = s.reported;
+  let fig = '', cls = '';
+  if (isApi(s)) {
+    const month = s.usage?.month_to_date?.estimated_api_value_usd || 0;
+    if (rep && !rep.error && rep.balance_usd != null) {
+      fig = `${usd(rep.balance_usd, 2)} <small>left</small>`;
+      const low = lowBalanceOf(s.account);
+      if (low != null && rep.balance_usd < low) cls = ' is-warn';
+    } else if (month > 0.005) fig = `${usd(month, 2)} <small>this month</small>`;
+    else if (rep?.error) fig = '<small>Could not read</small>';
+  } else if (isLocal(s)) {
+    const t = s.usage?.today?.total_tokens || 0;
+    if (t > 0) fig = `${tok(t)} <small>tokens today</small>`;
+  }
+  if (!fig) return '';
+  const title = rep?.error ? ` title="${esc(rep.error)}"` : '';
+  return `<button type="button" class="g-mrow" tabindex="0" data-act="open" data-view="accounts" data-id="${esc(s.account.id)}"${title}>
+      <span class="g-who">${logo(s.account.provider)}<span class="g-name">${esc(s.account.label)}</span><span class="g-fig${cls}">${fig}</span></span>
+    </button>`;
+}
+function glanceToday(r) {
+  const ts = r.totals?.token_spend; if (!ts?.today) return '';
+  const n = ts.today.total_tokens || 0;
+  const money = moneyText(ts.api_rate_today_usd, chargedIn(r.accounts, 'today'));
+  return `<button type="button" class="g-today" tabindex="0" data-act="open" data-view="usage">
+      <span><span>Today</span><span class="g-fig">${n > 0 ? `${tok(n)} tokens${money ? `, ${money}` : ''}` : 'No tokens yet'}</span></span>
+    </button>`;
+}
+// When the reading was taken, and whether it is still worth trusting.
+function glanceStamp(r) {
+  if (S.offline) return r ? { text: 'Could not refresh', cls: 'is-bad', title: `Showing the reading from ${clockTime(new Date(r.generated_at))}` } : { text: 'Could not load', cls: 'is-bad' };
+  if (!r || r.loading) return { text: '' };
+  const t = Date.parse(r.generated_at);
+  if (!(t > 0)) return { text: '' };
+  if (Date.now() - t > READ_STALE) return { text: `Read ${ago(r.generated_at)}`, cls: 'is-stale', title: `Read ${when(t)}` };
+  return { text: `Read ${when(t)}` };
+}
+const GLANCE_STAFF = (() => {
+  // A staff 96 px tall: the datum at the top, the floor at the bottom, eighths between.
+  let g = '';
+  for (let i = 0; i <= 8; i++) {
+    const y = 8.5 + i * 11.875, maj = i % 2 === 0;
+    g += `<line class="${maj ? '' : 'min'}" x1="${maj ? 13 : 20}" x2="28" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}"/>`;
+  }
+  return `<svg class="g-staff" viewBox="0 0 28 104" aria-hidden="true"><line x1="27.5" x2="27.5" y1="8" y2="104"/>${g}<line class="lvl" x1="0" x2="13" y1="8.5" y2="8.5"/><path class="lv" d="M1,0H13L7,8Z"/></svg>`;
+})();
+function glanceHtml(r) {
+  const foot = (() => {
+    const st = glanceStamp(r);
+    // The first reading is running already: nothing to ask for yet.
+    const busy = S.reading || (!S.offline && (!r || r.loading));
+    return `<div class="g-foot">
+      <span class="g-stamp${st.cls ? ' ' + st.cls : ''}"${st.title ? ` title="${esc(st.title)}"` : ''} aria-live="polite">${esc(st.text)}</span>
+      <button type="button" class="btn small" id="g-read" tabindex="0" data-act="refresh"${busy ? ' aria-disabled="true"' : ''}>${busy ? 'Reading…' : 'Read now'}</button>
+      <button type="button" class="btn small" tabindex="0" data-act="open" data-view="overview">Open dashboard</button>
+    </div>`;
+  })();
+  const wrap = body => `<div class="g-scroll" id="g-scroll"><div class="g-in" id="g-in">${body}</div></div>${foot}`;
+  if (!r || (r.loading && !r.accounts.length)) {
+    if (S.offline) {
+      return wrap(`<section class="g-head is-crit"><h1>Could not load the report.</h1><p>drawdown did not send its last reading. Read now asks for a new one.</p></section>`);
+    }
+    const v = verdict({ accounts: [], loading: true });
+    return wrap(`<div class="g-load">${GLANCE_STAFF}<section class="g-head"><h1>${esc(v.head)}</h1><p>${v.sub}</p></section></div>`);
+  }
+  const v = verdict(r), limits = allLimits(r), sp = shared(r);
+  const head = `<section class="g-head ${v.cls || ''}"><h1>${esc(v.head)}</h1><p>${v.sub}</p></section>`;
+  const ro = v.route;
+  const next = ro ? `<section class="g-next"><p>${ro.say}</p>${ro.command ? `<div class="g-cmd"><code>${esc(ro.command)}</code><button type="button" class="g-copy" tabindex="0" data-act="copy" data-text="${esc(ro.command)}" aria-label="Copy ${esc(ro.command)}">Copy</button></div>` : ''}</section>` : '';
+  const plans = byProvider(real(r).filter(s => !isMetered(s))).flatMap(([, snaps]) => snaps);
+  const accts = plans.length ? `<div class="g-accts">${plans.map(s => glanceAccount(s, limits, sp)).join('')}</div>` : '';
+  const meters = byProvider(real(r).filter(s => isMetered(s) && !isUnclaimed(s)), ['api', 'local']).flatMap(([, snaps]) => snaps).map(glanceMetered).join('');
+  return wrap(`${head}${next}${accts}${meters ? `<div class="g-meter">${meters}</div>` : ''}${glanceToday(r)}`);
+}
+// The popover is as tall as what it shows, within the app's own limits: tell it after each render
+// and whenever the content changes size (a font arriving, a countdown wrapping).
+let glanceSent = 0, glanceObserver = null, glanceWaited = false;
+function sendSize(force) {
+  const box = $('#g-in'), foot = $('.g-foot'); if (!box || !foot) return;
+  const h = Math.ceil(box.getBoundingClientRect().height + foot.getBoundingClientRect().height);
+  if (!force && h === glanceSent) return;
+  glanceSent = h;
+  document.documentElement.dataset.glanceH = h;
+  shell({ do: 'size', height: h });
+}
+function renderGlance() {
+  const main = $('#main');
+  // The report usually arrives within a frame: draw nothing until it does, so the popover does
+  // not flash its waiting state on the way to the reading. Past 400 ms, say it is reading.
+  if (!S.report && !S.offline && !glanceWaited) {
+    setTimeout(() => { glanceWaited = true; if (!S.report) render(); }, 400);
+    return;
+  }
+  main.className = 'glance';
+  main.innerHTML = glanceHtml(S.report);
+  $$('code[data-copy]', main).forEach(c => { c.tabIndex = 0; c.setAttribute('role', 'button'); c.setAttribute('aria-label', `Copy ${c.dataset.copy}`); });
+  sendSize(true);
+  if (window.ResizeObserver) {
+    glanceObserver ||= new ResizeObserver(() => sendSize());
+    glanceObserver.disconnect();
+    glanceObserver.observe($('#g-in'));
+  }
+}
+// The reading the user asked for: the footer's Read now and the window's Refresh say so until
+// the app says it is over (or two minutes pass, so neither can stick).
+let readingTimer = null;
+function setReading(on) {
+  S.reading = !!on;
+  clearTimeout(readingTimer);
+  if (on) readingTimer = setTimeout(() => setReading(false), 120000);
+  for (const [btn, idle] of [[$('#btn-refresh'), 'Refresh'], [$('#g-read'), 'Read now']]) {
+    if (!btn) continue;
+    if (on) btn.setAttribute('aria-disabled', 'true'); else btn.removeAttribute('aria-disabled');
+    btn.textContent = on ? 'Reading…' : idle;
+  }
+}
+function readNow() {
+  if (!SHELL) return refreshNow();
+  if (S.reading || S.report?.loading) return;
+  if (shell({ do: 'read' })) { setReading(true); return; }
+  // In a browser: ask the server, and say so the same way.
+  setReading(true);
+  refreshNow().finally(() => setReading(false));
+}
+// Redraw in the app without losing the place: where it was scrolled to and what had focus.
+function placeOf() {
+  const el = document.activeElement, main = $('#main');
+  let focus = null;
+  if (el && el !== main && main.contains(el)) {
+    if (el.id) focus = '#' + CSS.escape(el.id);
+    else if (el.dataset.act) focus = ['act', 'id', 'key', 'period', 'k', 'view', 'v', 'provider'].filter(k => el.dataset[k] != null).map(k => `[data-${k}="${CSS.escape(el.dataset[k])}"]`).join('');
+    else if (el.dataset.copy) focus = `code[data-copy="${CSS.escape(el.dataset.copy)}"]`;
+  }
+  return { y: scrollY, g: $('#g-scroll')?.scrollTop || 0, focus };
+}
+function restorePlace(p) {
+  if (scrollY !== p.y) scrollTo(0, p.y);
+  const g = $('#g-scroll'); if (g && g.scrollTop !== p.g) g.scrollTop = p.g;
+  if (p.focus) $(p.focus)?.focus({ preventScroll: true });
+}
+
 /* ----------------------------------------------------------------- render */
 function render() {
+  if (SHELL) {
+    const place = placeOf();
+    if (SHELL === 'popover') renderGlance(); else renderPage();
+    restorePlace(place);
+    // Every control can be reached with Tab, whatever the system's keyboard setting.
+    $$('button:not([tabindex]), summary:not([tabindex])').forEach(b => { b.tabIndex = 0; });
+    if (SHELL === 'window') $$('main code[data-copy]').forEach(c => { c.tabIndex = 0; c.setAttribute('role', 'button'); });
+    return;
+  }
+  renderPage();
+}
+function renderPage() {
   const r = S.report, main = $('#main');
   $$('.views a').forEach(a => a.dataset.view === S.view ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   if (!r) {
-    main.innerHTML = `<section class="verdict${S.offline ? ' is-crit' : ''}"><h1>${S.offline ? 'Lost touch with drawdown.' : 'Reading your accounts.'}</h1><p>${S.offline ? 'The dashboard could not reach its server. Start it again with <code data-copy="drawdown serve" title="Copy">drawdown serve</code>.' : 'Checking live limits and scanning session logs.'}</p></section>`;
+    // In the app there is no server to start: the report comes from drawdown itself.
+    const lost = SHELL ? ['Could not load the report.', 'drawdown did not send its last reading. Refresh asks for a new one.']
+      : ['Lost touch with drawdown.', 'The dashboard could not reach its server. Start it again with <code data-copy="drawdown serve" title="Copy">drawdown serve</code>.'];
+    main.innerHTML = `<section class="verdict${S.offline ? ' is-crit' : ''}"><h1>${S.offline ? lost[0] : 'Reading your accounts.'}</h1><p>${S.offline ? lost[1] : 'Checking live limits and scanning session logs.'}</p></section>`;
     return;
   }
   const html = { overview: viewOverview, limits: viewLimits, budget: viewBudget, usage: viewUsage, accounts: viewAccounts }[S.view](r);
@@ -2785,9 +3114,10 @@ function render() {
   fitTicks();
   const stamp = $('#stamp');
   stamp.classList.toggle('is-bad', S.offline);
-  stamp.textContent = S.offline ? 'Not connected' : r.loading ? 'Reading accounts…' : `Updated ${clockTime(new Date(r.generated_at))}`;
+  stamp.textContent = S.offline ? (SHELL ? 'Could not refresh' : 'Not connected') : r.loading ? 'Reading accounts…' : `Updated ${clockTime(new Date(r.generated_at))}`;
   $('#foot-config').textContent = r.config_path ? `Settings in ${r.config_path.replace(/^\/(Users|home)\/[^/]+/, '~')}` : '';
-  document.title = S.view === 'overview' ? 'drawdown' : `${S.view[0].toUpperCase() + S.view.slice(1)} · drawdown`;
+  // A window is the app's, not a tab among others: it keeps the app's name.
+  document.title = SHELL || S.view === 'overview' ? 'drawdown' : `${S.view[0].toUpperCase() + S.view.slice(1)} · drawdown`;
   if (!r.loading) S.first = false;
 }
 
@@ -2903,7 +3233,8 @@ async function loadData() {
   }
   // The first scan can take a while: show the sounding, then let the page through.
   const waiting = !S.offline && !!S.report?.loading && S.first;
-  if (waiting && !loaderUp) {
+  // The popover has its own quiet version, drawn by the glance.
+  if (waiting && !loaderUp && SHELL !== 'popover') {
     loaderUp = true;
     const cfg = await getJson('/api/config').catch(() => null);
     Loader.show((cfg?.accounts || []).filter(a => a.enabled !== false).map(a => ({ id: a.id, label: a.label, provider: a.provider })));
@@ -2914,14 +3245,15 @@ async function loadData() {
   reloadTimer = setTimeout(loadData, S.report?.loading ? 1500 : 60000);
 }
 async function refreshNow() {
-  const btn = $('#btn-refresh');
-  btn.disabled = true; btn.textContent = 'Refreshing…';
+  // In the app, `setReading` shows the reading on the button.
+  const btn = SHELL ? null : $('#btn-refresh');
+  if (btn) { btn.disabled = true; btn.textContent = 'Refreshing…'; }
   try {
     S.report = await getJson('/api/refresh', { method: 'POST' });
     S.history = await getJson('/api/history').catch(() => S.history);
     S.offline = false;
   } catch (e) { S.offline = true; }
-  btn.disabled = false; btn.textContent = 'Refresh';
+  if (btn) { btn.disabled = false; btn.textContent = 'Refresh'; }
   render();
 }
 
@@ -3040,17 +3372,22 @@ function setTheme(t, keep) {
   $('#btn-theme').setAttribute('aria-label', `Switch to the ${t === 'dark' ? 'light' : 'dark'} theme`);
 }
 document.addEventListener('click', e => {
+  // In the popover a link to a view opens the dashboard window there.
+  const hash = SHELL === 'popover' && e.target.closest('a[href^="#"]');
+  if (hash) { e.preventDefault(); openView(hash.getAttribute('href').slice(1).split('/')[0]); return; }
   const copy = e.target.closest('code[data-copy]');
   if (copy) {
-    navigator.clipboard?.writeText(copy.dataset.copy).then(() => {
+    (SHELL ? copyText(copy.dataset.copy) : navigator.clipboard?.writeText(copy.dataset.copy)).then(() => {
       const was = copy.textContent; copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = was; }, 900);
     }).catch(() => {});
     return;
   }
-  const el = e.target.closest('[data-act]'); if (!el) return;
+  const el = e.target.closest('[data-act]'); if (!el || el.getAttribute('aria-disabled') === 'true') return;
   const d = el.dataset;
   switch (d.act) {
-    case 'refresh': refreshNow(); break;
+    case 'refresh': SHELL ? readNow() : refreshNow(); break;
+    case 'open': openView(d.view); break;
+    case 'copy': copyText(d.text).then(() => { el.textContent = 'Copied'; setTimeout(() => { el.textContent = 'Copy'; }, 900); }).catch(() => {}); break;
     case 'theme': setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', true); break;
     case 'connect': openConnect(d.provider); break;
     case 'add': openAccount(null); break;
@@ -3092,6 +3429,7 @@ document.addEventListener('mousemove', e => {
   else if (monthState && $('#month-chart')?.dataset.i && !e.target.closest?.('#month-chart')) hotMonth(null);
 });
 document.addEventListener('keydown', e => {
+  if (SHELL && appKey(e)) return;
   if (e.target.closest('input, select, textarea, dialog') || e.metaKey || e.ctrlKey || e.altKey) return;
   const chart = e.target.closest?.('#daily-chart');
   if (chart && dailyState && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
@@ -3110,6 +3448,56 @@ document.addEventListener('keydown', e => {
   if (e.key === 'r' || e.key === 'R') refreshNow();
 });
 document.addEventListener('focusout', e => { if (e.target.id === 'daily-chart') hotDay(null); if (e.target.id === 'month-chart') hotMonth(null); });
+
+// Keys that mean something different in the app. True when the key is handled.
+function appKey(e) {
+  const typing = e.target.closest?.('input, select, textarea');
+  if (e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'q' || e.key === 'Q')) {
+    if (shell({ do: 'quit' })) { e.preventDefault(); return true; }
+  }
+  // A copy chip answers Enter and Space like the button it is.
+  if (!typing && (e.key === 'Enter' || e.key === ' ') && e.target.matches?.('code[data-copy]')) { e.preventDefault(); e.target.click(); return true; }
+  if (SHELL !== 'popover') {
+    if (!typing && !e.target.closest('dialog') && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'r' || e.key === 'R')) { readNow(); return true; }
+    return false;
+  }
+  if (e.key === 'Escape') { shell({ do: 'close' }); e.preventDefault(); return true; }
+  if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'r' || e.key === 'R')) { readNow(); return true; }
+  // The views are the window's; the popover has no 1 to 5.
+  return e.key >= '1' && e.key <= '5';
+}
+
+// What the app calls (see the contract in the shell's source): a new reading is in, a reading the
+// user asked for has started or ended, the popover has just been shown.
+window.drawdown = {
+  report() { return loadData(); },
+  reading(on) { setReading(on); },
+  shown() {
+    followTheme();
+    render();
+    const g = $('#g-scroll'); if (g) g.scrollTop = 0;
+    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+  },
+};
+if (SHELL) {
+  // One theme for the window and the popover: the choice made in either (kept in local storage),
+  // else the system's, followed as it changes.
+  addEventListener('storage', e => { if (e.key === 'drawdown-theme') followTheme(); });
+  const scheme = matchMedia('(prefers-color-scheme: light)');
+  if (scheme.addEventListener) scheme.addEventListener('change', followTheme);
+  // No Reload or Back menu on a right click; editing and copying menus stay.
+  document.addEventListener('contextmenu', e => {
+    const sel = getSelection();
+    if (e.target.closest?.('input, textarea, select') || (sel && !sel.isCollapsed)) return;
+    e.preventDefault();
+  });
+}
+function followTheme() {
+  let t = null;
+  try { t = localStorage.getItem('drawdown-theme'); } catch (e) {}
+  if (t !== 'light' && t !== 'dark') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  if (t !== document.documentElement.dataset.theme) setTheme(t);
+}
 addEventListener('hashchange', route);
 let resizeTimer = null;
 addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S.view === 'limits') drawHistory(); if (S.view === 'usage') { drawDaily(); drawMonths(); } fitTicks(); }, 120); });

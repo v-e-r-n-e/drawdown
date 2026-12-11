@@ -61,6 +61,8 @@ drawdown serve --open
 
 To add one more login later, `drawdown connect claude` (or `codex`, `agy`) adds the account and opens its browser sign-in in one step; `--label`, `--cost` and `--card` fill in the rest.
 
+If you use Grok Build, `drawdown init` adds a `grok-default` account when it finds `~/.grok/sessions`. Grok Build signs in from its own CLI (`grok login`), and drawdown reads its limit from the log Grok Build writes each time you use it, so a new Grok account shows `Waiting for a reading` until your next Grok session. Set its monthly price yourself (`drawdown accounts add --provider grok --id grok-default --label Grok --monthly-cost 30`). See [accounts](accounts.md#grok).
+
 > **How multi-account OAuth storage works:** `drawdown` never stores raw OAuth tokens or passwords. On macOS, Claude Code natively isolates each `CLAUDE_CONFIG_DIR` (`~/.claude`, `~/.claude-2`, `~/.claude-3`) into its own macOS Keychain slot, and Codex isolates each `CODEX_HOME` (`~/.codex`, `~/.codex-2`). `drawdown` leaves your primary Claude profile unset (`~/.claude`) so it never collides with your existing Keychain login.
 
 Next: [accounts, plans and cards](accounts.md), the [command reference](cli.md), and [what drawdown reads, sends and keeps](data.md).

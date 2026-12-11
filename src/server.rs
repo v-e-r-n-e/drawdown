@@ -458,7 +458,9 @@ async fn respond(state: &Arc<ServerState>, method: &str, path: &str, query: &str
                         if incoming.profile_dir.is_none()
                             && matches!(
                                 incoming.provider,
-                                crate::model::Provider::Claude | crate::model::Provider::Codex
+                                crate::model::Provider::Claude
+                                    | crate::model::Provider::Codex
+                                    | crate::model::Provider::Grok
                             )
                         {
                             let has_default = cfg.accounts.iter().any(|a| {
@@ -470,8 +472,9 @@ async fn respond(state: &Arc<ServerState>, method: &str, path: &str, query: &str
                                 let prefix = match incoming.provider {
                                     crate::model::Provider::Claude => "~/.claude",
                                     crate::model::Provider::Codex => "~/.codex",
+                                    crate::model::Provider::Grok => "~/.grok",
                                     crate::model::Provider::Agy => "~/.agy",
-                                    // Not reached: only Claude and Codex profiles get a folder.
+                                    // Not reached: only Claude, Codex and Grok profiles get a folder.
                                     crate::model::Provider::Api | crate::model::Provider::Local => "",
                                 };
                                 incoming.profile_dir = Some(format!("{prefix}-{}", incoming.id));
@@ -544,6 +547,7 @@ async fn respond(state: &Arc<ServerState>, method: &str, path: &str, query: &str
                                 Provider::Claude => "~/.claude",
                                 Provider::Codex => "~/.codex",
                                 Provider::Agy => "~/.agy",
+                                Provider::Grok => "~/.grok",
                                 // Turned away above.
                                 Provider::Api | Provider::Local => "",
                             };
@@ -561,7 +565,7 @@ async fn respond(state: &Arc<ServerState>, method: &str, path: &str, query: &str
                                 Provider::Claude => "Claude Subscription".to_string(),
                                 Provider::Codex => "ChatGPT Subscription".to_string(),
                                 Provider::Agy => "Google AI".to_string(),
-                                Provider::Api | Provider::Local => String::new(),
+                                Provider::Grok | Provider::Api | Provider::Local => String::new(),
                             },
                             monthly_cost_usd: req.monthly_cost_usd.unwrap_or(0.0),
                             billing_cycle: BillingCycle::Monthly,
@@ -748,6 +752,9 @@ async fn spawn_browser_oauth_login(state: Arc<ServerState>, acc: AccountConfig) 
                 Provider::Codex => run_codex_oauth_bg(&state, &acc, seq).await,
                 Provider::Agy => Err(anyhow::anyhow!(
                     "Antigravity signs in from its own CLI: run `agy` once in a terminal."
+                )),
+                Provider::Grok => Err(anyhow::anyhow!(
+                    "Grok Build signs in from its own CLI: run `grok login` in a terminal."
                 )),
                 Provider::Api | Provider::Local => Err(anyhow::anyhow!(
                     "api and local accounts have no sign-in: their usage comes from log sources."

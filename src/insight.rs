@@ -7,17 +7,18 @@ use crate::model::{AccountSnapshot, AuthStatus, DrawdownReport, Provider, QuotaB
 use chrono::{DateTime, Local, TimeZone, Utc};
 
 /// The providers with plan limits, in the order limit surfaces list them.
-pub const PROVIDER_ORDER: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Agy];
+pub const PROVIDER_ORDER: [Provider; 4] = [Provider::Claude, Provider::Codex, Provider::Agy, Provider::Grok];
 /// Every provider, for surfaces about usage and spend: `api` and `local` accounts have usage but
 /// no limits.
-pub const ALL_PROVIDERS: [Provider; 5] =
-    [Provider::Claude, Provider::Codex, Provider::Agy, Provider::Api, Provider::Local];
+pub const ALL_PROVIDERS: [Provider; 6] =
+    [Provider::Claude, Provider::Codex, Provider::Agy, Provider::Grok, Provider::Api, Provider::Local];
 
 pub fn provider_name(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
         Provider::Agy => "Antigravity",
+        Provider::Grok => "Grok",
         Provider::Api => "API",
         Provider::Local => "Local",
     }
@@ -150,7 +151,7 @@ pub fn status_of(b: &QuotaBucket, p: Option<&Pace>) -> Status {
 pub fn group_label(snap: &AccountSnapshot, b: &QuotaBucket) -> String {
     let g = b.group.trim();
     let lower = g.to_ascii_lowercase();
-    if g.is_empty() || lower == "claude" || lower == "codex" {
+    if g.is_empty() || lower == "claude" || lower == "codex" || lower == "grok" {
         return String::new();
     }
     if snap.account.provider == Provider::Claude && lower.starts_with("claude ") {
@@ -215,6 +216,8 @@ pub fn covers_all_models(provider: Provider, bucket_id: &str) -> bool {
         Provider::Codex => true,
         // One limit per model family and none over all of them.
         Provider::Agy => false,
+        // One pool for every Grok model the plan includes.
+        Provider::Grok => true,
         // No limits.
         Provider::Api | Provider::Local => false,
     }
@@ -263,6 +266,9 @@ pub fn state_of(snap: &AccountSnapshot) -> (&'static str, Status, String) {
             "No plan limits: usage comes from the raw log sources in the config.".into(),
         );
     }
+    if snap.account.provider == Provider::Grok {
+        return grok_state(snap);
+    }
     match snap.auth_status {
         AuthStatus::LiveOauth => ("Live", Status::Ok, "Limits are read straight from the provider.".into()),
         AuthStatus::LocalAndHook => (
@@ -293,6 +299,39 @@ pub fn state_of(snap: &AccountSnapshot) -> (&'static str, Status, String) {
     }
 }
 
+/// Grok's limit is not asked for: it is read from the billing snapshot Grok Build writes to its
+/// log each time it is used, so it is only as fresh as the last Grok session. The web dashboard's
+/// `stateOf` says the same.
+fn grok_state(snap: &AccountSnapshot) -> (&'static str, Status, String) {
+    match snap.auth_status {
+        AuthStatus::LiveOauth | AuthStatus::LocalAndHook => (
+            "As of last use",
+            Status::Ok,
+            "The limit is read from the log Grok Build writes each time you use it, so it is as fresh as your last Grok session.".into(),
+        ),
+        AuthStatus::LocalOnly => (
+            "Waiting for a reading",
+            Status::Ok,
+            "Signed in. The limit appears after your next Grok session: it is read from the log Grok Build writes each time you use it.".into(),
+        ),
+        AuthStatus::NeedsAuth => (
+            "Sign-in needed",
+            Status::Warn,
+            "This Grok Build home has no login. Run grok login in a terminal.".into(),
+        ),
+        AuthStatus::NotInstalled => (
+            "CLI not found",
+            Status::Ok,
+            "drawdown could not find the grok command or a Grok Build home folder.".into(),
+        ),
+        AuthStatus::Error => (
+            "Could not read",
+            Status::Crit,
+            snap.hint.clone().unwrap_or_else(|| "Grok Build's files are not in the form drawdown knows.".into()),
+        ),
+    }
+}
+
 pub fn plan_of(snap: &AccountSnapshot) -> String {
     let p = snap.detected_plan.as_deref().unwrap_or(&snap.account.plan).trim();
     let mut c = p.chars();
@@ -309,6 +348,11 @@ pub fn ident_of(snap: &AccountSnapshot) -> String {
     match (snap.account.provider, is_live(snap)) {
         (Provider::Agy, true) => "Signed in with Google".into(),
         (Provider::Agy, false) => "Not signed in".into(),
+        // drawdown never opens Grok Build's login file, so it knows no email.
+        (Provider::Grok, _) if matches!(snap.auth_status, AuthStatus::LocalAndHook | AuthStatus::LocalOnly) => {
+            "Signed in to Grok Build".into()
+        }
+        (Provider::Grok, _) => "Not signed in".into(),
         (Provider::Api | Provider::Local, _) => snap
             .account
             .rules

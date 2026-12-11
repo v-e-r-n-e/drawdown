@@ -1791,13 +1791,14 @@ fn walk_glob(dir: &Path, pat: &[&str], excluded: &[PathBuf], depth: usize, out: 
 }
 
 /// Folders a built-in reader covers, so no source reads them twice: every configured Claude,
-/// Codex and Antigravity account's log folder and the default ones, as real paths.
+/// Codex, Antigravity and Grok account's log folder and the default ones, as real paths.
 pub fn builtin_roots(accounts: &[AccountConfig]) -> Vec<PathBuf> {
     let home = crate::config::home_dir();
     let mut roots: Vec<PathBuf> = vec![
         home.join(".claude").join("projects"),
         home.join(".codex").join("sessions"),
         home.join(".gemini").join("antigravity-cli").join("conversations"),
+        home.join(".grok").join("sessions"),
     ];
     roots.extend(accounts.iter().filter(|a| !a.provider.is_metered()).map(crate::ledger::account_root));
     let mut out: Vec<PathBuf> = roots.into_iter().map(|r| fs::canonicalize(&r).unwrap_or(r)).collect();
@@ -2221,7 +2222,7 @@ pub fn scan(paths: &[String], accounts: &[AccountConfig], sources: &[SourceConfi
             if builtin.iter().any(|b| path.starts_with(b)) {
                 file_notes.push(ScanFileNote {
                     path: path.display().to_string(),
-                    reason: "in a folder drawdown reads itself (Claude Code, Codex or Antigravity): not read again".into(),
+                    reason: "in a folder drawdown reads itself (Claude Code, Codex, Antigravity or Grok Build): not read again".into(),
                 });
                 continue;
             }

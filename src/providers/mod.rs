@@ -2,6 +2,7 @@ pub mod agy;
 pub mod agy_usage;
 pub mod claude;
 pub mod codex;
+pub mod grok;
 
 use crate::config::{expand_tilde, home_dir};
 use crate::model::{
@@ -114,6 +115,7 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
                 Provider::Agy => agy::collect(&acc).await,
                 Provider::Codex => codex::collect(&acc).await,
                 Provider::Claude => claude::collect(&acc).await,
+                Provider::Grok => grok::collect(&acc).await,
                 Provider::Api | Provider::Local => unreachable!("read from the raw log sources"),
             };
             (idx, snap)
@@ -396,6 +398,10 @@ pub fn compute_totals_on_date(snapshots: &mut [AccountSnapshot], today: NaiveDat
                     Provider::Agy => {
                         dp.agy_tokens = dp.agy_tokens.saturating_add(tm.total_tokens);
                         dp.agy_api_usd += tm.estimated_api_value_usd;
+                    }
+                    Provider::Grok => {
+                        dp.grok_tokens = dp.grok_tokens.saturating_add(tm.total_tokens);
+                        dp.grok_api_usd += tm.estimated_api_value_usd;
                     }
                     Provider::Api => {
                         dp.api_tokens = dp.api_tokens.saturating_add(tm.total_tokens);

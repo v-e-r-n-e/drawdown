@@ -26,6 +26,11 @@
 //!   gives the same counts as one read whole. An event logged twice in a row is counted once.
 //! - An Antigravity conversation is a SQLite file that changes in place; when it changes, its
 //!   turns are read again and replace the ones stored for it.
+//! - A Grok Build session's `usage.json` is rewritten whole after each prompt; when it changes, its
+//!   turns are read again and replace the ones stored for it. A turn is keyed by its number, end
+//!   time and model, so a copy of the file elsewhere (a fork) gives the same keys. A usage file
+//!   that is not in the form Grok Build 1.x writes is noted (`state` = `unreadable`) and keeps any
+//!   turns stored from it before.
 //!
 //! Set `DRAWDOWN_NO_LEDGER=1` to read the logs directly, as drawdown did before the ledger.
 
@@ -36,7 +41,7 @@ use crate::model::{
     Provider, QuotaBucket, SessionUsage, TokenMetrics, UsageBreakdown, UsageSlice, UsageSummary,
 };
 use crate::pricing::lookup_price;
-use crate::providers::{agy_usage, claude, codex};
+use crate::providers::{agy_usage, claude, codex, grok};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, SecondsFormat, TimeZone, Utc};
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
@@ -468,6 +473,19 @@ impl Ledger {
             .optional()?)
     }
 
+    /// How many usage files under a Grok Build sessions folder are present, and how many of
+    /// those were not in the form drawdown knows when last read.
+    fn grok_files(&self, root: &Path) -> Result<grok::GrokFiles> {
+        let Some(root_id) = self.root_id(Provider::Grok, root)? else {
+            return Ok(grok::GrokFiles::default());
+        };
+        let (found, unreadable): (i64, i64) = self.conn.prepare_cached(
+            "SELECT COUNT(*), COALESCE(SUM(state IS ?2), 0) FROM files WHERE root_id = ?1 AND present = 1",
+        )?
+        .query_row(params![root_id, GROK_UNREADABLE], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(grok::GrokFiles { found: uint(found) as usize, unreadable: uint(unreadable) as usize })
+    }
+
     fn ensure_root(&self, provider: Provider, root: &Path) -> Result<i64> {
         if let Some(id) = self.root_id(provider, root)? {
             return Ok(id);
@@ -665,6 +683,20 @@ fn walk_jsonl(dir: &Path, cutoff: SystemTime, out: &mut Vec<Found>) {
                 path,
             });
         }
+    }
+}
+
+/// Grok Build's session usage files: `<sessions>/<cwd folder>/<session id>/usage.json`.
+fn walk_grok(dir: &Path, cutoff: SystemTime, out: &mut Vec<Found>) {
+    for (path, meta) in grok::usage_files(dir) {
+        let modified = meta.modified().ok();
+        out.push(Found {
+            size: meta.len(),
+            mtime_ns: modified.map(ns_since_epoch).unwrap_or(0),
+            inode: inode_of(&meta),
+            recent: modified.map_or(true, |m| m >= cutoff),
+            path,
+        });
     }
 }
 
@@ -1101,6 +1133,47 @@ fn parse_agy_file(found: &Found, models: &BTreeMap<u64, String>) -> Option<Parse
     })
 }
 
+/* Grok Build */
+
+/// What `files.state` holds for a Grok Build usage file that is not in the form drawdown knows.
+const GROK_UNREADABLE: &str = "unreadable";
+
+fn parse_grok_file(found: &Found) -> Option<Parsed> {
+    let mtime = UNIX_EPOCH + Duration::from_nanos(u64::try_from(found.mtime_ns).unwrap_or(0));
+    match grok::read_session(&found.path, mtime) {
+        Ok(s) => Some(Parsed {
+            rows: s
+                .turns
+                .into_iter()
+                .map(|t| Row {
+                    key: t.key,
+                    ts: ceil_us(t.ts),
+                    model: t.model,
+                    input: t.input,
+                    output: t.output,
+                    cache_read: t.cache_read,
+                    cache_write: t.cache_write,
+                    cache_write_1h: 0,
+                    reasoning: t.reasoning,
+                    session: s.session.clone(),
+                    project: s.project.clone(),
+                })
+                .collect(),
+            end: found.size,
+            replace: true,
+            ..Parsed::default()
+        }),
+        // Noted, so it is not read again until it changes; turns stored from it stay.
+        Err(grok::ReadError::Unexpected) => Some(Parsed {
+            end: found.size,
+            state: Some(GROK_UNREADABLE.to_string()),
+            ..Parsed::default()
+        }),
+        // Gone or being replaced: tried again at the next reading.
+        Err(grok::ReadError::Io) => None,
+    }
+}
+
 /// Parses each job on a small pool of threads; results come back in job order. A job that
 /// could not be read gives None and is tried again at the next reading.
 fn parse_all(provider: Provider, jobs: &[Job], models: &BTreeMap<u64, String>) -> Vec<Option<Parsed>> {
@@ -1116,6 +1189,7 @@ fn parse_all(provider: Provider, jobs: &[Job], models: &BTreeMap<u64, String>) -
                 parse_codex_file(&job.found.path, job.from, job.state.as_deref(), now_us).ok()
             }
             Provider::Agy => parse_agy_file(&job.found, models),
+            Provider::Grok => parse_grok_file(&job.found),
             // Raw log sources are read by `sync_source`.
             Provider::Api | Provider::Local => None,
         }
@@ -1275,6 +1349,7 @@ impl Ledger {
         match provider {
             Provider::Claude | Provider::Codex => walk_jsonl(root, cutoff, &mut found),
             Provider::Agy => walk_agy(root, cutoff, &mut found),
+            Provider::Grok => walk_grok(root, cutoff, &mut found),
             // Raw log sources are read by `sync_source`.
             Provider::Api | Provider::Local => {}
         }
@@ -1302,9 +1377,11 @@ impl Ledger {
                         back.push(k.id);
                     }
                 }
-                // Grown in place: read on from where the last reading stopped.
+                // Grown in place: read on from where the last reading stopped. (Antigravity's
+                // and Grok Build's files change in place, so they are always read whole.)
                 Some(k)
                     if provider != Provider::Agy
+                        && provider != Provider::Grok
                         && k.inode == f.inode
                         && f.size >= k.parsed_to
                         && (provider != Provider::Codex || k.state.is_some() || k.parsed_to == 0) =>
@@ -1832,6 +1909,18 @@ pub fn root_usage(provider: Provider, root: &Path) -> Option<UsageSummary> {
     })
 }
 
+/// A Grok Build sessions folder's usage through the ledger, and how many of its usage files are
+/// present and how many of those were not in the form drawdown knows.
+pub fn grok_usage(root: &Path) -> Option<(UsageSummary, grok::GrokFiles)> {
+    with_ledger(|l| {
+        let sync = l.sync(Provider::Grok, root)?;
+        let mut usage = l.usage(Provider::Grok, root, &[], &Window::at(reading_time()))?;
+        usage.source = sync.recent.then(|| root.display().to_string());
+        let files = l.grok_files(root)?;
+        Ok((usage, files))
+    })
+}
+
 /// The newest Codex rate-limit reading from the session logs.
 pub struct CodexLogLimits {
     pub buckets: Vec<QuotaBucket>,
@@ -1896,6 +1985,7 @@ pub fn account_root(a: &AccountConfig) -> PathBuf {
         Provider::Claude => claude::resolve_claude_dir(a).join("projects"),
         Provider::Codex => codex::resolve_codex_home(a).join("sessions"),
         Provider::Agy => agy_usage::conversations_dir(a),
+        Provider::Grok => grok::sessions_dir(&grok::resolve_grok_home(a)),
         // Not a folder: the turns an `api` or `local` account claims from every raw log source
         // (see `claimed_roots`).
         Provider::Api | Provider::Local => PathBuf::from(format!("#{}", a.id)),
@@ -3877,7 +3967,10 @@ impl Ledger {
                 let mut found = Vec::new();
                 match provider {
                     Provider::Agy => walk_agy(root, UNIX_EPOCH, &mut found),
-                    _ => walk_jsonl(root, UNIX_EPOCH, &mut found),
+                    Provider::Grok => walk_grok(root, UNIX_EPOCH, &mut found),
+                    Provider::Claude | Provider::Codex | Provider::Api | Provider::Local => {
+                        walk_jsonl(root, UNIX_EPOCH, &mut found)
+                    }
                 }
                 let on_disk: HashSet<String> = found
                     .iter()
@@ -4124,6 +4217,7 @@ fn run_bench(config: Option<&Path>, json: bool) -> Result<()> {
             Provider::Agy => acc
                 .map(|a| agy_usage::scan_direct(a).last_30d.total_tokens)
                 .unwrap_or(0),
+            Provider::Grok => grok::scan_direct(root).0.last_30d.total_tokens,
             // Left out above: raw log sources have no direct scan.
             Provider::Api | Provider::Local => 0,
         };
@@ -4448,6 +4542,71 @@ mod tests {
         let u = read(&l, Provider::Agy, &root);
         assert_eq!(u.last_30d.turns, 2);
         assert_eq!(u.last_30d.input_tokens, 110);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A Grok Build usage file: (turn number, end time, model, prompt tokens, cache reads,
+    /// output) per turn.
+    fn grok_usage_file(session: &str, turns: &[(u32, &str, &str, u64, u64, u64)]) -> String {
+        let turns: Vec<serde_json::Value> = turns
+            .iter()
+            .map(|&(n, at, model, prompt, cached, output)| {
+                let usage = serde_json::json!({"inputTokens": prompt, "cachedReadTokens": cached, "outputTokens": output, "totalTokens": prompt + output});
+                let mut t = usage.clone();
+                t["turnNumber"] = serde_json::json!(n);
+                t["endedAt"] = serde_json::json!(at);
+                t["primaryModelId"] = serde_json::json!(model);
+                t["modelUsage"] = serde_json::json!({ model: usage });
+                t
+            })
+            .collect();
+        serde_json::json!({"sessionId": session, "session": {}, "turns": turns}).to_string()
+    }
+
+    #[test]
+    fn grok_sessions_read_again_replace_their_turns_and_a_bad_file_keeps_its_old_ones() {
+        let dir = temp("grok");
+        let root = dir.join("sessions");
+        let a = root.join("%2Fhome%2Fu%2Fone").join("a").join("usage.json");
+        let b = root.join("two-0123456789abcdef").join("b").join("usage.json");
+        let (t1, t2, t3) = (ago(3.0), ago(2.0), ago(1.0));
+        write(&a, &grok_usage_file("a", &[(1, &t1, "grok-4.7", 1000, 400, 100)]));
+        write(&b, &grok_usage_file("b", &[(1, &t2, "grok-4.3", 500, 0, 50)]));
+        write(&root.join("two-0123456789abcdef").join(".cwd"), "/home/u/two\n");
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        l.sync(Provider::Grok, &root).unwrap();
+        let u = read(&l, Provider::Grok, &root);
+        same(&u, &grok::scan_direct(&root).0);
+        assert_eq!((u.last_30d.turns, u.last_30d.input_tokens, u.last_30d.cache_read_tokens, u.last_30d.output_tokens), (2, 600 + 500, 400, 150));
+        let folders: Vec<String> = l
+            .conn
+            .prepare("SELECT path FROM folders ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(folders, ["/home/u/one", "/home/u/two"]);
+
+        // More usage folded into turn 1 (a later end time) and a second turn: the first reading
+        // of turn 1 is replaced, not added to.
+        write(&a, &grok_usage_file("a", &[(1, &t2, "grok-4.7", 1500, 400, 160), (2, &t3, "grok-4.7", 200, 0, 20)]));
+        l.sync(Provider::Grok, &root).unwrap();
+        let u = read(&l, Provider::Grok, &root);
+        same(&u, &grok::scan_direct(&root).0);
+        assert_eq!((u.last_30d.turns, u.last_30d.input_tokens, u.last_30d.output_tokens), (3, 1100 + 200 + 500, 160 + 20 + 50));
+
+        // A copy of a session (Grok Build copies the usage file when it resumes or forks one)
+        // adds nothing.
+        write(&root.join("%2Fhome%2Fu%2Fone").join("copy").join("usage.json"), &fs::read_to_string(&a).unwrap());
+        l.sync(Provider::Grok, &root).unwrap();
+        assert_eq!(read(&l, Provider::Grok, &root).last_30d.turns, 3);
+
+        // A file in a form drawdown does not know: noted, and the turns read from it before stay.
+        write(&b, r#"{"sessionId": "b", "turns": "rewritten in another form"}"#);
+        l.sync(Provider::Grok, &root).unwrap();
+        assert_eq!(read(&l, Provider::Grok, &root).last_30d.turns, 3);
+        assert_eq!(l.grok_files(&root).unwrap(), grok::GrokFiles { found: 3, unreadable: 1 });
         let _ = fs::remove_dir_all(&dir);
     }
 

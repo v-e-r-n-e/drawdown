@@ -1,6 +1,6 @@
 # Raw log sources: API and local model usage
 
-drawdown reads the logs of Claude Code, Codex and Antigravity by itself. Anything else that writes token counts to a file can be read too: a coding harness sending requests to OpenRouter, Fireworks or Venice, a proxy in front of an OpenAI-compatible server, or a model server on a machine at home. Point drawdown at the files, and it finds the token counts by their shape, stores one row per billed turn in the usage ledger, and counts those turns under `api` and `local` accounts.
+drawdown reads the logs of Claude Code, Codex, Antigravity and Grok Build by itself. Anything else that writes token counts to a file can be read too: a coding harness sending requests to OpenRouter, Fireworks or Venice, a proxy in front of an OpenAI-compatible server, or a model server on a machine at home. Point drawdown at the files, and it finds the token counts by their shape, stores one row per billed turn in the usage ledger, and counts those turns under `api` and `local` accounts.
 
 - An **`api` account** is a service that charges per token. Its turns are spent money: they go into the month's actual and projected spend, labelled usage charges.
 - A **`local` account** is a model you run yourself. Its turns are counted as tokens and add nothing to spend beyond the monthly cost you give the account (power, hardware, rent).
@@ -92,7 +92,7 @@ Here every turn in the pi logs whose provider field says `home-server` is counte
 | `map` | Dotted paths for fields the detector cannot find. See [Naming fields by hand](#naming-fields-by-hand). |
 | `enabled` | `false` stops reading the source. Turns already read stay. |
 
-Files under a folder a built-in reader covers are never read by a source: `~/.claude/projects`, `~/.codex/sessions`, Antigravity's conversations folder, and the profile folders of your Claude and Codex accounts. Neither are drawdown's own config and data folders, apart from the inbox.
+Files under a folder a built-in reader covers are never read by a source: `~/.claude/projects`, `~/.codex/sessions`, Antigravity's conversations folder, `~/.grok/sessions`, and the profile folders of your Claude, Codex and Grok accounts. Neither are drawdown's own config and data folders, apart from the inbox.
 
 ### An `api` or `local` account
 

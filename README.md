@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">See how much is left on every Claude, Codex and Antigravity plan you pay for, which account to use next, and what your usage would have cost at API prices. One binary that runs on your own machine.</p>
+<p align="center">See how much is left on every Claude, Codex, Antigravity and Grok plan you pay for, which account to use next, and what your usage would have cost at API prices. One binary that runs on your own machine.</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-dark.png">
@@ -64,7 +64,7 @@ That is the build for Apple silicon, and any folder on your `PATH` will do in pl
 
 The binary is not signed, so a copy downloaded in a browser needs `xattr -d com.apple.quarantine drawdown` before macOS will run it. To build from source instead, run `cargo build --release`.
 
-Then, with Claude Code, Codex or Antigravity already signed in:
+Then, with Claude Code, Codex, Antigravity or Grok Build already signed in:
 
 ```bash
 drawdown init                    # write ~/.config/drawdown/config.json, one account per provider
@@ -108,6 +108,7 @@ drawdown never asks for a password, never extracts or reuses the sign-in tokens 
 | Claude | 5-hour and weekly limits through Claude Code's `statusLine` hook; tokens from `~/.claude/projects` |
 | OpenAI Codex | 5-hour and weekly limits from `codex app-server`; tokens from `~/.codex/sessions` |
 | Antigravity | 5-hour and weekly limits for each model group from `agy usage`; tokens from its conversation records, never message text |
+| Grok | the weekly or monthly limit, plan and prepaid balance from the reading Grok Build writes to `~/.grok/logs/unified.jsonl` each time you use it, so as fresh as your last Grok session; tokens from the usage file of each session in `~/.grok/sessions`. drawdown never starts `grok` for this |
 | OpenRouter, Fireworks, Venice | tokens from the logs of the harness or proxy you use; this month's spend, and the balance where the provider gives it, if you name a key |
 | Models you run yourself | tokens from the logs of the harness or server; the tokens it served, if you give a metrics URL |
 

@@ -42,7 +42,12 @@ impl Default for DrawdownConfig {
             version: 1,
             poll_interval_seconds: 120,
             currency: "USD".to_string(),
-            accounts: default_accounts(),
+            accounts: {
+                let mut accounts = default_accounts();
+                // Grok Build, when this machine has a home for it with sessions in it.
+                accounts.extend(crate::providers::grok::detected_account());
+                accounts
+            },
             alerts: Default::default(),
             sources: Vec::new(),
         }
@@ -446,7 +451,10 @@ mod tests {
         let cfg = DrawdownConfig::default();
         let s = serde_json::to_string_pretty(&cfg).unwrap();
         let parsed: DrawdownConfig = serde_json::from_str(&s).unwrap();
-        assert_eq!(parsed.accounts.len(), 3);
+        // Agy, Codex and Claude always; Grok too where a Grok Build home with sessions exists.
+        let ids: Vec<&str> = parsed.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids[..3], ["agy-default", "codex-default", "claude-default"]);
+        assert!(ids.len() == 3 || ids[3..] == ["grok-default"], "{ids:?}");
     }
 
     /// Earlier versions kept a `share` section for a feature that has since been removed. A file

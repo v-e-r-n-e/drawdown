@@ -33,7 +33,8 @@ use std::path::{Path, PathBuf};
 pub const VERSION: u32 = 1;
 /// Version of the cache's layout and of what it sums. A different version is summed again.
 /// 2: `api` turns' recorded cost is summed and checked (December 2026).
-const CACHE_VERSION: u32 = 2;
+/// 3: `grok` joins `PROVIDERS`, which moves `local`'s index (December 2026).
+const CACHE_VERSION: u32 = 3;
 /// Version of `records_prices.json`. A different version is read again from the start of
 /// history.jsonl. 2: readings without `subscription_usd` (taken before drawdown recorded it) are
 /// told from readings with it unknown (December 2026).
@@ -74,7 +75,7 @@ pub const CLASSES: [&str; 4] = ["to-20", "to-100", "to-200", "over-200"];
 
 /// The provider ids records know, in the order they are listed. Turns from any other source are
 /// left out of every record.
-pub const PROVIDERS: [&str; 5] = ["agy", "api", "claude", "codex", "local"];
+pub const PROVIDERS: [&str; 6] = ["agy", "api", "claude", "codex", "grok", "local"];
 
 pub fn event(id: &str) -> Option<&'static Event> {
     EVENTS.iter().find(|e| e.id == id)
@@ -88,9 +89,9 @@ fn bit(p: &str) -> u8 {
     provider_index(p).map_or(0, |i| 1 << i)
 }
 
-/// Claude, Codex and Antigravity: the subscriptions.
+/// Claude, Codex, Antigravity and Grok: the subscriptions.
 fn subscription_mask() -> u8 {
-    bit("agy") | bit("claude") | bit("codex")
+    bit("agy") | bit("claude") | bit("codex") | bit("grok")
 }
 
 /// What every event but `local_output_day` counts: the subscriptions and API services.
@@ -115,7 +116,7 @@ fn providers_of(mask: u8) -> Vec<String> {
 /// turns are valued at what they were charged instead (`charged_usd`).
 fn value_usd(provider: &str, model: &str, s: &Counts) -> Option<f64> {
     match provider {
-        "claude" | "codex" | "agy" => Some(ledger::api_rate_usd(
+        "claude" | "codex" | "agy" | "grok" => Some(ledger::api_rate_usd(
             model,
             s[IN],
             s[OUT],
@@ -706,7 +707,7 @@ fn update_prices(log: &mut PriceLog, history: &Path) -> bool {
     true
 }
 
-/// The monthly price of the Claude, Codex and Antigravity subscriptions in a reading, when every
+/// The monthly price of the Claude, Codex, Antigravity and Grok subscriptions in a reading, when every
 /// one has a known price: free plans count as $0, pay-as-you-go ones are not subscriptions, and a
 /// monthly or annual plan with no price set or detected makes the figure unknown.
 pub fn subscription_usd(report: &DrawdownReport) -> Option<f64> {
@@ -1299,7 +1300,7 @@ fn return_month_absent<C: Calendar + ?Sized>(prices: &PriceLog, days: &mut Days<
 fn why_absent(id: &str, s: Option<&Series>, q: &QuotaInputs) -> String {
     let any_paid = s.is_some_and(|s| s.paid_turns.iter().any(|t| *t > 0));
     match id {
-        "return_month" => "No subscription turns (Claude, Codex, Antigravity) in the ledger: the record sets their value at API rates against the plans' price.".into(),
+        "return_month" => "No subscription turns (Claude, Codex, Antigravity, Grok) in the ledger: the record sets their value at API rates against the plans' price.".into(),
         "quota_used" => {
             let n = weekly_windows(q).values().map(Vec::len).max().unwrap_or(0);
             format!(
@@ -1629,7 +1630,8 @@ mod tests {
     const C: u8 = 2; // claude
     const X: u8 = 3; // codex
     const A: u8 = 1; // api
-    const L: u8 = 4; // local
+    const G: u8 = 4; // grok
+    const L: u8 = 5; // local
 
     #[derive(Clone)]
     struct Turn {
@@ -1668,7 +1670,11 @@ mod tests {
     }
 
     fn models() -> HashMap<i64, String> {
-        HashMap::from([(1, "claude-sonnet-4-6".to_string()), (2, "gpt-5-codex".to_string())])
+        HashMap::from([
+            (1, "claude-sonnet-4-6".to_string()),
+            (2, "gpt-5-codex".to_string()),
+            (3, "grok-4.7".to_string()),
+        ])
     }
 
     fn no_quota() -> (Vec<WindowRecord>, HashMap<String, Provider>) {
@@ -1794,6 +1800,18 @@ mod tests {
         assert_eq!(get(&r, "output_month").value, RecordValue::Count(500));
         // The streak skips the day with only local turns.
         assert_eq!(get(&r, "streak_days").start, "2026-06-02");
+    }
+
+    #[test]
+    fn grok_turns_count_as_a_subscription_valued_at_grok_rates() {
+        // 1,000 input and 1,000,000 output on Grok 4.7: $0.002 + $6.00.
+        let turns = [Turn { model: 3, ..t(G, "2026-06-01T15:00:00Z", 1, 1_000_000) }, t(C, "2026-06-02T15:00:00Z", 2, 10)];
+        let r = run(&NewYork, &turns, "2026-06-02T20:00:00Z", &PriceLog::default());
+        let day = get(&r, "output_day");
+        assert_eq!((day.value, day.providers.clone()), (RecordValue::Count(1_000_000), vec!["grok".to_string()]));
+        assert_eq!(get(&r, "value_day").value, RecordValue::Amount(6.0));
+        // Listed in alphabetical order with the other providers.
+        assert_eq!(get(&r, "streak_days").providers, vec!["claude".to_string(), "grok".to_string()]);
     }
 
     #[test]

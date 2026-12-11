@@ -7,6 +7,9 @@ pub enum Provider {
     Agy,
     Codex,
     Claude,
+    /// xAI's Grok Build CLI: a subscription read from its own files on disk (session usage and
+    /// the billing snapshot it logs), never by starting the CLI.
+    Grok,
     /// Anything billed per token (OpenRouter, Fireworks, Venice, ...), read from raw log sources.
     /// Its dollars are what the usage cost, not an API-rate comparison. No plan limits.
     Api,
@@ -21,6 +24,7 @@ impl Provider {
             Provider::Agy => "agy",
             Provider::Codex => "codex",
             Provider::Claude => "claude",
+            Provider::Grok => "grok",
             Provider::Api => "api",
             Provider::Local => "local",
         }
@@ -31,6 +35,7 @@ impl Provider {
             Provider::Agy => "AGY / Antigravity",
             Provider::Codex => "OpenAI Codex",
             Provider::Claude => "Claude",
+            Provider::Grok => "Grok",
             Provider::Api => "API",
             Provider::Local => "Local",
         }
@@ -41,6 +46,7 @@ impl Provider {
             "agy" | "antigravity" | "google" | "gemini" => Some(Provider::Agy),
             "codex" | "openai" | "chatgpt" => Some(Provider::Codex),
             "claude" | "anthropic" | "claude-code" => Some(Provider::Claude),
+            "grok" | "xai" | "grok-build" => Some(Provider::Grok),
             "api" | "metered" | "payg" => Some(Provider::Api),
             "local" | "self-hosted" => Some(Provider::Local),
             _ => None,
@@ -116,7 +122,8 @@ pub struct AccountConfig {
     /// Optional custom CLI binary path
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_path: Option<String>,
-    /// Optional isolated profile directory (e.g. ~/.claude-2, ~/.codex-work).
+    /// Optional isolated profile directory (e.g. ~/.claude-2, ~/.codex-work, or a Grok account's
+    /// GROK_HOME such as ~/.grok-work).
     /// Leave None for the primary default profile (important for macOS Keychain on Claude!).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_dir: Option<String>,
@@ -361,6 +368,11 @@ pub struct DailyUsagePoint {
     pub claude_api_usd: f64,
     pub codex_api_usd: f64,
     pub agy_api_usd: f64,
+    /// Grok accounts: tokens, and their value at API rates
+    #[serde(default)]
+    pub grok_tokens: u64,
+    #[serde(default)]
+    pub grok_api_usd: f64,
     /// Api accounts: tokens, and what they cost
     #[serde(default)]
     pub api_tokens: u64,
@@ -774,7 +786,7 @@ pub struct HistoryPoint {
     /// provider said, so past windows are exact rather than inferred. Absent before December 2026.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bucket_resets: BTreeMap<String, String>,
-    /// Monthly price of the Claude, Codex and Antigravity subscriptions at this reading (the
+    /// Monthly price of the Claude, Codex, Antigravity and Grok subscriptions at this reading (the
     /// `return_month` record needs it): a number when every one of them has a known price, `null`
     /// when one has none. Absent from readings taken before drawdown recorded it, which is how the
     /// two are told apart: `Some(None)` is null, `None` is absent.

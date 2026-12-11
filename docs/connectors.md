@@ -8,7 +8,7 @@ with someone else.
 
 Each account with a connector gets a `reported` object in the report (below). Nothing is asked
 unless you configure it, and connectors are the only requests drawdown's own code sends beyond
-this machine (see the README, "What leaves your machine").
+this machine (see [What leaves your machine](data.md#what-leaves-your-machine)).
 
 ## Config
 

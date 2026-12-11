@@ -37,7 +37,35 @@ struct LoginJob {
     provider: Provider,
     status: String, // "running" | "succeeded" | "failed"
     message: String,
+    /// The sign-in page the CLI printed, while the job runs. The page offers it as a link, for
+    /// when the CLI could not open a browser itself. Kept in memory only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    /// Which sign-in this is: one that has been replaced never writes over its successor.
+    #[serde(skip)]
+    seq: u64,
+    /// Stops the sign-in (and, with it, the CLI it started) when another replaces it.
+    #[serde(skip)]
+    task: Option<tokio::task::AbortHandle>,
 }
+
+impl LoginJob {
+    fn ended(acc: &AccountConfig, seq: u64, status: &str, message: String) -> LoginJob {
+        LoginJob {
+            account_id: acc.id.clone(),
+            label: acc.label.clone(),
+            provider: acc.provider,
+            status: status.to_string(),
+            message,
+            url: None,
+            seq,
+            task: None,
+        }
+    }
+}
+
+/// How long a browser sign-in may take before the CLI waiting for it is stopped.
+const SIGN_IN_SECONDS: u64 = 180;
 
 #[derive(Debug, Deserialize)]
 struct ConnectRequest {
@@ -699,74 +727,155 @@ impl Embedded {
     }
 }
 
+/// Starts a browser sign-in for `acc` with its own CLI and returns at once; `/api/login-status`
+/// says how it goes. A sign-in already waiting for the same account is stopped first, so asking
+/// again always opens the browser again.
 async fn spawn_browser_oauth_login(state: Arc<ServerState>, acc: AccountConfig) -> LoginJob {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let mut jobs = state.login_jobs.write().await;
+    if let Some(task) = jobs.get(&acc.id).and_then(|j| j.task.as_ref()) {
+        task.abort();
+    }
+
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        let acc = acc.clone();
+        async move {
+            let outcome: Result<String> = match acc.provider {
+                Provider::Claude => run_claude_oauth_bg(&state, &acc, seq).await,
+                Provider::Codex => run_codex_oauth_bg(&state, &acc, seq).await,
+                Provider::Agy => Err(anyhow::anyhow!(
+                    "Antigravity signs in from its own CLI: run `agy` once in a terminal."
+                )),
+                Provider::Api | Provider::Local => Err(anyhow::anyhow!(
+                    "api and local accounts have no sign-in: their usage comes from log sources."
+                )),
+            };
+            let ended = match outcome {
+                Ok(msg) => {
+                    // Read at once, so the page shows the new login without waiting for the poll.
+                    let accounts = state.config.read().await.accounts.clone();
+                    state.take_reading(accounts, true).await;
+                    LoginJob::ended(&acc, seq, "succeeded", msg)
+                }
+                Err(err) => LoginJob::ended(&acc, seq, "failed", err.to_string()),
+            };
+            let mut jobs = state.login_jobs.write().await;
+            if jobs.get(&acc.id).is_some_and(|j| j.seq == seq) {
+                jobs.insert(acc.id.clone(), ended);
+            }
+        }
+    });
+
     let initial = LoginJob {
         account_id: acc.id.clone(),
         label: acc.label.clone(),
         provider: acc.provider,
         status: "running".to_string(),
-        message: format!(
-            "Opening browser OAuth for {} — click Authorize in the browser tab that opens…",
-            acc.label
-        ),
+        message: "Waiting for you to approve the sign-in in your browser.".to_string(),
+        url: None,
+        seq,
+        task: Some(task.abort_handle()),
     };
-    state
-        .login_jobs
-        .write()
-        .await
-        .insert(acc.id.clone(), initial.clone());
-
-    tokio::spawn(async move {
-        let outcome: Result<String> = match acc.provider {
-            Provider::Claude => run_claude_oauth_bg(&acc).await,
-            Provider::Codex => run_codex_oauth_bg(&acc).await,
-            Provider::Agy => {
-                Err(anyhow::anyhow!(
-                    "AGY sign-in is interactive — run `agy` once in a terminal to complete Google OAuth."
-                ))
-            }
-            Provider::Api | Provider::Local => Err(anyhow::anyhow!(
-                "api and local accounts have no sign-in: their usage comes from raw log sources."
-            )),
-        };
-
-        match outcome {
-            Ok(msg) => {
-                // Immediately refresh live report so new email/status appears in UI
-                let accounts = state.config.read().await.accounts.clone();
-                state.take_reading(accounts, true).await;
-                state.login_jobs.write().await.insert(
-                    acc.id.clone(),
-                    LoginJob {
-                        account_id: acc.id.clone(),
-                        label: acc.label.clone(),
-                        provider: acc.provider,
-                        status: "succeeded".to_string(),
-                        message: msg,
-                    },
-                );
-            }
-            Err(err) => {
-                state.login_jobs.write().await.insert(
-                    acc.id.clone(),
-                    LoginJob {
-                        account_id: acc.id.clone(),
-                        label: acc.label.clone(),
-                        provider: acc.provider,
-                        status: "failed".to_string(),
-                        message: err.to_string(),
-                    },
-                );
-            }
-        }
-    });
-
+    jobs.insert(acc.id.clone(), initial.clone());
     initial
 }
 
-async fn run_claude_oauth_bg(acc: &AccountConfig) -> Result<String> {
-    let bin = resolve_binary("claude", acc.cli_path.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("`claude` CLI not found in PATH or ~/.local/bin"))?;
+/// The first https address in what a CLI has printed so far, once it is whole (something follows
+/// it). CLIs wrap the address in terminal link codes, so it ends at any control character.
+fn sign_in_page(printed: &str) -> Option<String> {
+    let from = printed.find("https://")?;
+    let rest = &printed[from..];
+    let end = rest.find(|c: char| c.is_whitespace() || c.is_control())?;
+    let url = &rest[..end];
+    (url.len() > "https://".len() && url.len() <= 4096).then(|| url.to_string())
+}
+
+/// A CLI's last word, for a sign-in that failed: its last line that says anything, without
+/// terminal codes, cut to a sentence's length.
+fn last_line(printed: &str) -> Option<String> {
+    printed.lines().rev().find_map(|l| {
+        let clean: String = l.chars().filter(|c| !c.is_control()).collect();
+        let clean = clean.trim();
+        (!clean.is_empty()).then(|| clean.chars().take(240).collect())
+    })
+}
+
+/// Reads one of the CLI's streams to its end. The first sign-in page seen is put on the job.
+async fn read_sign_in_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    state: &ServerState,
+    account_id: &str,
+    seq: u64,
+) -> String {
+    let Some(mut stream) = stream else { return String::new() };
+    let (mut all, mut chunk, mut found) = (Vec::new(), [0u8; 4096], false);
+    while let Ok(n) = stream.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if all.len() < 256 * 1024 {
+            all.extend_from_slice(&chunk[..n]);
+        }
+        if !found {
+            if let Some(url) = sign_in_page(&String::from_utf8_lossy(&all)) {
+                found = true;
+                if let Some(job) = state.login_jobs.write().await.get_mut(account_id) {
+                    if job.seq == seq && job.status == "running" {
+                        job.url = Some(url);
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&all).into_owned()
+}
+
+/// Runs a CLI's browser sign-in to its end. `Ok` when the CLI says it signed in; otherwise the
+/// reason in one sentence. The CLI is stopped when the time is up or the sign-in is replaced.
+async fn run_sign_in(
+    mut cmd: tokio::process::Command,
+    cli: &str,
+    state: &ServerState,
+    account_id: &str,
+    seq: u64,
+) -> Result<()> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("drawdown could not start {cli} ({e})."))?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let finished = tokio::time::timeout(Duration::from_secs(SIGN_IN_SECONDS), async {
+        let (out, err) = tokio::join!(
+            read_sign_in_stream(stdout, state, account_id, seq),
+            read_sign_in_stream(stderr, state, account_id, seq),
+        );
+        (child.wait().await, out, err)
+    })
+    .await;
+    match finished {
+        Err(_) => Err(anyhow::anyhow!(
+            "The sign-in was not finished within {} minutes, so it was stopped.",
+            SIGN_IN_SECONDS / 60
+        )),
+        Ok((Ok(status), _, _)) if status.success() => Ok(()),
+        Ok((Ok(_), out, err)) => Err(match last_line(&err).or_else(|| last_line(&out)) {
+            Some(said) => anyhow::anyhow!("{cli} did not finish the sign-in. It said: {said}"),
+            None => anyhow::anyhow!("{cli} did not finish the sign-in, and did not say why."),
+        }),
+        Ok((Err(e), _, _)) => Err(anyhow::anyhow!("drawdown lost track of {cli} ({e}).")),
+    }
+}
+
+async fn run_claude_oauth_bg(state: &ServerState, acc: &AccountConfig, seq: u64) -> Result<String> {
+    let bin = resolve_binary("claude", acc.cli_path.as_deref()).ok_or_else(|| {
+        anyhow::anyhow!("drawdown could not find the claude command on PATH or in ~/.local/bin.")
+    })?;
     let (claude_dir, explicit_dir) = claude::resolve_claude_profile(acc);
     fs::create_dir_all(&claude_dir)?;
 
@@ -781,12 +890,7 @@ async fn run_claude_oauth_bg(acc: &AccountConfig) -> Result<String> {
             cmd.args(["--email", ident]);
         }
     }
-    cmd.env_remove("ANTHROPIC_API_KEY")
-        .env_remove("ANTHROPIC_AUTH_TOKEN")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
+    cmd.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
     match explicit_dir {
         Some(dir) => {
             cmd.env("CLAUDE_CONFIG_DIR", dir);
@@ -799,40 +903,18 @@ async fn run_claude_oauth_bg(acc: &AccountConfig) -> Result<String> {
         cmd.env(k, v);
     }
 
-    let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("Timed out after 3 minutes waiting for browser OAuth."))??;
-
-    if out.status.success() {
-        Ok(format!(
-            "Signed into {} via Anthropic OAuth & wired live quota hook.",
-            acc.label
-        ))
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let detail = stderr
-            .lines()
-            .chain(stdout.lines())
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("OAuth login did not complete");
-        Err(anyhow::anyhow!("Claude OAuth failed: {detail}"))
-    }
+    run_sign_in(cmd, "Claude Code", state, &acc.id, seq).await?;
+    Ok(format!("Signed in to {}.", acc.label))
 }
 
-async fn run_codex_oauth_bg(acc: &AccountConfig) -> Result<String> {
+async fn run_codex_oauth_bg(state: &ServerState, acc: &AccountConfig, seq: u64) -> Result<String> {
     let bin = resolve_binary("codex", acc.cli_path.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("`codex` CLI not found"))?;
+        .ok_or_else(|| anyhow::anyhow!("drawdown could not find the codex command on PATH."))?;
     let codex_home = codex::resolve_codex_home(acc);
     fs::create_dir_all(&codex_home)?;
 
     let mut cmd = tokio::process::Command::new(&bin);
-    cmd.arg("login")
-        .env("CODEX_HOME", &codex_home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.arg("login").env("CODEX_HOME", &codex_home);
     if let Some(dir) = &acc.profile_dir {
         let p = expand_tilde(dir);
         let _ = fs::create_dir_all(&p);
@@ -841,21 +923,8 @@ async fn run_codex_oauth_bg(acc: &AccountConfig) -> Result<String> {
         cmd.env(k, v);
     }
 
-    let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("Timed out after 3 minutes waiting for Codex browser OAuth."))??;
-
-    if out.status.success() {
-        Ok(format!("Signed into {} via OpenAI OAuth.", acc.label))
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail = stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("Codex OAuth login did not complete");
-        Err(anyhow::anyhow!("Codex OAuth failed: {detail}"))
-    }
+    run_sign_in(cmd, "Codex", state, &acc.id, seq).await?;
+    Ok(format!("Signed in to {}.", acc.label))
 }
 
 fn build_csv(report: &DrawdownReport) -> String {
@@ -1092,6 +1161,119 @@ mod embedded_tests {
         // Only the method each route takes.
         assert_eq!(f.server.answer("POST", "/api/report", b"").status, 404);
         assert_eq!(f.reader.asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_sign_in_page_is_read_out_of_what_a_cli_prints() {
+        // Claude Code wraps the address in terminal link codes and repeats it as the link's text.
+        let printed = "Opening browser to sign in\nIf the browser didn't open, visit:\n\u{1b}]8;;https://claude.ai/oauth/authorize?code=true&state=abc\u{7}https://claude.ai/oauth/authorize?code=true&state=abc\u{1b}]8;;\u{7}\nPaste code here if prompted > ";
+        assert_eq!(sign_in_page(printed).as_deref(), Some("https://claude.ai/oauth/authorize?code=true&state=abc"));
+        // Half an address is not offered: it may still be arriving.
+        assert_eq!(sign_in_page("visit: https://auth.openai.com/oauth/auth"), None);
+        assert_eq!(sign_in_page("visit: https://auth.openai.com/oauth/auth\n").as_deref(), Some("https://auth.openai.com/oauth/auth"));
+        assert_eq!(sign_in_page("visit http://plain.example/ now"), None);
+        assert_eq!(sign_in_page("https:// "), None);
+
+        assert_eq!(last_line("one\n\u{1b}[31mLogin failed\u{1b}[0m \n\n").as_deref(), Some("[31mLogin failed[0m"));
+        assert_eq!(last_line(" \n"), None);
+    }
+
+    /// A stand-in for a provider's CLI. It prints a sign-in page the way Claude Code does, then
+    /// waits for a file named `answer` beside it: "yes" signs in, anything else is refused.
+    /// While it waits it keeps adding to a file named after its process id.
+    #[cfg(unix)]
+    fn stand_in_cli(dir: &std::path::Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("stand-in-cli");
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+dir="$(dirname "$0")"
+echo "$$" >> "$dir/started"
+printf 'Opening browser to sign in\nIf the browser did not open, visit:\n\033]8;;https://sign-in.example/authorize?code=abc\007https://sign-in.example/authorize?code=abc\033]8;;\007\nPaste code here if prompted > '
+while [ ! -f "$dir/answer" ]; do echo . >> "$dir/alive-$$"; sleep 0.05; done
+if [ "$(cat "$dir/answer")" = yes ]; then exit 0; fi
+echo "Login failed: the code was refused" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_offers_the_page_the_cli_printed_and_asking_again_replaces_it() {
+        let f = fixture("sign-in", None);
+        let dir = f.config_path.parent().unwrap().to_path_buf();
+        let cli = stand_in_cli(&dir);
+        let body = serde_json::json!({
+            "id": "claude-b", "provider": "claude", "label": "Second",
+            "cli_path": cli, "profile_dir": dir.join("profile"),
+        });
+        assert_eq!(f.server.answer("POST", "/api/accounts", body.to_string().as_bytes()).status, 200);
+        let asked_before = f.reader.asked.load(Ordering::SeqCst);
+
+        let job_of = |f: &Fixture| -> serde_json::Value {
+            let jobs = json(&f.server.answer("GET", "/api/login-status", b""));
+            jobs.as_array().unwrap().iter().find(|j| j["account_id"] == "claude-b").cloned().unwrap()
+        };
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            for _ in 0..400 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("timed out waiting until {what}");
+        };
+        let started = || fs::read_to_string(dir.join("started")).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+
+        // The sign-in starts, and says so at once.
+        let first = f.server.answer("POST", "/api/accounts/claude-b/login", b"");
+        assert_eq!(first.status, 200);
+        let first = json(&first);
+        assert_eq!(first["status"], "running");
+        assert_eq!(first["message"], "Waiting for you to approve the sign-in in your browser.");
+        // The page the CLI printed is offered, without the terminal codes around it.
+        until("the sign-in page is offered", &|| job_of(&f)["url"].is_string());
+        assert_eq!(job_of(&f)["url"], "https://sign-in.example/authorize?code=abc");
+
+        // Asking again stops the CLI that was waiting and starts another.
+        assert_eq!(json(&f.server.answer("POST", "/api/accounts/claude-b/login", b""))["status"], "running");
+        until("the second CLI starts", &|| started().len() == 2);
+        // Each stand-in adds to a file of its own for as long as it waits.
+        let beats = |pid: &str| fs::metadata(dir.join(format!("alive-{pid}"))).map(|m| m.len()).unwrap_or(0);
+        let (old, new) = (started()[0].clone(), started()[1].clone());
+        until("the first CLI is stopped", &|| {
+            let before = beats(&old);
+            std::thread::sleep(Duration::from_millis(300));
+            beats(&old) == before
+        });
+        let before = beats(&new);
+        until("the second CLI is seen waiting", &|| beats(&new) > before);
+        assert_eq!(job_of(&f)["status"], "running");
+
+        // A sign-in the CLI refuses ends with what the CLI said, and no page to open.
+        fs::write(dir.join("answer"), "no").unwrap();
+        until("the sign-in fails", &|| job_of(&f)["status"] == "failed");
+        let failed = job_of(&f);
+        assert_eq!(failed["message"], "Claude Code did not finish the sign-in. It said: Login failed: the code was refused");
+        assert!(failed.get("url").is_none(), "{failed}");
+        assert_eq!(f.reader.asked.load(Ordering::SeqCst), asked_before);
+
+        // One that goes through is followed by a reading.
+        fs::write(dir.join("answer"), "yes").unwrap();
+        assert_eq!(f.server.answer("POST", "/api/accounts/claude-b/login", b"").status, 200);
+        until("the sign-in succeeds", &|| job_of(&f)["status"] == "succeeded");
+        assert_eq!(job_of(&f)["message"], "Signed in to Second.");
+        assert_eq!(f.reader.asked.load(Ordering::SeqCst), asked_before + 1);
+        // Nothing the CLI printed, and no part of the job's bookkeeping, is in the answer.
+        let raw = String::from_utf8_lossy(&f.server.answer("GET", "/api/login-status", b"").body).into_owned();
+        assert!(!raw.contains("seq") && !raw.contains("task") && !raw.contains("Paste code"), "{raw}");
+
+        assert_eq!(f.server.answer("POST", "/api/accounts/nobody/login", b"").status, 404);
     }
 
     #[test]

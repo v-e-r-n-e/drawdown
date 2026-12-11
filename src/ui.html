@@ -189,7 +189,7 @@
   .stamp { font: 400 12.5px/1 var(--mono); color: var(--ink-3); margin-right: 8px; white-space: nowrap; }
   .stamp.is-bad { color: var(--crit); }
 
-  #jobs:not(:empty) { border-bottom: 1px solid var(--rule); }
+  #jobs:not(:empty) { position: sticky; top: 0; z-index: 5; background: var(--ground); border-bottom: 1px solid var(--rule); }
   .job {
     display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
     padding: 12px var(--col-pad);
@@ -602,6 +602,8 @@
   .acct-more dt { color: var(--ink-3); }
   .acct-more dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   .acct-more dd a { color: var(--level); }
+  .acct-more .dd-act { display: grid; gap: 10px; justify-items: start; }
+  .acct-more .dd-act span { font-family: var(--sans); font-size: 14px; color: var(--ink-2); overflow-wrap: break-word; }
   .acct-more code { background: var(--ground); }
   .msgs { display: grid; gap: 12px; align-content: start; font-size: 14.5px; line-height: 1.5; }
   .msg { padding-left: 14px; border-left: 1px solid var(--rule-2); color: var(--ink-2); text-wrap: pretty; }
@@ -2824,6 +2826,9 @@ function viewAccounts(r) {
       else if (!tokens30 && prov !== 'agy' && !isMetered(s)) msgs.push(`<p class="msg">No sessions logged in ${esc(a.profile_dir || 'the default profile')} in the last 30 days. Usage only counts sessions run from this profile folder.</p>`);
       const lowest = (s.buckets || []).length ? Math.min(...s.buckets.map(b => b.remaining_percent)) : null;
       const says = saysText(s);
+      // A login that works needs no button on its row: signing in again is kept with the details.
+      const signedIn = canSignIn(s) && ['live_oauth', 'local_and_hook', 'local_only', 'error'].includes(s.auth_status);
+      const who = a.account_identifier || s.detected_identity || '';
       const sub = identOf(s) ? esc(identOf(s)) : isMetered(s) ? esc(claimText(a)) : s.account.provider === 'agy' ? (isLive(s) ? 'Signed in with Google' : 'Not signed in') : 'No email detected';
       // API and local accounts: read-only, from the settings file and the log sources.
       const m30 = s.usage?.last_30d || {}, low = lowBalanceOf(a);
@@ -2851,6 +2856,7 @@ function viewAccounts(r) {
             ${prov !== 'agy' && a.profile_dir ? `<dt>Start a session</dt><dd><code data-copy="drawdown run ${esc(id)}" title="Copy">drawdown run ${esc(id)}</code></dd>` : ''}
             <dt>Account ID</dt><dd><code>${esc(id)}</code></dd>
             ${a.notes ? `<dt>Notes</dt><dd>${esc(a.notes)}</dd>` : ''}
+            ${signedIn ? `<dt>Login</dt><dd class="dd-act"><span>Signed in${who ? ` as ${esc(who)}` : ''}. Sign in again only to renew a login that stopped working, or to put a different login in this profile.</span><button class="btn small" data-act="login" data-id="${esc(id)}">${signingIn(id) ? 'Open browser again' : 'Sign in again'}</button></dd>` : ''}
           </dl>
           <div class="msgs">${msgs.join('') || '<p class="msg">Nothing needs doing.</p>'}</div>
         </div>`;
@@ -2861,7 +2867,7 @@ function viewAccounts(r) {
           <div class="acct-cost">${esc(cost)}${bill ? `<span class="sub">${esc(bill)}</span>` : ''}</div>
           <div class="acct-state"><span class="state is-${tone}">${esc(label)}</span></div>
           <div class="acct-actions">
-            ${canSignIn(s) ? `<button class="btn small${s.auth_status === 'needs_auth' ? ' solid' : ''}" data-act="login" data-id="${esc(id)}">${isLive(s) ? 'Sign in again' : 'Sign in'}</button>` : ''}
+            ${canSignIn(s) && s.auth_status === 'needs_auth' ? `<button class="btn small solid" data-act="login" data-id="${esc(id)}">${signingIn(id) ? 'Open browser again' : 'Sign in'}</button>` : ''}
             ${isMetered(s) ? '' : `<button class="btn small" data-act="edit" data-id="${esc(id)}">Edit</button>`}
           </div>
         </div>${says ? `<p class="acct-says">${says}</p>` : ''}${more}
@@ -3265,11 +3271,22 @@ async function refreshNow() {
 
 /* ------------------------------------------------------------ sign-in jobs */
 let jobTimer = null, dismissed = new Set();
+const signingIn = id => (S.jobs || []).some(j => j.account_id === id && j.status === 'running');
 function renderJobs(jobs) {
-  $('#jobs').innerHTML = (jobs || []).filter(j => !dismissed.has(j.account_id + j.status)).map(j => `<div class="job is-${esc(j.status)}">
-      <span><strong>${esc(j.label || j.account_id)}.</strong> ${esc(String(j.message || '').replace(/\s+—\s+/g, '. '))}</span>
-      ${j.status === 'running' ? 'Waiting for the browser…' : `<button class="btn small" data-act="dismiss-job" data-key="${esc(j.account_id + j.status)}">Dismiss</button>`}
-    </div>`).join('');
+  const before = (S.jobs || []).filter(j => j.status === 'running').map(j => j.account_id).join();
+  S.jobs = jobs || [];
+  $('#jobs').innerHTML = S.jobs.filter(j => !dismissed.has(j.account_id + j.status)).map(j => {
+    const known = S.report?.accounts.some(s => s.account.id === j.account_id);
+    const more = j.status === 'running'
+      ? (j.url ? ` If no browser tab opened, <a href="${esc(j.url)}" target="_blank" rel="noopener">open the sign-in page</a>.` : '')
+      : j.status === 'failed' && known ? ` You can also sign in from a terminal: <code data-copy="drawdown auth login ${esc(j.account_id)}" title="Copy">drawdown auth login ${esc(j.account_id)}</code>` : '';
+    return `<div class="job is-${esc(j.status)}">
+      <span><strong>${esc(j.label || j.account_id)}.</strong> ${esc(String(j.message || '').trim().replace(/([^.!?])$/, '$1.'))}${more}</span>
+      ${j.status === 'running' ? '' : `<button class="btn small" data-act="dismiss-job" data-key="${esc(j.account_id + j.status)}">Dismiss</button>`}
+    </div>`;
+  }).join('');
+  // The account's own row says a sign-in is waiting, so redraw when that changes.
+  if (before !== S.jobs.filter(j => j.status === 'running').map(j => j.account_id).join() && S.report && !document.querySelector('dialog[open]')) render();
 }
 function pollJobs() {
   clearInterval(jobTimer);
@@ -3284,9 +3301,9 @@ function pollJobs() {
 async function startLogin(url, body) {
   try {
     const job = await getJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
-    dismissed.clear(); renderJobs([job]); pollJobs();
+    dismissed.clear(); renderJobs([...(S.jobs || []).filter(j => j.account_id !== job.account_id), job]); pollJobs();
   } catch (e) {
-    renderJobs([{ account_id: 'x', label: 'Sign-in', status: 'failed', message: e.message }]);
+    renderJobs([...(S.jobs || []).filter(j => j.account_id !== 'x'), { account_id: 'x', label: 'Sign-in', status: 'failed', message: e.message }]);
   }
 }
 

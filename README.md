@@ -335,4 +335,4 @@ The report carries this as `claude_shared_profile` (`active_account_id`, `tracki
 
 MIT
 
-The dashboard's typeface, Sofia Sans, is embedded from `src/fonts/` under the SIL Open Font License 1.1 (`src/fonts/OFL.txt`).
+The dashboard's typefaces, IBM Plex Mono, IBM Plex Sans and Saira Semi Condensed, are embedded from `src/fonts/` under the SIL Open Font License 1.1 (`src/fonts/OFL.txt`).

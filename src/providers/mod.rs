@@ -146,7 +146,8 @@ pub async fn collect_all(accounts: &[AccountConfig], config_path: &Path) -> Draw
     let fetched = connectors.await.unwrap_or_default();
     crate::connectors::attach(&mut snapshots, &fetched);
 
-    let today = Utc::now().date_naive();
+    // The local date the usage figures' today and month are drawn on (`crate::calendar`).
+    let today = crate::calendar::local_date(crate::ledger::reading_time());
     let totals = compute_totals_on_date(&mut snapshots, today);
 
     // Usage by project and session, and the ledger's history; empty when the ledger is off.
@@ -675,7 +676,8 @@ pub fn compute_totals_on_date(snapshots: &mut [AccountSnapshot], today: NaiveDat
             usage_charges_mtd_usd: usage_charges_mtd,
             usage_charges_projected_usd: usage_charges_projected,
             usage_charges_basis,
-            usage_charges_reported_usd: crate::connectors::month_charges(snapshots, today),
+            // The providers report the UTC month, not the local one `today` is in.
+            usage_charges_reported_usd: crate::connectors::month_charges(snapshots, Utc::now()),
         },
         token_spend: global_token_spend,
         by_provider,

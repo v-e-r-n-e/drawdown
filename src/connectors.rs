@@ -1231,9 +1231,10 @@ fn attach_with(snapshots: &mut [AccountSnapshot], fetched: &[Fetched], logs: &Lo
 
 /// This month's usage charges by the providers' own figures: the sum of `spend_usd` over the
 /// `api` accounts billed for usage that ask their provider, when every one of them reported a
-/// figure for this calendar month (UTC). None when there are none, or any one did not.
-pub fn month_charges(snapshots: &[AccountSnapshot], today: NaiveDate) -> Option<f64> {
-    let first = today.with_day(1)?.format("%Y-%m-%d").to_string();
+/// figure for the calendar month (UTC) that holds `now`. None when there are none, or any one did
+/// not. An instant, not a date, so the local date the rest of the report uses cannot slip in.
+pub fn month_charges(snapshots: &[AccountSnapshot], now: DateTime<Utc>) -> Option<f64> {
+    let first = utc_date(now.timestamp_millis()).with_day(1)?.format("%Y-%m-%d").to_string();
     let mut total = 0.0;
     let mut any = false;
     for s in snapshots {
@@ -1685,7 +1686,7 @@ llamacpp:tokens_predicted_total 90\n";
 
     #[test]
     fn the_months_reported_usage_charges_need_every_connected_account_to_report_this_month() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let today = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
         let or = account(serde_json::json!({"id": "or", "provider": "api", "label": "OR", "service": "openrouter", "api_key_env": "K", "billing_cycle": "pay_as_you_go"}));
         let fw = account(serde_json::json!({"id": "fw", "provider": "api", "label": "FW", "service": "fireworks", "api_key_env": "K2", "billing_cycle": "pay_as_you_go"}));
         let plain = account(serde_json::json!({"id": "an", "provider": "api", "label": "AN", "service": "anthropic", "billing_cycle": "pay_as_you_go"}));
@@ -1701,6 +1702,12 @@ llamacpp:tokens_predicted_total 90\n";
         assert_eq!(month_charges(&[snap_with(or.clone(), old)], today), None);
         // No connected account: absent.
         assert_eq!(month_charges(&[snap_with(plain, None)], today), None);
+        // The providers' month is UTC: at 01:00 UTC on 1 December (still 30 November west of
+        // Greenwich) December's figure is this month's, and November's is not.
+        let dec1 = Utc.with_ymd_and_hms(2026, 12, 1, 1, 0, 0).unwrap();
+        assert_eq!(month_charges(&[snap_with(or.clone(), month(58.73))], dec1), Some(58.73));
+        let nov = Some(Reported { spend_since: Some("2026-11-01".into()), ..month(5.0).unwrap() });
+        assert_eq!(month_charges(&[snap_with(or, nov)], dec1), None);
     }
 
     /* ------------------------------------------- end to end, on this machine */

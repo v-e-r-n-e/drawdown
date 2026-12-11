@@ -31,7 +31,9 @@ midnight, or, where the clocks jump forward over midnight, the first local time 
 midnight happens twice, the first of them. So a day on which the clocks change is 23 or 25 hours
 long, and every turn falls in exactly one day: the one whose span holds the turn's time. Logs
 store times in UTC; only the grouping into days is local. Move to another time zone and every
-record is worked out again in the new one.
+record is worked out again in the new one. The rest of the report (today, this month, the days of
+the usage charts, the history by month) uses the same local days (`src/calendar.rs`), so records'
+today and the report's today are always the same date.
 
 **Today.** The local day that holds the moment of the reading. Turns stamped after that moment (a
 clock set wrong somewhere) are left out until their time comes.

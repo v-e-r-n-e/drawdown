@@ -304,7 +304,7 @@ pub struct UsageSummary {
     /// 30-day breakdown by model name
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_model_30d: BTreeMap<String, TokenMetrics>,
-    /// Daily totals over the last 30 days keyed by YYYY-MM-DD
+    /// Daily totals over the last 30 days keyed by YYYY-MM-DD, local days (`crate::calendar`)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_day_30d: BTreeMap<String, TokenMetrics>,
     /// Source description ("~/.claude/projects", "~/.codex/sessions", etc.)
@@ -719,13 +719,13 @@ pub struct LedgerTotals {
     pub total_tokens: u64,
     pub turns: u64,
     pub api_rate_usd: f64,
-    /// Calendar months (UTC), oldest first
+    /// Calendar months on the local calendar (`crate::calendar`), oldest first
     pub by_month: Vec<MonthUsage>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MonthUsage {
-    /// "YYYY-MM", UTC
+    /// "YYYY-MM", a local month
     pub month: String,
     pub total_tokens: u64,
     pub turns: u64,

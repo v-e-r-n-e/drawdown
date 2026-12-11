@@ -7,6 +7,7 @@
 //! alerts.jsonl, which feeds `drawdown alerts` and the dashboards. When drawdown first sees a limit
 //! it announces nothing that was already true, except that the limit is spent or running out.
 
+use crate::calendar::{self, Calendar, Days};
 use crate::config::data_dir;
 use crate::insight::{
     all_limits, commas, countdown, limit_name, pace_sentence, pct, real_accounts, usd, when, win_ms,
@@ -14,7 +15,7 @@ use crate::insight::{
 };
 use crate::model::{AccountSnapshot, DrawdownReport, Provider};
 use crate::route::Routing;
-use chrono::{Duration, NaiveTime, SecondsFormat, TimeZone, Utc};
+use chrono::{Duration, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -241,6 +242,10 @@ pub struct UsageState {
     /// Extra-usage alerts already raised, by window.
     #[serde(default)]
     pub fired: BTreeSet<String>,
+    /// The calendar `days` are keyed on: a local date and the instant (milliseconds) it began.
+    /// None for days counted before December 2026, which were UTC days.
+    #[serde(default)]
+    pub days_on: Option<(String, i64)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -405,7 +410,8 @@ fn expiring(x: &Limit, s: &AlertSettings, account_has_main: bool, now: i64) -> b
         && x.b.remaining_percent >= s.expiring_min_left_pct
 }
 
-/// Everything one evaluation raised. Pure: no files, no clock, no notifications.
+/// Everything one evaluation raised. Pure: no files, no clock, no notifications. Days (renewal
+/// dates, once-a-day alerts) are the machine's local days; `evaluate_on` takes another calendar.
 pub fn evaluate(
     report: &DrawdownReport,
     s: &AlertSettings,
@@ -413,6 +419,23 @@ pub fn evaluate(
     routing: Option<&Routing>,
     now: i64,
 ) -> Vec<AlertRecord> {
+    evaluate_on(crate::calendar::machine(), report, s, state, routing, now)
+}
+
+/// `evaluate`, with days on the calendar `cal`.
+pub fn evaluate_on<C: Calendar + ?Sized>(
+    cal: &C,
+    report: &DrawdownReport,
+    s: &AlertSettings,
+    state: &mut AlertState,
+    routing: Option<&Routing>,
+    now: i64,
+) -> Vec<AlertRecord> {
+    let mut days = Days::new(cal);
+    let today = days.date_at(Utc.timestamp_millis_opt(now).single().unwrap_or_else(Utc::now));
+    // The day-by-day counts the extra-usage check compares are keyed by local day; this says on
+    // which calendar (see `UsageState::days_on`).
+    let days_on = Some((today.format("%Y-%m-%d").to_string(), days.start(calendar::day_number(today)) / 1000));
     let first_run = state.last_at.is_none();
     let mut out: Vec<AlertRecord> = Vec::new();
     let mut emit = |kind: AlertKind, account: &str, x: Option<&Limit>, title: String, body: String| {
@@ -546,7 +569,17 @@ pub fn evaluate(
         // Shared-profile usage is split by which login was active, and a change of login is only
         // noticed at the next reading: turns between the two may sit under the wrong account.
         let unreliable = login_changed && snap.account.provider == Provider::Claude;
-        let (next, finding) = detect_extra(prev.as_ref(), snap, &mine, unreliable, s.extra_usage_min_turns, now);
+        // Days counted on another calendar (another time zone, or the UTC days drawdown counted
+        // before December 2026) do not line up with today's: nothing is compared across them.
+        let moved = prev.as_ref().is_some_and(|p| {
+            p.days_on.as_ref().and_then(|(d, ms)| {
+                let d = NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?;
+                Some(days.start(calendar::day_number(d)) / 1000 == *ms)
+            }) != Some(true)
+        });
+        let (mut next, finding) =
+            detect_extra(prev.as_ref(), snap, &mine, unreliable || moved, s.extra_usage_min_turns, now, &today);
+        next.days_on = days_on.clone();
         state.usage.insert(snap.account.id.clone(), next);
         if let Some(f) = finding {
             emit(AlertKind::ExtraUsage, &snap.account.id, f.limit, f.title, f.body);
@@ -554,8 +587,7 @@ pub fn evaluate(
     }
     state.shared_active = active;
 
-    // Renewals.
-    let today = Utc.timestamp_millis_opt(now).single().map(|d| d.date_naive()).unwrap_or_default();
+    // Renewals, counted from the local date, as `days_until` is.
     for r in &report.totals.projection.upcoming_renewals {
         let date = (today + Duration::days(r.days_until)).format("%Y-%m-%d").to_string();
         let near = (0..=s.renewal_days).contains(&r.days_until);
@@ -721,6 +753,7 @@ pub fn detect_extra<'a>(
     unreliable: bool,
     min_turns: u64,
     now: i64,
+    today: &NaiveDate,
 ) -> (UsageState, Option<ExtraFinding<'a>>) {
     let (days, models) = counters(snap);
     let credits: BTreeMap<String, f64> = snap
@@ -734,17 +767,18 @@ pub fn detect_extra<'a>(
         .filter(|x| x.status == Status::Spent)
         .map(|x| (x.b.id.clone(), x.pace.map(|p| p.reset)))
         .collect();
-    let mut next = UsageState { at: now, days, models, credits, spent, run: None, fired: BTreeSet::new() };
+    let mut next = UsageState { at: now, days, models, credits, spent, run: None, fired: BTreeSet::new(), days_on: None };
     let Some(prev) = prev else {
         return (next, None);
     };
-    // Only today's credit alerts and windows from the last week still matter.
-    let today = format!(":{}", Utc.timestamp_millis_opt(now).single().map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default());
+    // Only today's credit alerts (today on the local calendar) and windows from the last week
+    // still matter.
+    let today_suffix = format!(":{}", today.format("%Y-%m-%d"));
     next.fired = prev
         .fired
         .iter()
         .filter(|f| match f.strip_prefix("credits:") {
-            Some(rest) => rest.ends_with(&today),
+            Some(rest) => rest.ends_with(&today_suffix),
             None => f
                 .rsplit_once('@')
                 .and_then(|(_, m)| m.parse::<i64>().ok())
@@ -777,7 +811,7 @@ pub fn detect_extra<'a>(
         (Some(x), _) => (x, added_by_day(&prev.days, &next.days), None),
         (None, Some((x, w))) => (x, added_for_family(&prev.models, &next.models, &w), Some(w)),
         (None, None) => {
-            return credit_finding(prev, next, snap, now);
+            return credit_finding(prev, next, snap, today);
         }
     };
     let window = format!("{}@{}", limit.b.id, limit.pace.map(|p| p.reset / MIN).unwrap_or(0));
@@ -806,13 +840,13 @@ pub fn detect_extra<'a>(
         );
         return (next, Some(ExtraFinding { limit: Some(limit), title: format!("{label} may be billing extra usage"), body }));
     }
-    let (next, credit) = credit_finding(prev, next, snap, now);
+    let (next, credit) = credit_finding(prev, next, snap, today);
     (next, credit)
 }
 
 /// A live credit or extra-usage balance that fell since the last reading.
-fn credit_finding<'a>(prev: &UsageState, mut next: UsageState, snap: &AccountSnapshot, now: i64) -> (UsageState, Option<ExtraFinding<'a>>) {
-    let day = Utc.timestamp_millis_opt(now).single().map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+fn credit_finding<'a>(prev: &UsageState, mut next: UsageState, snap: &AccountSnapshot, today: &NaiveDate) -> (UsageState, Option<ExtraFinding<'a>>) {
+    let day = today.format("%Y-%m-%d");
     for c in snap.credits.iter().filter(|c| c.source != "manual" && !c.unlimited) {
         let id = format!("{}:{}", c.source, c.label.as_deref().unwrap_or(&c.unit));
         let Some(before) = prev.credits.get(&id).copied() else {
@@ -910,6 +944,11 @@ mod tests {
     use super::*;
     use crate::model::{CreditBalance, TokenMetrics};
     use crate::route::tests::{account, bucket, report, H, NOW};
+
+    /// The tests count days in UTC, named here, so they read the same on every machine.
+    fn evaluate(report: &DrawdownReport, s: &AlertSettings, state: &mut AlertState, routing: Option<&Routing>, now: i64) -> Vec<AlertRecord> {
+        evaluate_on(&Utc, report, s, state, routing, now)
+    }
 
     fn usage_day(snap: &mut AccountSnapshot, day: &str, model: &str, tokens: u64, turns: u64) {
         let m = TokenMetrics { total_tokens: tokens, turns, ..Default::default() };
@@ -1166,6 +1205,34 @@ mod tests {
         evaluate(&report(vec![a.clone()]), &s, &mut st, None, NOW);
         a.usage.by_day_30d.remove("2026-11-10");
         assert!(evaluate(&report(vec![a]), &s, &mut st, None, NOW + 2 * min).is_empty());
+
+        // 6. The days were counted on another calendar: the same turns grouped into other days
+        //    are not new. NOW is 01:33 UTC on 30 November, 20:33 on the 29th five hours behind.
+        use crate::calendar::test_zones::Minus5;
+        let spent = |days: &[(&str, u64, u64)]| {
+            let mut a = account("a", Provider::Claude, vec![bucket("claude-7d", "Claude", "weekly", 0.0, Some(2 * 24 * H))]);
+            for (d, tokens, turns) in days {
+                usage_day(&mut a, d, "claude-opus-5-5", *tokens, *turns);
+            }
+            report(vec![a])
+        };
+        let utc_days = spent(&[("2026-11-28", 50_000, 2), ("2026-11-29", 10_000, 1), ("2026-11-30", 300_000, 6)]);
+        let local_days = |more: u64, turns: u64| spent(&[("2026-11-28", 20_000, 1), ("2026-11-29", 340_000 + more, 8 + turns)]);
+        let mut st = AlertState::default();
+        evaluate(&utc_days, &s, &mut st, None, NOW);
+        // The machine moves five hours west: nothing ran, nothing is raised.
+        assert!(evaluate_on(&Minus5, &local_days(0, 0), &s, &mut st, None, NOW + 2 * min).is_empty());
+        // Two turns that did run after that are counted, and only they.
+        assert!(evaluate_on(&Minus5, &local_days(30_000, 1), &s, &mut st, None, NOW + 4 * min).is_empty());
+        let got = evaluate_on(&Minus5, &local_days(70_000, 2), &s, &mut st, None, NOW + 6 * min);
+        assert_eq!(kinds(&got), vec![AlertKind::ExtraUsage]);
+        assert!(got[0].body.contains("yet 70,000 tokens over 2 turns"), "{}", got[0].body);
+        // Days saved before drawdown recorded their calendar (UTC days) are not compared either.
+        let mut st = AlertState::default();
+        evaluate(&utc_days, &s, &mut st, None, NOW);
+        st.usage.get_mut("a").unwrap().days_on = None;
+        assert!(evaluate_on(&Minus5, &local_days(0, 0), &s, &mut st, None, NOW + 2 * min).is_empty());
+        assert!(st.usage["a"].days_on.is_some());
     }
 
     #[test]

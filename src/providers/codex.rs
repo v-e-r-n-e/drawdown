@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::pricing::lookup_price;
 use crate::providers::resolve_binary;
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -496,13 +496,9 @@ fn scan_codex_sessions(sessions_dir: &Path) -> CodexLocalScan {
     let now = as_of.unwrap_or_else(Utc::now);
     let cutoff_30d = now - ChronoDuration::days(30);
     let cutoff_7d = now - ChronoDuration::days(7);
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).map(|d| d.and_utc()).unwrap_or(cutoff_7d);
-    let month_start = now
-        .date_naive()
-        .with_day(1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|d| d.and_utc())
-        .unwrap_or(cutoff_30d);
+    // Today, this month and the days on the local calendar, as the ledger draws them.
+    let w = crate::ledger::Window::at(now);
+    let (today_start, month_start) = (w.today_start(), w.month_start());
     let mtime_cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(31 * 86_400))
         .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -644,10 +640,9 @@ fn scan_codex_sessions(sessions_dir: &Path) -> CodexLocalScan {
                     .entry(current_model.clone())
                     .or_default()
                     .add_turn(inp, out_tok, cached, 0, reasoning, usd);
-                let day_key = event_ts.format("%Y-%m-%d").to_string();
                 out.usage
                     .by_day_30d
-                    .entry(day_key)
+                    .entry(w.day_key(event_ts))
                     .or_default()
                     .add_turn(inp, out_tok, cached, 0, reasoning, usd);
                 if event_ts >= month_start {

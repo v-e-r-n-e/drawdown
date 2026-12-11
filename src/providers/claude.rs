@@ -378,7 +378,8 @@ fn read_claude_profile_identity(
             .get("subscriptionCreatedAt")
             .and_then(|s| s.as_str())
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.day() as u8);
+            // The day of the month it renews on, on the local calendar like every other day.
+            .map(|dt| crate::calendar::local_date(dt.with_timezone(&Utc)).day() as u8);
 
         if identity.is_some() || plan.is_some() || monthly_cost_usd.is_some() {
             return ClaudeProfileMeta {
@@ -1291,12 +1292,7 @@ fn scan_turns(projects_dir: &Path) -> (Vec<TurnRecord>, Option<String>) {
 
     let now = crate::ledger::reading_time();
     let cutoff_30d = now - ChronoDuration::days(30);
-    let month_start = now
-        .date_naive()
-        .with_day(1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|d| d.and_utc())
-        .unwrap_or(cutoff_30d);
+    let month_start = crate::ledger::Window::at(now).month_start();
     let mtime_cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(31 * 86_400))
         .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -1418,24 +1414,16 @@ fn scan_turns(projects_dir: &Path) -> (Vec<TurnRecord>, Option<String>) {
     (dedup.into_values().collect(), source)
 }
 
-/// Rolls turns up into the today / 7-day / month-to-date / 30-day figures the report carries.
+/// Rolls turns up into the today / 7-day / month-to-date / 30-day figures the report carries,
+/// with today, this month and the days on the local calendar, as the ledger draws them.
 pub(crate) fn summarize_turns(turns: &[TurnRecord]) -> UsageSummary {
     let mut summary = UsageSummary::default();
     let as_of = crate::ledger::as_of();
     let now = as_of.unwrap_or_else(Utc::now);
     let cutoff_30d = now - ChronoDuration::days(30);
     let cutoff_7d = now - ChronoDuration::days(7);
-    let today_start = now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .map(|d| d.and_utc())
-        .unwrap_or(cutoff_7d);
-    let month_start = now
-        .date_naive()
-        .with_day(1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|d| d.and_utc())
-        .unwrap_or(cutoff_30d);
+    let w = crate::ledger::Window::at(now);
+    let (today_start, month_start) = (w.today_start(), w.month_start());
 
     for rec in turns {
         if as_of.is_some_and(|t| rec.ts > t) {
@@ -1454,10 +1442,9 @@ pub(crate) fn summarize_turns(turns: &[TurnRecord]) -> UsageSummary {
                 .entry(rec.model.clone())
                 .or_default()
                 .add_turn(rec.input, rec.output, rec.cache_read, rec.cache_write, rec.reasoning, usd);
-            let day_key = rec.ts.format("%Y-%m-%d").to_string();
             summary
                 .by_day_30d
-                .entry(day_key)
+                .entry(w.day_key(rec.ts))
                 .or_default()
                 .add_turn(rec.input, rec.output, rec.cache_read, rec.cache_write, rec.reasoning, usd);
         }

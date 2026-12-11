@@ -29,6 +29,7 @@
 //!
 //! Set `DRAWDOWN_NO_LEDGER=1` to read the logs directly, as drawdown did before the ledger.
 
+use crate::calendar::{self, Calendar, Days};
 use crate::config::{data_dir, home_dir, load_config};
 use crate::model::{
     AccountConfig, AccountSnapshot, CreditBalance, LedgerTotals, MonthUsage, ProjectUsage,
@@ -37,7 +38,7 @@ use crate::model::{
 use crate::pricing::lookup_price;
 use crate::providers::{agy_usage, claude, codex};
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, SecondsFormat, TimeZone, Utc};
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -161,7 +162,9 @@ CREATE INDEX IF NOT EXISTS turns_by_root_time ON turns(
     folder_id, session_id
 );
 CREATE INDEX IF NOT EXISTS turns_by_file ON turns(file_id);
--- Sums for past calendar months (UTC), so the history does not re-add every turn each reading.
+-- Sums for past calendar months, so the history does not re-add every turn each reading. The
+-- months are local; `meta` holds where each began (`month_starts`), so a new time zone sums them
+-- again (see `Ledger::cache_months`).
 CREATE TABLE IF NOT EXISTS month_totals (
     month          TEXT NOT NULL,
     provider       TEXT NOT NULL,
@@ -214,35 +217,10 @@ fn rfc3339(us: i64) -> String {
     from_us(us).to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn day_key(day: i64) -> String {
-    NaiveDate::from_ymd_opt(1970, 1, 1)
-        .and_then(|d| d.checked_add_signed(ChronoDuration::days(day)))
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
-}
-
-fn month_key(us: i64) -> String {
+/// "2026-12", the UTC month of an instant. Only for `forget_months_from`, when the cached months
+/// say nothing about an instant.
+fn utc_month_key(us: i64) -> String {
     from_us(us).format("%Y-%m").to_string()
-}
-
-fn month_start_us(t: DateTime<Utc>) -> i64 {
-    t.date_naive()
-        .with_day(1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|d| ceil_us(d.and_utc()))
-        .unwrap_or(0)
-}
-
-fn next_month_start_us(t: DateTime<Utc>) -> i64 {
-    let (y, m) = if t.month() == 12 {
-        (t.year() + 1, 1)
-    } else {
-        (t.year(), t.month() + 1)
-    };
-    NaiveDate::from_ymd_opt(y, m, 1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|d| ceil_us(d.and_utc()))
-        .unwrap_or(i64::MAX)
 }
 
 fn ns_since_epoch(t: SystemTime) -> i64 {
@@ -257,42 +235,73 @@ fn recent_cutoff() -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
-/// The reporting windows of a reading, as the direct scan draws them: today and month-to-date
-/// start at midnight UTC, the 7- and 30-day windows roll with the clock.
-#[derive(Debug, Clone, Copy)]
+/// The reporting windows of a reading, drawn the same way by the ledger and the direct scans:
+/// today and month-to-date are local calendar periods (`crate::calendar`), today from the start
+/// of the local day and this month from the start of its local 1st; the 7- and 30-day windows roll
+/// with the clock. Days in the day-by-day figures are local days too.
+#[derive(Clone)]
 pub struct Window {
     c30: i64,
     c7: i64,
     /// Earliest turn any window wants: the 30-day cutoff or the 1st of the month, whichever is first
     lo: i64,
-    today_day: i64,
-    month_day: i64,
+    /// Today and the 1st of this month, as day numbers (`calendar::day_number`)
+    today: i32,
+    month_first: i32,
+    /// The local days from the one holding `lo` to tomorrow: day `first + i` begins at
+    /// `starts[i]`, and the last entry is where tomorrow ends. Every turn a reading counts is in
+    /// one of them, so a turn's day is a search of a short list, not a time zone lookup.
+    first: i32,
+    starts: Vec<i64>,
+    cal: &'static (dyn Calendar + Sync),
 }
 
 impl Window {
+    /// The windows of a reading at `now`, on the machine's calendar.
     pub fn at(now: DateTime<Utc>) -> Self {
-        let cutoff_30d = now - ChronoDuration::days(30);
-        let cutoff_7d = now - ChronoDuration::days(7);
-        let today_start = now
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .map(|d| d.and_utc())
-            .unwrap_or(cutoff_7d);
-        let month_start = now
-            .date_naive()
-            .with_day(1)
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map(|d| d.and_utc())
-            .unwrap_or(cutoff_30d);
-        let c30 = ceil_us(cutoff_30d);
-        let ms = ceil_us(month_start);
-        Window {
-            c30,
-            c7: ceil_us(cutoff_7d),
-            lo: c30.min(ms),
-            today_day: ceil_us(today_start).div_euclid(US_PER_DAY),
-            month_day: ms.div_euclid(US_PER_DAY),
+        Self::on(calendar::machine(), now)
+    }
+
+    /// The same on another calendar (tests).
+    pub fn on(cal: &'static (dyn Calendar + Sync), now: DateTime<Utc>) -> Self {
+        let c30 = ceil_us(now - ChronoDuration::days(30));
+        let c7 = ceil_us(now - ChronoDuration::days(7));
+        let mut days = Days::new(cal);
+        let today = calendar::day_number(days.date_at(now));
+        let month_first = calendar::day_number(calendar::first_of_month(calendar::date_of_number(today)));
+        let lo = c30.min(days.start(month_first));
+        let first = days.day_of(lo).unwrap_or(month_first).min(month_first);
+        let starts = (first..=today + 2).map(|d| days.start(d)).collect();
+        Window { c30, c7, lo, today, month_first, first, starts, cal }
+    }
+
+    /// The local day (`calendar::day_number`) a turn at `ts` (microseconds) falls on.
+    fn day_of(&self, ts: i64) -> i32 {
+        match self.starts.partition_point(|&s| s <= ts) {
+            // Before the windows, or after tomorrow (a clock set wrong): ask the calendar.
+            0 => Days::new(self.cal).day_of(ts).unwrap_or(self.first - 1),
+            i if i == self.starts.len() => Days::new(self.cal).day_of(ts).unwrap_or(self.today + 2),
+            i => self.first + i as i32 - 1,
         }
+    }
+
+    fn start_of_day(&self, day: i32) -> i64 {
+        self.starts[(day - self.first) as usize]
+    }
+
+    /// The first instant of today, on the local calendar.
+    pub fn today_start(&self) -> DateTime<Utc> {
+        from_us(self.start_of_day(self.today))
+    }
+
+    /// The first instant of this month (its local 1st).
+    pub fn month_start(&self) -> DateTime<Utc> {
+        from_us(self.start_of_day(self.month_first))
+    }
+
+    /// The local day `t` falls on, as the day-by-day figures key it ("2026-12-10").
+    pub fn day_key(&self, t: DateTime<Utc>) -> String {
+        calendar::ymd(self.day_of(t.timestamp_micros()))
     }
 }
 
@@ -1574,9 +1583,14 @@ impl Ledger {
 const COMPACT_AFTER_ROWS: usize = 20_000;
 
 /// The monthly totals cached for past months no longer hold once a turn in or after the month
-/// of `ts` is written.
+/// of `ts` is written. The month is the one the cache put `ts` in, from where its months began
+/// (`month_starts`), so this needs no calendar. For an instant before every cached month, or a
+/// cache that recorded no starts, it is the UTC month of 14 hours earlier, which is at or before
+/// the local month in every time zone.
 fn forget_months_from(conn: &Connection, ts: i64) -> rusqlite::Result<()> {
-    let month = month_key(ts);
+    let month = read_month_starts(conn)?
+        .and_then(|starts| starts.iter().rev().find(|(_, s)| *s <= ts).map(|(m, _)| m.clone()))
+        .unwrap_or_else(|| utc_month_key(ts.saturating_sub(14 * 3_600_000_000)));
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'months_cached_before' AND value > ?1",
         [&month],
@@ -1726,7 +1740,8 @@ impl Ledger {
         // ledger gives the same figures.
         let floor = if provider == Provider::Codex { w.c30 } else { w.lo };
         let cap = as_of().map_or(i64::MAX, |t| t.timestamp_micros().saturating_add(1));
-        let mut groups: HashMap<(i64, i64, bool, bool), Sums> = HashMap::new();
+        // (model, local day, in the last 7 days, in the last 30 days)
+        let mut groups: HashMap<(i64, i32, bool, bool), Sums> = HashMap::new();
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT model_id, ts, {TURN_COLUMNS} FROM turns
              WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3"
@@ -1741,7 +1756,7 @@ impl Ledger {
             while let Some(row) = rows.next()? {
                 let model: i64 = row.get(0)?;
                 let ts: i64 = row.get(1)?;
-                let key = (model, ts.div_euclid(US_PER_DAY), ts >= w.c7, ts >= w.c30);
+                let key = (model, w.day_of(ts), ts >= w.c7, ts >= w.c30);
                 groups.entry(key).or_default().add(&Sums::turn(row, 2)?);
             }
         }
@@ -1754,16 +1769,16 @@ impl Ledger {
             let usd = s.usd(&model);
             if in30 {
                 s.add_to(&mut summary.last_30d, usd);
-                s.add_to(summary.by_day_30d.entry(day_key(day)).or_default(), usd);
+                s.add_to(summary.by_day_30d.entry(calendar::ymd(day)).or_default(), usd);
                 s.add_to(summary.by_model_30d.entry(model).or_default(), usd);
             }
-            if day >= w.month_day {
+            if day >= w.month_first {
                 s.add_to(&mut summary.month_to_date, usd);
             }
             if in7 {
                 s.add_to(&mut summary.last_7d, usd);
             }
-            if day >= w.today_day {
+            if day >= w.today {
                 s.add_to(&mut summary.today, usd);
             }
         }
@@ -2428,7 +2443,7 @@ impl Ledger {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Totals over everything in the ledger, by calendar month (UTC). Past months are kept
+    /// Totals over everything in the ledger, by local calendar month. Past months are kept
     /// summed in the ledger; only this month is added up at each reading.
     pub fn totals(&mut self, now: DateTime<Utc>) -> Result<LedgerTotals> {
         self.totals_with(now, &HashMap::new())
@@ -2443,50 +2458,22 @@ impl Ledger {
         now: DateTime<Utc>,
         prices: &HashMap<String, crate::pricing::ModelPrice>,
     ) -> Result<LedgerTotals> {
-        let this_month = month_key(month_start_us(now));
-        let start = month_start_us(now);
-        let next = next_month_start_us(now);
-        let cached_before: String = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'months_cached_before'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| "0000-00".to_string());
-        if cached_before < this_month {
-            let from = NaiveDate::parse_from_str(&format!("{cached_before}-01"), "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|d| ceil_us(d.and_utc()))
-                .unwrap_or(i64::MIN);
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM month_totals WHERE month >= ?1 AND month < ?2",
-                params![cached_before, this_month],
-            )?;
-            tx.execute(
-                "INSERT INTO month_totals (month, provider, model, turns, input, output, cache_read,
-                                           cache_write, cache_write_1h)
-                 SELECT strftime('%Y-%m', t.ts / 1000000, 'unixepoch'), r.provider,
-                        COALESCE(m.name, m.raw), COUNT(*), SUM(t.input), SUM(t.output),
-                        SUM(t.cache_read), SUM(t.cache_write), SUM(MIN(t.cache_write_1h, t.cache_write))
-                 FROM turns t JOIN roots r ON r.id = t.root_id JOIN models m ON m.id = t.model_id
-                 WHERE t.ts >= ?1 AND t.ts < ?2
-                   AND r.provider NOT IN ('source', 'api', 'local', 'unassigned')
-                 GROUP BY 1, 2, 3",
-                params![from, start],
-            )?;
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('months_cached_before', ?1)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                [&this_month],
-            )?;
-            tx.commit()?;
-        }
+        self.totals_on(calendar::machine(), now, prices)
+    }
+
+    /// `totals_with`, with months on the calendar `cal` (tests; readings use the machine's).
+    pub fn totals_on<C: Calendar + ?Sized>(
+        &mut self,
+        cal: &C,
+        now: DateTime<Utc>,
+        prices: &HashMap<String, crate::pricing::ModelPrice>,
+    ) -> Result<LedgerTotals> {
+        let mut days = Days::new(cal);
+        let this_first = calendar::first_of_month(days.date_at(now));
+        let this_month = calendar::month_key(this_first);
+        let start = days.month_start(this_first);
+        let next = days.month_start(calendar::first_of_next_month(this_first));
+        self.cache_months(&mut days, this_first)?;
 
         // (month, provider, model) sums: past months from the cache, this month (and any turn
         // stamped later, from a clock set wrong) from the turns.
@@ -2531,18 +2518,19 @@ impl Ledger {
                 if is_source_root(&provider) {
                     continue;
                 }
-                let mut sums: HashMap<(String, i64), Sums> = HashMap::new();
+                // Keyed by the 1st of the month.
+                let mut sums: HashMap<(NaiveDate, i64), Sums> = HashMap::new();
                 let mut rows = recent.query(params![root_id, start])?;
                 while let Some(row) = rows.next()? {
                     let ts: i64 = row.get(0)?;
-                    let month = if ts < next { this_month.clone() } else { month_key(ts) };
+                    let month = if ts < next { this_first } else { month_at(&mut days, ts) };
                     sums.entry((month, row.get(1)?))
                         .or_default()
                         .add(&Sums::turn(row, 2)?);
                 }
                 for ((month, model), s) in sums {
                     let model = names.get(&model).cloned().unwrap_or_default();
-                    groups.push((month, provider.clone(), model, s));
+                    groups.push((calendar::month_key(month), provider.clone(), model, s));
                 }
             }
         }
@@ -2571,7 +2559,7 @@ impl Ledger {
             entry.1 += usd;
             add_slice(slice_for(&mut entry.2, &provider), &s, usd);
         }
-        for (month, provider, _model, s, usd, basis) in self.source_month_sums(prices)? {
+        for (month, provider, _model, s, usd, basis) in self.source_month_sums(&mut days, prices)? {
             let entry = months.entry(month).or_default();
             entry.0.add(&s);
             entry.1 += usd;
@@ -2598,6 +2586,146 @@ impl Ledger {
         }
         Ok(out)
     }
+
+    /// Brings the cached month totals up to the month that begins on `this_first`, on the
+    /// calendar of `days`. The months are local, so the cache records where each of its months
+    /// began (`month_starts` in `meta`). When the calendar now puts any of those starts elsewhere
+    /// (the machine moved to another time zone, or the ledger was written before December 2026,
+    /// when months were UTC and no starts were recorded), every past month is summed again from
+    /// the turns stored here. No log is read again for it.
+    fn cache_months<C: Calendar + ?Sized>(&mut self, days: &mut Days<C>, this_first: NaiveDate) -> Result<()> {
+        let this_month = calendar::month_key(this_first);
+        let (before, moved) = months_cached(&self.conn, days)?;
+        if !moved && before >= this_month {
+            return Ok(());
+        }
+        let names = self.model_names()?;
+        let roots: Vec<(i64, String)> = self
+            .roots()?
+            .into_iter()
+            .filter(|(_, p, _)| p != SOURCE_ROOT && !is_source_root(p))
+            .map(|(id, p, _)| (id, p))
+            .collect();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Another reading may have brought it up to date meanwhile.
+        let (before, moved) = months_cached(&tx, days)?;
+        if !moved && before >= this_month {
+            return Ok(());
+        }
+        let before = if moved { "0000-00".to_string() } else { before };
+        let from = calendar::parse_month(&before).map_or(i64::MIN, |f| days.month_start(f));
+        let to = days.month_start(this_first);
+        // (month, provider, model) sums of the turns from `from` to `to`, by local month.
+        let mut by_id: HashMap<(NaiveDate, usize, i64), Sums> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT ts, model_id, {TURN_COLUMNS} FROM turns WHERE root_id = ?1 AND ts >= ?2 AND ts < ?3"
+            ))?;
+            for (i, (root_id, _)) in roots.iter().enumerate() {
+                let mut rows = stmt.query(params![root_id, from, to])?;
+                while let Some(row) = rows.next()? {
+                    let month = month_at(days, row.get(0)?);
+                    by_id.entry((month, i, row.get(1)?)).or_default().add(&Sums::turn(row, 2)?);
+                }
+            }
+        }
+        // Two model ids can carry one name (an Antigravity model number and the name learned for it).
+        let mut rows: BTreeMap<(String, &str, String), Sums> = BTreeMap::new();
+        for ((month, i, model), s) in by_id {
+            let name = names.get(&model).cloned().unwrap_or_default();
+            rows.entry((calendar::month_key(month), roots[i].1.as_str(), name)).or_default().add(&s);
+        }
+        if moved {
+            tx.execute("DELETE FROM month_totals", [])?;
+        } else {
+            tx.execute(
+                "DELETE FROM month_totals WHERE month >= ?1 AND month < ?2",
+                params![before, this_month],
+            )?;
+        }
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO month_totals (month, provider, model, turns, input, output, cache_read,
+                                           cache_write, cache_write_1h)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for ((month, provider, model), s) in &rows {
+                insert.execute(params![
+                    month,
+                    provider,
+                    model,
+                    int(s.turns),
+                    int(s.input),
+                    int(s.output),
+                    int(s.cache_read),
+                    int(s.cache_write),
+                    int(s.cache_write_1h)
+                ])?;
+            }
+        }
+        // Where every month the cache spans began, through the one it is summed up to.
+        let (lo, hi): (Option<String>, Option<String>) =
+            tx.query_row("SELECT MIN(month), MAX(month) FROM month_totals", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut m = lo.as_deref().and_then(calendar::parse_month).map_or(this_first, |d| d.min(this_first));
+        let end = hi
+            .as_deref()
+            .and_then(calendar::parse_month)
+            .map_or(this_first, |d| calendar::first_of_next_month(d).max(this_first));
+        let mut starts: Vec<(String, i64)> = Vec::new();
+        while m <= end {
+            starts.push((calendar::month_key(m), days.month_start(m)));
+            m = calendar::first_of_next_month(m);
+        }
+        for (key, value) in [
+            ("months_cached_before", this_month),
+            ("month_starts", serde_json::to_string(&starts)?),
+        ] {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// The 1st of the local month a turn at `ts` falls in (its UTC month for an instant out of the
+/// calendar's range).
+fn month_at<C: Calendar + ?Sized>(days: &mut Days<C>, ts: i64) -> NaiveDate {
+    days.month_of(ts)
+        .unwrap_or_else(|| calendar::first_of_month(from_us(ts).date_naive()))
+}
+
+/// Where each cached month began, as `Ledger::cache_months` recorded it: ("2026-11", microseconds),
+/// oldest first. None for a ledger that recorded none.
+fn read_month_starts(conn: &Connection) -> rusqlite::Result<Option<Vec<(String, i64)>>> {
+    let v: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'month_starts'", [], |r| r.get(0))
+        .optional()?;
+    Ok(v.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+/// The month the cached totals are summed up to ("0000-00" for none), and whether the calendar
+/// of `days` puts any cached month's start elsewhere than when it was summed.
+fn months_cached<C: Calendar + ?Sized>(conn: &Connection, days: &mut Days<C>) -> rusqlite::Result<(String, bool)> {
+    let before: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'months_cached_before'", [], |r| r.get(0))
+        .optional()?;
+    let Some(before) = before else {
+        return Ok(("0000-00".to_string(), false));
+    };
+    let moved = match read_month_starts(conn)? {
+        Some(starts) => starts
+            .iter()
+            .any(|(m, s)| calendar::parse_month(m).map(|f| days.month_start(f)) != Some(*s)),
+        // Summed before months were local, in UTC.
+        None => true,
+    };
+    Ok((before, moved))
 }
 
 /// The report's breakdown, from the segments of this reading. Empty when the ledger is off or
@@ -3442,19 +3570,19 @@ impl Ledger {
             } else {
                 (0.0, crate::model::CostBasis::default())
             };
-            let day = r.ts.div_euclid(US_PER_DAY);
+            let day = w.day_of(r.ts);
             if r.ts >= w.c30 {
                 add(&mut summary.last_30d, &r.sums, usd, &basis);
-                add(summary.by_day_30d.entry(day_key(day)).or_default(), &r.sums, usd, &basis);
+                add(summary.by_day_30d.entry(calendar::ymd(day)).or_default(), &r.sums, usd, &basis);
                 add(summary.by_model_30d.entry(model.clone()).or_default(), &r.sums, usd, &basis);
             }
-            if day >= w.month_day {
+            if day >= w.month_first {
                 add(&mut summary.month_to_date, &r.sums, usd, &basis);
             }
             if r.ts >= w.c7 {
                 add(&mut summary.last_7d, &r.sums, usd, &basis);
             }
-            if day >= w.today_day {
+            if day >= w.today {
                 add(&mut summary.today, &r.sums, usd, &basis);
             }
         }
@@ -3496,10 +3624,11 @@ impl Ledger {
         Ok(out)
     }
 
-    /// Every source turn ever stored, by (month, root provider, model), with dollars as
+    /// Every source turn ever stored, by (local month, root provider, model), with dollars as
     /// `claimed_usage` gives them: for the history, which the cached month totals leave out.
-    fn source_month_sums(
+    fn source_month_sums<C: Calendar + ?Sized>(
         &self,
+        days: &mut Days<C>,
         prices: &HashMap<String, crate::pricing::ModelPrice>,
     ) -> Result<Vec<(String, String, String, Sums, f64, Option<crate::model::CostBasis>)>> {
         let names = self.model_names()?;
@@ -3514,7 +3643,8 @@ impl Ledger {
             let price = prices.get(&account).copied();
             self.source_rows(&[root_id], i64::MIN, i64::MAX, |r| {
                 let model = names.get(&r.model_id).cloned().unwrap_or_default();
-                let e = acc.entry((month_key(r.ts), provider.clone(), model.clone())).or_default();
+                let month = calendar::month_key(month_at(days, r.ts));
+                let e = acc.entry((month, provider.clone(), model.clone())).or_default();
                 e.0.add(&r.sums);
                 if charged {
                     let (usd, basis) = crate::sources::turn_usd(r.cost, &model, &r.sums.counts(), price);
@@ -3776,7 +3906,7 @@ impl Ledger {
         }
         tx.execute("UPDATE folders SET project = NULL", [])?;
         tx.execute("DELETE FROM month_totals", [])?;
-        tx.execute("DELETE FROM meta WHERE key = 'months_cached_before'", [])?;
+        tx.execute("DELETE FROM meta WHERE key IN ('months_cached_before', 'month_starts')", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -4026,6 +4156,7 @@ fn run_bench(config: Option<&Path>, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendar::test_zones::{Minus5, NewYork, Plus9};
     use std::io::Write;
 
     fn temp(name: &str) -> PathBuf {
@@ -4547,14 +4678,17 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM turns WHERE cost IS NULL AND dest_id IS NULL", [], |r| r.get(0))
             .unwrap();
         assert_eq!(nulls, 3);
-        let t = l.totals(Utc.with_ymd_and_hms(2026, 4, 15, 0, 0, 0).unwrap()).unwrap();
-        let by: Vec<(String, u64, u64)> = t
-            .by_month
-            .iter()
-            .flat_map(|m| m.by_provider.iter().map(move |p| (format!("{} {}", m.month, p.id), p.turns, p.total_tokens)))
-            .collect();
+        let april = Utc.with_ymd_and_hms(2026, 4, 15, 0, 0, 0).unwrap();
+        let by_month = |t: &LedgerTotals| -> Vec<(String, u64, u64)> {
+            t.by_month
+                .iter()
+                .flat_map(|m| m.by_provider.iter().map(move |p| (format!("{} {}", m.month, p.id), p.turns, p.total_tokens)))
+                .collect()
+        };
+        // Months in UTC, as that ledger's were: the same totals.
+        let t = l.totals_on(&Utc, april, &HashMap::new()).unwrap();
         assert_eq!(
-            by,
+            by_month(&t),
             vec![
                 ("2026-02 claude".to_string(), 1, 3610),
                 ("2026-03 claude".to_string(), 1, 4320),
@@ -4562,6 +4696,16 @@ mod tests {
             ]
         );
         assert!(t.by_month.iter().all(|m| m.usage_charges.is_none()));
+        // Nine hours ahead, the turns at 23:33 UTC on 31 March are in April.
+        let t = l.totals_on(&Plus9, april, &HashMap::new()).unwrap();
+        assert_eq!(
+            by_month(&t),
+            vec![
+                ("2026-02 claude".to_string(), 1, 3610),
+                ("2026-04 claude".to_string(), 1, 4320),
+                ("2026-04 codex".to_string(), 1, 1560),
+            ]
+        );
         drop(l);
         // Opening it again changes nothing.
         let l = Ledger::open_at(&path).unwrap();
@@ -4598,14 +4742,166 @@ mod tests {
 
     #[test]
     fn window_edges_are_exact_to_the_microsecond() {
+        // Days in UTC here: the zone is named, so the test reads the same on every machine.
         let now = Utc.with_ymd_and_hms(2026, 3, 31, 15, 0, 0).unwrap() + ChronoDuration::nanoseconds(1500);
-        let w = Window::at(now);
+        let w = Window::on(&Utc, now);
         let cutoff = now - ChronoDuration::days(30);
         assert_eq!(w.c30, cutoff.timestamp_micros() + 1);
         // on the 31st the 30-day window starts after the 1st of the month
         assert!(w.lo < w.c30);
-        assert_eq!(day_key(w.month_day), "2026-03-01");
-        assert_eq!(day_key(w.today_day), "2026-03-31");
-        assert_eq!(month_key(next_month_start_us(now)), "2026-04");
+        assert_eq!(calendar::ymd(w.month_first), "2026-03-01");
+        assert_eq!(calendar::ymd(w.today), "2026-03-31");
+        assert_eq!(w.month_start(), Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap());
+        assert_eq!(w.today_start(), Utc.with_ymd_and_hms(2026, 3, 31, 0, 0, 0).unwrap());
+        // Five hours behind UTC, the month and the day begin five hours later.
+        let w = Window::on(&Minus5, now);
+        assert_eq!(w.month_start(), Utc.with_ymd_and_hms(2026, 3, 1, 5, 0, 0).unwrap());
+        assert_eq!(w.today_start(), Utc.with_ymd_and_hms(2026, 3, 31, 5, 0, 0).unwrap());
+        assert_eq!(w.day_key(w.today_start() - ChronoDuration::microseconds(1)), "2026-03-30");
+        assert_eq!(w.day_key(w.today_start()), "2026-03-31");
+    }
+
+    /// A ledger with one Claude turn (output 1, nothing else) at each of these times.
+    fn ledger_with_turns(name: &str, times: &[&str]) -> (PathBuf, PathBuf, Ledger) {
+        let dir = temp(name);
+        let root = dir.join("projects");
+        let lines: Vec<String> = times
+            .iter()
+            .enumerate()
+            .map(|(i, t)| claude_line(Some(&format!("msg_{i}")), t, "claude-sonnet-4-5", (0, 1, 0, 0, 0)))
+            .collect();
+        write(&root.join("p").join("a.jsonl"), &lines.join("\n"));
+        let mut l = Ledger::open_at(&dir.join("ledger.db")).unwrap();
+        l.sync(Provider::Claude, &root).unwrap();
+        (dir, root, l)
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn days_of(u: &UsageSummary) -> Vec<(String, u64)> {
+        u.by_day_30d.iter().map(|(k, v)| (k.clone(), v.turns)).collect()
+    }
+
+    #[test]
+    fn half_past_midnight_utc_in_new_york_is_still_the_evening_before() {
+        let (dir, root, l) = ledger_with_turns(
+            "local-today",
+            &[
+                "2026-12-10T04:30:00Z", // 23:30 on 9 Dec, five hours behind
+                "2026-12-10T05:30:00Z", // 00:30 on 10 Dec
+                "2026-12-10T23:00:00Z", // 18:00 on 10 Dec
+                "2026-12-11T00:10:00Z", // 19:10 on 10 Dec, already 11 Dec in UTC
+            ],
+        );
+        let now = at("2026-12-11T00:30:00Z");
+        // Seen from five hours behind UTC (and from New York, in winter): today is 10 Dec.
+        for w in [Window::on(&Minus5, now), Window::on(&NewYork, now)] {
+            let u = l.usage(Provider::Claude, &root, &[], &w).unwrap();
+            assert_eq!(u.today.turns, 3, "the evening before counts in today");
+            assert_eq!(u.month_to_date.turns, 4);
+            assert_eq!(days_of(&u), vec![("2026-12-09".into(), 1), ("2026-12-10".into(), 3)]);
+        }
+        // In UTC, today began half an hour ago.
+        let u = l.usage(Provider::Claude, &root, &[], &Window::on(&Utc, now)).unwrap();
+        assert_eq!(u.today.turns, 1);
+        assert_eq!(days_of(&u), vec![("2026-12-10".into(), 3), ("2026-12-11".into(), 1)]);
+        // The rolling windows do not move with the zone.
+        assert_eq!(u.last_7d.turns, 4);
+        assert_eq!(u.last_30d.turns, 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn this_month_begins_at_the_local_first() {
+        let (dir, root, l) = ledger_with_turns(
+            "local-month",
+            &[
+                "2026-11-01T03:00:00Z", // 31 Oct, 22:00, five hours behind
+                "2026-11-01T06:00:00Z", // 1 Nov, 01:00
+                "2026-12-01T01:00:00Z", // 30 Nov, 20:00; 1 Dec in UTC
+            ],
+        );
+        let now = at("2026-12-01T03:00:00Z"); // 30 Nov, 22:00
+        let u = l.usage(Provider::Claude, &root, &[], &Window::on(&Minus5, now)).unwrap();
+        assert_eq!(u.month_to_date.turns, 2, "November, from 1 Nov 05:00 UTC");
+        assert_eq!(u.today.turns, 1);
+        let u = l.usage(Provider::Claude, &root, &[], &Window::on(&Utc, now)).unwrap();
+        assert_eq!(u.month_to_date.turns, 1, "December in UTC");
+        // The history by month agrees with month-to-date: the same calendar.
+        let mut l = l;
+        let t = l.totals_on(&Minus5, now, &HashMap::new()).unwrap();
+        let months: Vec<(String, u64)> = t.by_month.iter().map(|m| (m.month.clone(), m.turns)).collect();
+        assert_eq!(months, vec![("2026-10".into(), 1), ("2026-11".into(), 2)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn days_follow_the_clock_change_and_a_summer_evening_stays_on_its_day() {
+        let (dir, root, l) = ledger_with_turns(
+            "local-dst",
+            &[
+                "2026-10-31T03:59:00Z", // 23:59 EDT on 30 Oct
+                "2026-11-01T04:30:00Z", // 00:30 EDT on 1 Nov
+                "2026-11-02T04:30:00Z", // 23:30 EST, still 1 Nov (a 25-hour day)
+                "2026-11-02T05:30:00Z", // 00:30 EST on 2 Nov
+            ],
+        );
+        let now = at("2026-11-02T06:00:00Z"); // 01:00 EST on 2 Nov
+        let u = l.usage(Provider::Claude, &root, &[], &Window::on(&NewYork, now)).unwrap();
+        assert_eq!(u.today.turns, 1);
+        // 1 Nov runs 25 hours, from 04:00 UTC to 05:00 UTC the next day.
+        assert_eq!(
+            days_of(&u),
+            vec![("2026-10-30".into(), 1), ("2026-11-01".into(), 2), ("2026-11-02".into(), 1)]
+        );
+        // On a summer evening at 23:30 EDT the turn is on that day, not the next (as one fixed
+        // winter offset would put it).
+        let (dir2, root2, l2) = ledger_with_turns("local-summer", &["2026-07-15T03:30:00Z"]);
+        let u = l2.usage(Provider::Claude, &root2, &[], &Window::on(&NewYork, at("2026-07-20T12:00:00Z"))).unwrap();
+        assert_eq!(days_of(&u), vec![("2026-07-14".into(), 1)]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn the_month_history_is_summed_again_when_the_time_zone_changes() {
+        let (dir, _root, mut l) = ledger_with_turns(
+            "local-history",
+            &[
+                "2026-10-15T12:00:00Z",
+                "2026-11-30T23:00:00Z", // 30 Nov in UTC and five hours behind; 1 Dec in Tokyo
+                "2026-12-01T03:00:00Z", // 30 Nov five hours behind; 1 Dec in UTC and Tokyo
+                "2027-01-10T12:00:00Z",
+            ],
+        );
+        let now = at("2027-01-15T12:00:00Z");
+        let months = |l: &mut Ledger, cal: &dyn Calendar| -> Vec<(String, u64)> {
+            let t = l.totals_on(cal, now, &HashMap::new()).unwrap();
+            assert_eq!(t.turns, 4, "every turn counted once");
+            assert_eq!(t.by_month.iter().map(|m| m.turns).sum::<u64>(), t.turns);
+            t.by_month.iter().map(|m| (m.month.clone(), m.turns)).collect()
+        };
+        let utc = vec![("2026-10".into(), 1), ("2026-11".into(), 1), ("2026-12".into(), 1), ("2027-01".into(), 1)];
+        assert_eq!(months(&mut l, &Utc), utc);
+        let cached = |l: &Ledger| -> i64 { l.conn.query_row("SELECT COUNT(*) FROM month_totals", [], |r| r.get(0)).unwrap() };
+        assert_eq!(cached(&l), 3, "the past months are cached");
+        assert_eq!(months(&mut l, &Utc), utc, "and read back the same");
+        assert_eq!(months(&mut l, &Minus5), vec![("2026-10".into(), 1), ("2026-11".into(), 2), ("2027-01".into(), 1)]);
+        assert_eq!(months(&mut l, &Plus9), vec![("2026-10".into(), 1), ("2026-12".into(), 2), ("2027-01".into(), 1)]);
+        assert_eq!(months(&mut l, &Utc), utc);
+        // A turn written later into a cached month is counted there.
+        let starts = read_month_starts(&l.conn).unwrap().unwrap();
+        assert_eq!(starts.first().unwrap().0, "2026-10");
+        assert_eq!(starts.last().unwrap().0, "2027-01");
+        append(
+            &dir.join("projects").join("p").join("a.jsonl"),
+            &format!("\n{}\n", claude_line(Some("late"), "2026-11-20T12:00:00Z", "claude-sonnet-4-5", (0, 1, 0, 0, 0))),
+        );
+        l.sync(Provider::Claude, &dir.join("projects")).unwrap();
+        let t = l.totals_on(&Utc, now, &HashMap::new()).unwrap();
+        assert_eq!(t.by_month.iter().find(|m| m.month == "2026-11").unwrap().turns, 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

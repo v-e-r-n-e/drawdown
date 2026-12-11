@@ -108,7 +108,7 @@ drawdown never asks for a password, never extracts or reuses the sign-in tokens 
 | Claude | 5-hour and weekly limits through Claude Code's `statusLine` hook; tokens from `~/.claude/projects` |
 | OpenAI Codex | 5-hour and weekly limits from `codex app-server`; tokens from `~/.codex/sessions` |
 | Antigravity | 5-hour and weekly limits for each model group from `agy usage`; tokens from its conversation records, never message text |
-| Grok | the weekly or monthly limit, plan and prepaid balance from the reading Grok Build writes to `~/.grok/logs/unified.jsonl` each time you use it, so as fresh as your last Grok session; tokens from the usage file of each session in `~/.grok/sessions`. drawdown never starts `grok` for this |
+| Grok | the weekly or monthly limit, plan and prepaid balance from the reading Grok Build writes to `~/.grok/logs/unified.jsonl` each time you use it, so as fresh as your last Grok session; tokens from the usage file of each session in `~/.grok/sessions`. drawdown never starts `grok` for this. New, and written from Grok Build's published source: not yet checked against a real install, so [tell us](https://github.com/v-e-r-n-e/drawdown/issues) what you see |
 | OpenRouter, Fireworks, Venice | tokens from the logs of the harness or proxy you use; this month's spend, and the balance where the provider gives it, if you name a key |
 | Models you run yourself | tokens from the logs of the harness or server; the tokens it served, if you give a metrics URL |
 

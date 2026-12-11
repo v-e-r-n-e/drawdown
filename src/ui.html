@@ -36,6 +36,8 @@
     --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     --sans: "IBM Plex Sans", -apple-system, "Helvetica Neue", Arial, sans-serif;
     --pad: clamp(20px, 4.5vw, 64px);
+    /* The page's one column: full-width bars (top bar, jobs, loader bar) inset their content to it. */
+    --col-pad: max(var(--pad), calc(50% - 660px + var(--pad)));
     --gap: clamp(20px, 3.4vw, 56px);
   }
   html[data-theme="dark"] {
@@ -151,7 +153,7 @@
   /* ---------- Top bar ---------- */
   .top {
     display: flex; align-items: stretch; gap: 0 28px; flex-wrap: wrap;
-    min-height: 60px; padding: 0 var(--pad);
+    min-height: 60px; padding: 0 var(--col-pad);
     border-bottom: 1px solid var(--rule);
   }
   .mark {
@@ -187,7 +189,7 @@
   #jobs:not(:empty) { border-bottom: 1px solid var(--rule); }
   .job {
     display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
-    padding: 12px var(--pad);
+    padding: 12px var(--col-pad);
     font-size: 15px;
   }
   .job + .job { border-top: 1px solid var(--rule); }
@@ -714,7 +716,7 @@
   #loader .ld-pane { position: absolute; inset: 0; overflow: hidden; background: var(--ground); }
   /* The surface: a level hairline riding the pane's top edge while it drains. */
   #loader .ld-surface { position: absolute; left: 0; right: 0; top: 0; height: 1px; background: var(--level); opacity: 0; z-index: 2; }
-  #loader .ld-bar { display: flex; align-items: center; min-height: 60px; padding: 0 var(--pad); border-bottom: 1px solid var(--rule); }
+  #loader .ld-bar { display: flex; align-items: center; min-height: 60px; padding: 0 var(--col-pad); border-bottom: 1px solid var(--rule); }
   #loader .ld-in { max-width: 1320px; margin: 0 auto; padding: clamp(36px, 4.2vw, 64px) var(--pad) 48px; }
   #loader .ld-head { font: 700 clamp(38px, 4.3vw, 60px)/1 var(--disp); }
   #loader .ld-sub { margin-top: 18px; font-size: clamp(16px, 1.3vw, 18px); line-height: 1.5; color: var(--ink-2); max-width: 66ch; }

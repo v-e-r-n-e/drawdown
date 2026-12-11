@@ -2019,7 +2019,7 @@ function usageData(r) {
   const periods = {};
   for (const [k] of PERIODS) periods[k] = f === 'all' ? (ts[k] || ZERO()) : snaps.reduce((a, s) => addInto(a, s.usage?.[k]), ZERO());
   let dates = (ts.daily_30d || []).map(d => d.date);
-  if (!dates.length) { const end = new Date(r.generated_at || Date.now()); dates = Array.from({ length: 30 }, (_, i) => new Date(end.getTime() - (29 - i) * 864e5).toISOString().slice(0, 10)); }
+  if (!dates.length) { const end = new Date(r.generated_at || Date.now()); const key = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; dates = Array.from({ length: 30 }, (_, i) => key(new Date(end.getFullYear(), end.getMonth(), end.getDate() - (29 - i)))); }
   const days = dates.map(date => ({ date, all: ZERO(), ...Object.fromEntries(USAGE_ORDER.map(p => [p, ZERO()])) }));
   const at = Object.fromEntries(days.map(d => [d.date, d]));
   let haveDaily = false;

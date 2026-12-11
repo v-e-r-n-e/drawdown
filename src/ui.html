@@ -1434,8 +1434,14 @@ function fitTicks() {
       const hits = (lane, g) => g.lane === lane ? r.left < g.r.right + 12 && r.right > g.r.left - 12
         : g.lane > lane ? g.x > r.left - 6 && g.x < r.right + 6
         : x > g.r.left - 6 && x < g.r.right + 6;
+      // A flag whose line runs through words placed below it is not helped by any lift, so the
+      // search is bounded; past it, the flag settles for the lowest lane where its words are clear.
       let lane = 0;
-      while (placed.some(g => hits(lane, g))) lane++;
+      while (lane <= placed.length && placed.some(g => hits(lane, g))) lane++;
+      if (lane > placed.length) {
+        lane = 0;
+        while (placed.some(g => g.lane === lane && r.left < g.r.right + 12 && r.right > g.r.left - 12)) lane++;
+      }
       placed.push({ r, x, lane });
       f.style.setProperty('--lift', `${lane * 48}px`);
     }

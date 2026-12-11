@@ -3551,7 +3551,7 @@ fn alert_lines(s: &AlertSettings, config_path: &str, low_balance_set: bool) -> V
         out.push(("Raised for", raised));
     }
     let path = tilde(config_path);
-    out.push(("Change them", format!("Add an \"alerts\" section to {path}. Every field is optional; the README lists them.")));
+    out.push(("Change them", format!("Add an \"alerts\" section to {path}. Every field is optional; docs/alerts.md lists them.")));
     out.push(("See them", "drawdown alerts lists the latest. drawdown alerts test sends a sample.".to_string()));
     out
 }
